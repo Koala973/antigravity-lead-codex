@@ -1,3 +1,4 @@
+import { localeMessage } from '../shared/server-messages.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,19 +16,26 @@ const CACHE_TTL_MS = 60_000;
 const ROLLOUT_CACHE_TTL_MS = 15_000;
 const rolloutCache = new Map();
 
-function formatWindowMeta(windowMins) {
+function formatWindowMeta(windowMins, locale = 'en') {
   const mins = Number(windowMins || 0);
-  if (!mins) return { key: 'unknown', label: '周期额度', shortLabel: '额度' };
+  if (!mins) return { key: 'unknown', label: localeMessage(locale, "Quota window"), shortLabel: localeMessage(locale, "Quota") };
   if (mins <= 360) {
     const hrs = Math.round(mins / 60) || 5;
-    return { key: '5h', label: `${hrs} 小时额度`, shortLabel: `${hrs}h` };
+    return { key: '5h', label: localeMessage(locale, "{0}-hour quota", hrs), shortLabel: `${hrs}h` };
   }
   if (mins >= 1440) {
     const days = Math.round(mins / 1440);
-    return { key: 'weekly', label: days === 7 ? '周额度 (7天)' : `${days} 天额度`, shortLabel: `${days}d` };
+    return { key: 'weekly', label: days === 7 ? localeMessage(locale, "Weekly quota (7 days)") : localeMessage(locale, "{0}-day quota", days), shortLabel: `${days}d` };
   }
   const hrs = Math.round(mins / 60);
-  return { key: `${hrs}h`, label: `${hrs} 小时额度`, shortLabel: `${hrs}h` };
+  return { key: `${hrs}h`, label: localeMessage(locale, "{0}-hour quota", hrs), shortLabel: `${hrs}h` };
+}
+
+export function localizeQuota(quota, locale) {
+  if (!quota?.windows?.length || locale !== 'zh-CN') return quota;
+  const windows = quota.windows.map(window => ({ ...window, ...formatWindowMeta(window.windowMinutes, locale) }));
+  return { ...quota, windows, bottleneck: windows[quota.windows.indexOf(quota.bottleneck)] ??
+    windows.find(window => window.key === quota.bottleneck?.key) };
 }
 
 function normalizeWindow(raw) {
@@ -244,7 +252,7 @@ export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientV
     try {
       const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(codexBin);
       if (isWinBatch) return resolve(null);
-      const nodeEntry = process.platform === 'win32' && /\.mjs$/i.test(codexBin);
+      const nodeEntry = /\.mjs$/i.test(codexBin);
       const spawnBin = nodeEntry ? process.execPath : codexBin;
       const spawnArgs = [...(nodeEntry ? [codexBin] : []), 'app-server', '--stdio'];
       child = spawn(spawnBin, spawnArgs, {
@@ -258,12 +266,17 @@ export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientV
 
     const timer = setTimeout(() => finish(null), timeoutMs);
     let buf = '';
+    let pendingId = 1;
 
     child.on('error', () => finish(null));
-    child.on('exit', () => finish(null));
+    child.on('close', () => finish(null));
+    child.stdin.on('error', () => finish(null));
+    child.stdout.setEncoding('utf8');
 
     child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      if (settled) return;
+      buf += chunk;
+      if (buf.length > 1024 * 1024) return finish(null);
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx).trim();
@@ -271,7 +284,11 @@ export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientV
         if (!line) continue;
         try {
           const msg = JSON.parse(line);
+          if (msg.id !== pendingId) continue;
+          if (msg.error) return finish(null);
           if (msg.id === 1 && msg.result) {
+            pendingId = 2;
+            child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
             child.stdin.write(
               JSON.stringify({
                 jsonrpc: '2.0',

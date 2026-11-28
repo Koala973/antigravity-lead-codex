@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -56,6 +57,123 @@ class DispatchAndHookTests(unittest.TestCase):
             code = getattr(self.dispatch, "cmd_" + args.subcommand)(args)
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
+
+    def test_cu_repair_rechecks_reservation_under_state_lock(self):
+        dispatch = self.dispatch
+        run_id = "1" * 32
+        head = "a" * 40
+        git_dir = self.root / "git-dir"
+        permissions = {"sandbox": "workspace-write", "network": True, "approval_policy": "on-request"}
+        target = {"type": "desktop", "appId": "fixture-app"}
+        task = {"task_id": "demo", "backend": "codex", "status": "blocked", "session_id": "session",
+                "isolation": "worktree", "workdir": str(self.root), "worktree_path": str(self.root),
+                "sandbox": "workspace-write", "network": False, "approval_policy": "never",
+                "cu_authorized_permissions": permissions, "cu_target": target}
+        repair = {"run_id": run_id, "expected_head": head, "git_dir": str(git_dir),
+                  "permissions": permissions, "target": target}
+        checks = (
+            ({"status": "running"}, {}, head, "already running"),
+            ({"session_id": "another-session"}, {}, head, "session ID"),
+            ({"workdir": str(self.root / "other")}, {}, head, "worktree"),
+            ({"worktree_path": str(self.root / "other")}, {}, head, "worktree"),
+            ({}, {"permissions": dict(permissions, network=False)}, head, "permission snapshot"),
+            ({}, {"git_dir": str(self.root / "other")}, head, "identity changed"),
+            ({}, {"target": dict(target, appId="other-app")}, head, "target changed"),
+            ({}, {}, "b" * 40, "HEAD drifted"),
+        )
+        for new_task, new_repair, actual_head, message in checks:
+            with self.subTest(message=message, changes=new_task):
+                with dispatch.locked_state() as state:
+                    state["tasks"]["demo"] = task
+                args = dispatch.build_parser().parse_args([
+                    "resume", "--task-id", "demo", "--session-id", "session", "--cwd", str(self.root),
+                    "--sandbox", "workspace-write", "--approval-policy", "never", "--no-network", "--prompt=-",
+                    "--cu-repair", json.dumps(dict(repair, **new_repair)),
+                ])
+
+                def change_after_read():
+                    with dispatch.locked_state() as state:
+                        state["tasks"]["demo"].update(new_task)
+                    return sys.executable
+
+                stdin = mock.Mock(buffer=io.BytesIO(b'"repair prompt"\n'))
+                with mock.patch.object(dispatch.sys, "stdin", stdin), \
+                     mock.patch.object(dispatch.threading, "Thread"), \
+                     mock.patch.object(dispatch, "get_codex_bin", side_effect=change_after_read), \
+                     mock.patch.object(dispatch, "inspect_git", return_value={"is_git_repo": True}), \
+                     mock.patch.object(dispatch, "get_git_bin", return_value="git"), \
+                     mock.patch.object(dispatch, "run_git", return_value=subprocess.CompletedProcess(
+                         [], 0, f"{git_dir}\n{actual_head}\n", "")), \
+                     mock.patch.object(dispatch, "resolve_model_and_effort", return_value={"model": "mock", "effort": "low"}), \
+                     mock.patch.object(dispatch, "cu_worker_grant") as grant:
+                    with self.assertRaisesRegex(ValueError, message):
+                        dispatch.cmd_resume(args)
+                    grant.assert_not_called()
+                with dispatch.locked_state() as state:
+                    self.assertEqual(state["tasks"]["demo"], dict(task, **new_task))
+                self.assertFalse((dispatch.RUNS_DIR / "demo" / ("cu-" + run_id)).exists())
+
+    def test_cu_recovery_only_interrupts_abandoned_reservations(self):
+        dispatch = self.dispatch
+        run_id = "2" * 32
+        with dispatch.locked_state() as state:
+            state["tasks"]["demo"] = {"status": "running", "cu_run_id": run_id}
+        run_dir = dispatch.RUNS_DIR / "demo" / ("cu-" + run_id)
+        run_dir.mkdir(parents=True)
+        (run_dir / "result.json").write_text("{}", encoding="utf-8")
+        args = dispatch.build_parser().parse_args(["cu-recover", "demo", run_id])
+
+        def recover():
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(dispatch.cmd_cu_recover(args), 0)
+            return output.getvalue().strip()
+
+        with (run_dir / "active.lock").open("a+", encoding="utf-8") as lock_fh:
+            with dispatch._exclusive_file_lock(lock_fh):
+                self.assertEqual(recover(), "active")
+        self.assertEqual(recover(), "interrupted")
+        self.assertEqual(recover(), "settled")
+        with dispatch.locked_state() as state:
+            self.assertEqual(state["tasks"]["demo"]["status"], "interrupted")
+
+    def test_cu_report_requires_structured_verified_success(self):
+        path = self.root / "report.json"
+        parse = self.dispatch.parse_cu_report
+        report = {"status": "completed", "summary": "Repaired.", "verification_passed": True,
+                  "notes_for_orchestrator": "", "files_modified": [], "commands_run": [], "risks_or_followups": []}
+        self.assertEqual(parse(path, 0)["status"], "failed")
+        for fields, code, expected in (
+            ({}, 0, "completed"), ({}, 124, "failed"), ({}, 130, "failed"),
+            ({"verification_passed": False}, 0, "failed"), ({"verification_passed": "true"}, 0, "failed"),
+            ({"status": "blocked", "verification_passed": False}, 0, "blocked"),
+            ({"status": "partial"}, 0, "partial"), ({"files_modified": [42]}, 0, "failed"),
+        ):
+            with self.subTest(fields=fields, code=code):
+                path.write_text(json.dumps(dict(report, **fields)), encoding="utf-8")
+                self.assertEqual(parse(path, code)["status"], expected)
+
+    def test_cu_cancellation_reaps_the_managed_process(self):
+        cancelled = threading.Event()
+        spawn = subprocess.Popen
+        children = []
+
+        def spawn_then_cancel(command, *args, **kwargs):
+            child = spawn(command, *args, **kwargs)
+            if command[0] == sys.executable:
+                children.append(child)
+                cancelled.set()
+            return child
+
+        with mock.patch.object(self.dispatch.subprocess, "Popen", side_effect=spawn_then_cancel):
+            code, _, _, timed_out = self.dispatch.run_subprocess_with_timeout(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=self.root, stdin_text=None, timeout=5, cancelled=cancelled,
+            )
+
+        self.assertEqual((code, timed_out), (130, False))
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].poll())
 
     def test_codex_backend_defaults_and_alias(self):
         self.assertEqual(self.dispatch.SUPPORTED_BACKEND, "codex")
@@ -204,6 +322,73 @@ class DispatchAndHookTests(unittest.TestCase):
             self.assertEqual(self.cli("status", "--task-id", review["review_id"])["status"], "completed")
             self.assertTrue(self.cli("cleanup", "--task-id", "demo", "--delete-branch")["worktree_removed"])
             self.assertEqual(self.cli("status", "--task-id", "demo")["status"], "cleaned")
+
+    def test_run_and_cu_repair_use_guarded_host_git(self):
+        dispatch = self.dispatch
+        repo = self.root / "git-guard-repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "tracked.txt").write_text("before\n", encoding="utf-8")
+        (repo / ".gitattributes").write_text("*.txt diff=fixture\n", encoding="utf-8")
+        git = ["git", "-C", str(repo)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
+                        "commit", "-qm", "initial"], check=True)
+        missing_helper = self.root / "missing-helper"
+        for key in ("core.fsmonitor", "diff.external", "diff.fixture.textconv"):
+            subprocess.run([*git, "config", "--local", key, missing_helper.as_posix()], check=True)
+
+        commands = []
+        subprocess_run = subprocess.run
+
+        def guard_git(cmd, **kwargs):
+            if pathlib.Path(cmd[0]).stem.lower() != "git":
+                return subprocess_run(cmd, **kwargs)
+            self.assertEqual(cmd[1:3], ["-c", "core.fsmonitor=false"], cmd)
+            if "diff" in cmd:
+                self.assertIn("--no-ext-diff", cmd)
+                self.assertIn("--no-textconv", cmd)
+            commands.append(cmd)
+            result = subprocess_run(cmd, **kwargs)
+            self.assertNotIn(missing_helper.name, result.stderr)
+            return result
+
+        def finish_worker(cmd, *, cwd, **kwargs):
+            (cwd / "tracked.txt").write_text("after\n", encoding="utf-8")
+            report = {"status": "completed", "summary": "fixture report", "verification_passed": True,
+                      "notes_for_orchestrator": "", "files_modified": [], "commands_run": [], "risks_or_followups": []}
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(report), encoding="utf-8")
+            return 0, json.dumps({"type": "thread.started", "thread_id": "fixture-session"}), "", False
+
+        with mock.patch.object(dispatch, "run_subprocess_with_timeout", side_effect=finish_worker), \
+             mock.patch.object(dispatch.subprocess, "run", side_effect=guard_git):
+            first = self.cli("run", "--cwd", str(repo), "--task-id", "git-guard", "--prompt", "Initial run",
+                             "--approval-policy", "never")
+            self.assertTrue(any(cmd[5:7] == ["worktree", "add"] for cmd in commands))
+            worktree = pathlib.Path(first["workdir"])
+            git_dir = dispatch.run_git([dispatch.get_git_bin(), "-C", str(worktree), "rev-parse",
+                                       "--absolute-git-dir"]).stdout.strip()
+            permissions = {"sandbox": "workspace-write", "network": False, "approval_policy": "never"}
+            target = {"type": "desktop", "appId": "fixture-app"}
+            with dispatch.locked_state() as state:
+                state["tasks"]["git-guard"].update(cu_authorized_permissions=permissions, cu_target=target)
+            repair = {"run_id": "2" * 32, "expected_head": first["git_truth"]["head_sha"], "git_dir": git_dir,
+                      "permissions": permissions, "target": target}
+            commands.clear()
+            stdin = mock.Mock(buffer=io.BytesIO(b'"repair prompt"\n'))
+            with mock.patch.object(dispatch.sys, "stdin", stdin), \
+                 mock.patch.object(dispatch, "threading", mock.Mock(Event=threading.Event)), \
+                 mock.patch.object(dispatch.signal, "signal"), \
+                 mock.patch.object(dispatch, "cu_worker_grant", return_value=contextlib.nullcontext({})):
+                resumed = self.cli("resume", "--task-id", "git-guard", "--prompt=-", "--no-network",
+                                   "--cu-repair", json.dumps(repair))
+            self.assertEqual(resumed["cu_run_id"], repair["run_id"])
+            self.assertFalse(resumed["interrupted"])
+            self.assertTrue(any(cmd[5] == "status" for cmd in commands))
+            self.assertTrue(any(cmd[5] == "diff" for cmd in commands))
+        for result in (first, resumed):
+            self.assertTrue(result["git_truth"]["is_git"])
+            self.assertIn(" M tracked.txt", result["git_truth"]["status_short"])
+            self.assertIn("tracked.txt", result["git_truth"]["diff_stat"])
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher format")
     def test_rejects_batch_binary_override(self):

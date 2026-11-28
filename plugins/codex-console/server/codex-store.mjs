@@ -1,3 +1,4 @@
+import { consoleError, msg } from '../shared/server-messages.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,9 +34,10 @@ function queryReadOnlyDb(dbFile, fn, fallback) {
 function withReadOnlyDb(dbFile, fn, fallback, errors) {
   const result = queryReadOnlyDb(dbFile, fn, fallback);
   if (!result.ok) {
-    const message = `${path.basename(dbFile)} 查询异常: ${result.error}`;
-    if (!errors) throw new Error(message);
-    errors.push(message);
+    const error = consoleError('database_query_failed', 'Query failed in {0}: {1}', path.basename(dbFile), result.error);
+    error.displayMessage = msg('Query failed in {0}: {1}', path.basename(dbFile), msg(result.error));
+    if (!errors) throw error;
+    errors.push(error.displayMessage);
   }
   return result.value;
 }
@@ -185,7 +187,7 @@ function deriveProjectName(row, projectsById, projectRoots, dispatchTask) {
   if (cwd && cwd !== '/' && cwd !== '/private/tmp' && cwd !== '/tmp') {
     return path.basename(cwd);
   }
-  return cwd || '未分类项目';
+  return cwd || msg("Uncategorized project");
 }
 
 function parseItemJson(value) {
@@ -196,16 +198,16 @@ function parseItemJson(value) {
 function formatToolCall(obj) {
   const args = parseItemJson(obj.arguments) ?? obj.arguments;
   const preview = args?.url || args?.path || args?.file_path || args?.query || args?.target?.url || args?.target?.path;
-  const name = [obj.server, obj.tool].filter(Boolean).join('.') || '工具调用';
+  const name = [obj.server, obj.tool].filter(Boolean).join('.') || msg("Tool call");
   const first = name + (typeof preview === 'string' ? ' ' + preview.replace(/\s+/g, ' ').slice(0, 100) : '') +
     (obj.status ? ` [${obj.status}]` : '');
   const lines = [first];
-  if (args != null) lines.push('参数 ' + (typeof args === 'string' ? args : JSON.stringify(args)).slice(0, 800));
+  if (args != null) lines.push(msg("Arguments ") + (typeof args === 'string' ? args : JSON.stringify(args)).slice(0, 800));
   const result = obj.result;
   const resultText = typeof result === 'string' ? result : result?.text ||
     (Array.isArray(result?.content) && result.content.map(part => part?.text).filter(Boolean).join('\n'));
-  if (typeof resultText === 'string' && resultText.trim()) lines.push('结果 ' + resultText.trim().slice(0, 1200));
-  if (obj.error?.message) lines.push('错误 ' + String(obj.error.message).slice(0, 400));
+  if (typeof resultText === 'string' && resultText.trim()) lines.push(msg("Result ") + resultText.trim().slice(0, 1200));
+  if (obj.error?.message) lines.push(msg("Error ") + String(obj.error.message).slice(0, 400));
   return lines.join('\n');
 }
 
@@ -213,8 +215,8 @@ function formatWebSearch(obj) {
   const query = obj.query || obj.action?.query || obj.action?.queries?.[0];
   const results = obj.results ?? obj.action?.results;
   const count = obj.resultCount ?? (Array.isArray(results) ? results.length : null);
-  const lines = [((typeof query === 'string' ? query.trim() : query?.query) || '网页搜索') +
-    (Number.isInteger(count) ? ` · ${count} 条结果` : '')];
+  const lines = [((typeof query === 'string' ? query.trim() : query?.query) || msg("Web search")) +
+    (Number.isInteger(count) ? msg(" · {0} results", count) : '')];
   for (const result of (Array.isArray(results) ? results : []).slice(0, 3)) {
     if (!result) continue;
     let domain = result.domain;
@@ -290,52 +292,52 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
     );
 
   if (!dispatchTerminal && (latestTurn?.status === 'inProgress' || dispatchTask?.status === 'running')) {
-    return { code: 'running', label: '运行中', tone: 'info' };
+    return { code: 'running', label: msg("Running"), tone: 'info' };
   }
   if (goal?.status === 'blocked') {
-    return { code: 'blocked', label: 'Goal 阻塞', tone: 'warning' };
+    return { code: 'blocked', label: msg("Goal blocked"), tone: 'warning' };
   }
   if (goal?.status === 'usage_limited' || goal?.status === 'budget_limited') {
-    return { code: 'limited', label: '额度受限', tone: 'danger' };
+    return { code: 'limited', label: msg("Quota limited"), tone: 'danger' };
   }
   if (goal?.status === 'active') {
-    return { code: 'goal_active', label: 'Goal 进行中', tone: 'info' };
+    return { code: 'goal_active', label: msg("Goal active"), tone: 'info' };
   }
   if (goal?.status === 'paused') {
-    return { code: 'paused', label: 'Goal 暂停', tone: 'muted' };
+    return { code: 'paused', label: msg("Goal paused"), tone: 'muted' };
   }
   if (goal?.status === 'complete') {
-    return { code: 'complete', label: 'Goal 完成', tone: 'success' };
+    return { code: 'complete', label: msg("Goal completed"), tone: 'success' };
   }
   if (
     (!dispatchTerminal && latestTurn?.status === 'failed') ||
     dispatchTask?.status === 'failed' ||
     dispatchTask?.status === 'timed_out'
   ) {
-    return { code: 'failed', label: '执行异常', tone: 'danger' };
+    return { code: 'failed', label: msg("Failed"), tone: 'danger' };
   }
   if (dispatchTask?.status === 'cleaned' || dispatchTask?.status === 'partial_cleaned') {
     return {
       code: 'exec_done',
       label: dispatchTask.status === 'partial_cleaned'
-        ? '已部分清理(分支未删)'
-        : dispatchTask.exit_code === 124 ? '已清理(曾超时)' : 'CLI 已清理',
+        ? msg("Partially cleaned (branch retained)")
+        : dispatchTask.exit_code === 124 ? msg("Cleaned after timeout") : msg("CLI cleaned"),
       tone: dispatchTask.status === 'partial_cleaned' ? 'warning' : 'muted',
     };
   }
   if (dispatchTask?.status === 'blocked' || dispatchTask?.status === 'partial') {
-    return { code: 'blocked', label: dispatchTask.status === 'partial' ? '部分完成' : '任务阻塞', tone: 'warning' };
+    return { code: 'blocked', label: dispatchTask.status === 'partial' ? msg("Partially completed") : msg("Task blocked"), tone: 'warning' };
   }
   if (['stopped', 'cancelled'].includes(dispatchTask?.status)) {
-    return { code: 'stopped', label: '已停止', tone: 'muted' };
+    return { code: 'stopped', label: msg("Stopped"), tone: 'muted' };
   }
   if (thread.archived) {
-    return { code: 'archived', label: '已归档', tone: 'muted' };
+    return { code: 'archived', label: msg("Archived"), tone: 'muted' };
   }
   if (thread.source === 'exec' || dispatchTask?.status === 'completed') {
-    return { code: 'exec_done', label: 'CLI 已完成', tone: 'success' };
+    return { code: 'exec_done', label: msg("CLI completed"), tone: 'success' };
   }
-  return { code: 'idle', label: '就绪', tone: 'muted' };
+  return { code: 'idle', label: msg("Ready"), tone: 'muted' };
 }
 
 export class CodexStore {
@@ -371,12 +373,12 @@ export class CodexStore {
       null
     );
     if (!stateProbe.ok) {
-      errors.push(`state_5.sqlite 读取失败: ${stateProbe.error}`);
+      errors.push(msg("Could not read state_5.sqlite: {0}", stateProbe.error));
     } else if (!stateProbe.missing && stateProbe.value) {
       if (stateProbe.value.missingTable) {
-        warnings.push(`state_5.sqlite 缺少必需数据表 "${stateProbe.value.missingTable}"，Codex SQLite Schema 可能已变更`);
+        warnings.push(msg("Required table \"{0}\" is missing from state_5.sqlite. The Codex schema may have changed.", stateProbe.value.missingTable));
       } else if (stateProbe.value.missingColumns.length) {
-        warnings.push(`state_5.sqlite.threads 缺少关键列 (${stateProbe.value.missingColumns.join(', ')})，Codex SQLite Schema 可能不兼容`);
+        warnings.push(msg("Required columns ({0}) are missing from state_5.sqlite.threads. The Codex schema may be incompatible.", stateProbe.value.missingColumns.join(', ')));
       }
     }
 
@@ -392,10 +394,10 @@ export class CodexStore {
         for (const [table, required] of Object.entries(tables)) {
           const columns = tableColumns(db, table);
           const missing = required.filter(column => !columns.has(column));
-          if (missing.length) warnings.push(`${path.basename(file)}.${table} 缺少关键列 (${missing.join(', ')})`);
+          if (missing.length) warnings.push(msg("Required columns ({2}) are missing from {0}.{1}.", path.basename(file), table, missing.join(', ')));
         }
       }, null);
-      if (!result.ok) errors.push(`${path.basename(file)} 读取失败: ${result.error}`);
+      if (!result.ok) errors.push(msg("Could not read {0}: {1}", path.basename(file), result.error));
     }
 
     return {
@@ -622,7 +624,7 @@ export class CodexStore {
       },
       { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] }
     );
-    if (!stateQuery.ok) dbErrors.push(`state_5.sqlite 查询异常: ${stateQuery.error}`);
+    if (!stateQuery.ok) dbErrors.push(msg("Query failed in state_5.sqlite: {0}", stateQuery.error));
     const stateData = stateQuery.value;
 
     const projectsById = new Map(stateData.projects.map((p) => [p.id, p.name]));
@@ -875,10 +877,10 @@ export class CodexStore {
       this.stateDbPath,
       (db) => {
         const tables = tableNames(db);
-        if (!tables.has('threads')) throw new Error('缺少 threads 表');
+        if (!tables.has('threads')) throw new Error("Missing threads table");
         const cols = tableColumns(db, 'threads');
         if (REQUIRED_STATE_COLUMNS.some(col => !cols.has(col))) {
-          throw new Error('threads 缺少必需列');
+          throw new Error("Required threads columns are missing");
         }
         const exact = db.prepare('SELECT * FROM threads WHERE id = ? LIMIT 1').get(threadIdOrPrefix) || null;
         let matches = exact ? [exact] : db.prepare('SELECT * FROM threads WHERE id LIKE ? LIMIT 5').all(`${threadIdOrPrefix}%`);
@@ -1072,7 +1074,7 @@ export class CodexStore {
     return {
       task,
       turns: history.turns,
-      messages: history.messages.map(m => m.text.length > 4000 ? { ...m, text: m.text.slice(0, 4000) + '\n…(已截断)' } : m),
+      messages: history.messages.map(m => m.text.length > 4000 ? { ...m, text: m.text.slice(0, 4000) + msg("\n…(truncated)") } : m),
       progress: buildThreadProgress({
         task,
         turns: history.turns,

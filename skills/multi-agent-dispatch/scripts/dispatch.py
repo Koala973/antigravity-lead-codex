@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -228,7 +230,10 @@ def ensure_state_dirs() -> None:
 @contextlib.contextmanager
 def _exclusive_file_lock(lock_fh: Any, timeout_sec: float = 15.0) -> Iterator[None]:
     if os.name != "nt":
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if timeout_sec == 0 else 0))
+        except BlockingIOError as exc:
+            raise TimeoutError("Dispatch run lock is held.") from exc
         try:
             yield
         finally:
@@ -361,7 +366,7 @@ def build_exec_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
     for key, val in os.environ.items():
         lookup = key.upper() if os.name == "nt" else key
-        if lookup in allow or key in allow:
+        if not key.upper().startswith("CODEX_CU_") and (lookup in allow or key in allow):
             env[key] = val
 
     if os.name == "nt":
@@ -725,9 +730,14 @@ def enforce_network_policy(sandbox: str, network: bool, network_approved: bool) 
         )
 
 
+def safe_git_command(cmd: list[str]) -> list[str]:
+    return [cmd[0], "-c", "core.fsmonitor=false", *cmd[1:]]
+
+
 def run_git(cmd: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        cmd,
+        safe_git_command(cmd),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -915,7 +925,7 @@ def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
     except (OSError, subprocess.TimeoutExpired):
         current_sha = None
 
-    diff_cmd = [git_bin, "-C", str(workdir), "diff", "--stat"]
+    diff_cmd = [git_bin, "-C", str(workdir), "diff", "--no-ext-diff", "--no-textconv", "--stat"]
     if base_sha:
         diff_cmd.append(base_sha)
     try:
@@ -1224,7 +1234,10 @@ def run_subprocess_with_timeout(
     stdin_text: str | None,
     timeout: int,
     env: dict[str, str] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> tuple[int, str, str, bool]:
+    if cancelled is not None and cancelled.is_set():
+        return 130, "", "CU host disconnected before the worker started.", False
     effective_env = build_exec_env() if env is None else env
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
@@ -1243,7 +1256,26 @@ def run_subprocess_with_timeout(
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        out, err = proc.communicate(input=stdin_text, timeout=timeout)
+        if cancelled is None:
+            out, err = proc.communicate(input=stdin_text, timeout=timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                if cancelled.is_set():
+                    _terminate_process_tree(proc)
+                    try:
+                        out, err = proc.communicate(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        out, err = "", ""
+                    return 130, out or "", err or "", False
+                remaining = deadline - time.monotonic()
+                try:
+                    out, err = proc.communicate(input=stdin_text, timeout=max(0, min(remaining, 0.25)))
+                    break
+                except subprocess.TimeoutExpired:
+                    if remaining <= 0.25:
+                        raise
+                    stdin_text = None
         if os.name != "nt" and _pgid_alive(proc.pid):
             _terminate_process_tree(proc)
         return proc.returncode, out or "", err or "", False
@@ -1284,7 +1316,7 @@ def prune_state_and_runs(
         return {"pruned_tasks": 0, "pruned_run_dirs": 0}
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
-    prunable_statuses = {"completed", "failed", "timed_out", "cleaned", "partial_cleaned", "cancelled", "stopped"}
+    prunable_statuses = {"completed", "failed", "timed_out", "cleaned", "partial_cleaned", "cancelled", "stopped", "interrupted"}
 
     candidates: list[tuple[str, str, dict[str, Any]]] = []
     for tid, rec in tasks.items():
@@ -1333,6 +1365,157 @@ def prune_state_and_runs(
     return {"pruned_tasks": len(to_remove), "pruned_run_dirs": pruned_dirs}
 
 
+CU_RUN_ID = re.compile(r"[0-9a-f]{32}")
+CU_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+CU_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+CU_PERMISSIONS = ("sandbox", "network", "approval_policy")
+CU_REPORT_STATES = ("completed", "partial", "blocked", "failed")
+
+
+def parse_cu_repair(payload: str | None) -> dict[str, Any] | None:
+    """Parse and validate the host-supplied CU repair context (run id, expected HEAD, permission snapshot)."""
+    if not payload:
+        return None
+    try:
+        repair = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid CU repair context.") from exc
+    if not isinstance(repair, dict):
+        raise ValueError("Invalid CU repair context.")
+    run_id = repair.get("run_id")
+    expected_head = repair.get("expected_head")
+    permissions = repair.get("permissions")
+    if not isinstance(run_id, str) or not CU_RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid CU repair run id.")
+    if not isinstance(expected_head, str) or not CU_SHA.fullmatch(expected_head):
+        raise ValueError("Invalid CU repair expected HEAD.")
+    if (not isinstance(permissions, dict) or permissions.keys() != set(CU_PERMISSIONS)
+            or type(permissions["network"]) is not bool or permissions["approval_policy"] not in VALID_APPROVAL_POLICIES):
+        raise ValueError("Invalid CU repair permission snapshot.")
+    if permissions.get("sandbox") != "workspace-write":
+        raise ValueError("CU repair requires the authorized workspace-write sandbox.")
+    if not isinstance(repair.get("git_dir"), str) or not repair["git_dir"] or not isinstance(repair.get("target"), dict):
+        raise ValueError("CU repair requires a Git worktree identity and target binding.")
+    return repair
+
+
+def _validate_cu_repair_state(
+    task: dict[str, Any],
+    repair: dict[str, Any],
+    *,
+    session_id: str,
+    workdir: Path,
+    sandbox: str,
+    network: bool,
+    policy: str,
+) -> None:
+    """Atomically reject a CU repair that would escalate privileges or race another run.
+
+    Called while holding the dispatch state lock so the checks and the subsequent
+    status transition are indivisible: the task must not already be running, its
+    session/worktree/HEAD must still match the reservation, and the effective
+    sandbox/network/approval policy must never exceed the original authorization.
+    """
+    if task.get("status") == "running":
+        raise ValueError("CU repair is already running for this task.")
+    authorized = task.get("cu_authorized_permissions")
+    if not isinstance(authorized, dict) or authorized != repair["permissions"]:
+        raise ValueError("CU repair authorized permission snapshot changed.")
+    if authorized.get("sandbox") != "workspace-write":
+        raise ValueError("CU repair requires the authorized workspace-write sandbox.")
+    if task.get("session_id") != session_id:
+        raise ValueError("CU repair session ID does not match the saved task.")
+    worktree_fields = ("workdir", "worktree_path")
+    if task.get("isolation") != "worktree" or any(
+        not task.get(field) or Path(task[field]).resolve() != workdir for field in worktree_fields
+    ):
+        raise ValueError("CU repair worktree does not match the saved task.")
+    if sandbox != authorized.get("sandbox"):
+        raise ValueError("CU repair may not change the sandbox.")
+    if network is not False:
+        raise ValueError("CU repair requires --no-network.")
+    if policy != "never":
+        raise ValueError("CU repair requires a controlled approval policy.")
+    if task.get("cu_target") != repair["target"]:
+        raise ValueError("CU repair target changed after authorization.")
+    git_bin = get_git_bin()
+    if not git_bin:
+        raise ValueError("CU repair requires Git to verify the reserved worktree.")
+    identity = run_git([git_bin, "-C", str(workdir), "rev-parse", "--absolute-git-dir", "--verify", "HEAD^{commit}"], timeout=5)
+    lines = identity.stdout.splitlines()
+    if identity.returncode != 0 or len(lines) != 2 or Path(lines[0]).resolve() != Path(repair["git_dir"]).resolve():
+        raise ValueError("CU repair Git worktree identity changed.")
+    if lines[1] != repair["expected_head"]:
+        raise ValueError("CU repair worktree HEAD drifted from the reserved revision.")
+
+
+def parse_cu_report(report_path: Path, exit_code: int) -> dict[str, Any]:
+    report = None
+    with contextlib.suppress(OSError, ValueError):
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    fields = {"status", "summary", "verification_passed", "notes_for_orchestrator",
+              "files_modified", "commands_run", "risks_or_followups"}
+    if (isinstance(report, dict) and report.keys() == fields and report["status"] in CU_REPORT_STATES
+            and isinstance(report["summary"], str) and report["summary"].strip()
+            and isinstance(report["notes_for_orchestrator"], str) and type(report["verification_passed"]) is bool
+            and all(isinstance(report[key], list) and all(isinstance(item, str) for item in report[key])
+                    for key in ("files_modified", "commands_run", "risks_or_followups"))):
+        if exit_code != 0 or (report["status"] == "completed" and not report["verification_passed"]):
+            report.update(status="failed", verification_passed=False)
+        return report
+    return {"status": "failed", "summary": "No valid structured CU repair report was produced.",
+            "verification_passed": False, "notes_for_orchestrator": "", "files_modified": [],
+            "commands_run": [], "risks_or_followups": []}
+
+
+def cu_relay(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+    port = os.environ.get("CODEX_CU_DISPATCH_PORT", "")
+    token = os.environ.get("CODEX_CU_DISPATCH_TOKEN", "")
+    if not port.isdecimal() or not 1024 <= int(port) <= 65535 or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token):
+        raise ValueError("The managed CU launch requires a trusted dispatcher credential.")
+    connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+    try:
+        connection.request("POST", f"/cu/dispatch/{operation}", json.dumps(payload), {
+            "Content-Type": "application/json", "Authorization": f"Bearer {token}",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError("The CU host declined the managed launch operation.")
+        return json.loads(response.read(16_384))["value"]
+    finally:
+        connection.close()
+
+
+@contextlib.contextmanager
+def cu_worker_grant(task_id: str, run_id: str, timeout: int, cmd: list[str], expected_target=None):
+    scope = {"taskId": task_id, "runId": run_id}
+    try:
+        grant = cu_relay("grant", {**scope, "timeoutSeconds": timeout})
+        if expected_target is not None and grant["target"] != expected_target:
+            raise ValueError("The CU host target changed after repair authorization.")
+        with locked_state() as state:
+            task = state["tasks"].get(task_id, {})
+            if task.get("status") != "running" or task.get("cu_run_id") != run_id:
+                raise ValueError("The managed CU launch has lost its reservation.")
+            task["cu_target"] = grant["target"]
+        at = cmd.index("--json")
+        prefix = "mcp_servers.cu_worker."
+        cmd[at:at] = [
+            "-c", prefix + "command=" + json.dumps(grant["node"], ensure_ascii=False),
+            "-c", prefix + "args=" + json.dumps([grant["workerEntry"]], ensure_ascii=False),
+            "-c", prefix + 'env_vars=["CODEX_CU_WORKER_PORT","CODEX_CU_WORKER_TOKEN"]',
+            "-c", prefix + "enabled=true",
+            "-c", prefix + "required=true",
+        ]
+        yield build_exec_env({
+            "CODEX_CU_WORKER_PORT": os.environ["CODEX_CU_DISPATCH_PORT"],
+            "CODEX_CU_WORKER_TOKEN": grant["token"],
+        })
+    finally:
+        with contextlib.suppress(OSError, ValueError, RuntimeError, http.client.HTTPException):
+            cu_relay("revoke", scope)
+
+
 def execute_single_task(
     *,
     prompt: str,
@@ -1354,6 +1537,7 @@ def execute_single_task(
     task_id: str | None,
     result_file: str | None = None,
     dry_run: bool,
+    cu: bool = False,
 ) -> dict[str, Any]:
     if not cwd.exists() or not cwd.is_dir():
         raise ValueError(f"Target cwd does not exist or is not a directory: {cwd}")
@@ -1373,6 +1557,9 @@ def execute_single_task(
     git_info = inspect_git(cwd)
     eff_isolation, isolation_reason = resolve_isolation(isolation, sandbox, git_info)
     tid = task_id or make_task_id("run")
+    if cu and (not task_id or not CU_TASK_ID.fullmatch(tid) or eff_isolation != "worktree" or not 1 <= timeout <= 3600):
+        raise ValueError("A CU launch requires a configured task ID, a managed worktree, and a timeout from 1 to 3600 seconds.")
+    cu_run_id = uuid.uuid4().hex if cu else None
 
     codex_bin = get_codex_bin()
     if not codex_bin and not dry_run:
@@ -1457,6 +1644,10 @@ def execute_single_task(
         "updated_at": started_at,
         "run_dir": str(run_dir),
     }
+    if cu:
+        running_record.update(cu_run_id=cu_run_id, cu_authorized_permissions={
+            field: running_record[field] for field in CU_PERMISSIONS
+        })
     # Record running task state BEFORE launching child process so crashes remain visible & cleanable.
     with locked_state() as state:
         state["tasks"][tid] = running_record
@@ -1465,9 +1656,15 @@ def execute_single_task(
     try:
         _write_private_text(run_dir / "prompt.txt", worker_prompt)
         stage = "subprocess"
-        rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-            cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout
-        )
+        if cu:
+            with cu_worker_grant(tid, cu_run_id, timeout, cmd) as worker_env:
+                rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout, env=worker_env
+                )
+        else:
+            rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout
+            )
         stage = "persist_logs"
         _write_private_text(run_dir / "events.jsonl", stdout_text)
         _write_private_text(run_dir / "stderr.log", stderr_text)
@@ -1524,6 +1721,8 @@ def execute_single_task(
             _write_private_text(Path(result_file).resolve(), serialized)
         stage = "finalize_state"
         with locked_state() as state:
+            if cu:
+                task_record["cu_target"] = state["tasks"][tid]["cu_target"]
             state["tasks"][tid] = task_record
             prune_state_and_runs(state)
         return result
@@ -1551,7 +1750,7 @@ def cmd_health(_args: argparse.Namespace) -> int:
 
     codex_ver = probe_version([codex_bin, "--version"]) if codex_bin else None
     node_ver = probe_version([node_bin, "--version"]) if node_bin else None
-    git_ver = probe_version([git_bin, "--version"]) if git_bin else None
+    git_ver = probe_version(safe_git_command([git_bin, "--version"])) if git_bin else None
     frontier = discover_frontier_models()
 
     healthy = bool(
@@ -1605,6 +1804,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         task_id=args.task_id,
         result_file=args.result_file,
         dry_run=args.dry_run,
+        cu=args.cu,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("dry_run") or result.get("exit_code", 1) == 0 else 1
@@ -1702,7 +1902,31 @@ def codex_tasks(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
+    cu_repair = parse_cu_repair(args.cu_repair)
+    with contextlib.ExitStack() as lifetime:
+        return _resume(args, cu_repair, lifetime)
+
+
+def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime: contextlib.ExitStack) -> int:
+    cancelled = threading.Event()
+    if cu_repair is not None:
+        if args.prompt != "-" or not args.task_id or not CU_TASK_ID.fullmatch(args.task_id):
+            raise ValueError("CU repair requires a task ID and a managed stdin channel.")
+        prompt_text = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
+        if not isinstance(prompt_text, str) or not prompt_text.strip():
+            raise ValueError("Invalid CU repair prompt.")
+
+        def _watch_host() -> None:
+            try:
+                os.read(sys.stdin.fileno(), 1)
+            except OSError:
+                pass
+            finally:
+                cancelled.set()
+
+        threading.Thread(target=_watch_host, daemon=True).start()
+    else:
+        prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
     task_record: dict[str, Any] | None = None
     if args.task_id:
         with locked_state() as state:
@@ -1753,7 +1977,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
     effort_used = routing["effort"]
     resume_tid = args.task_id or original.get("task_id") or make_task_id("resume")
     turn_id = make_task_id("turn")
-    run_dir = Path(original.get("run_dir") or RUNS_DIR / resume_tid) / turn_id
+    if cu_repair is not None:
+        run_dir = RUNS_DIR / resume_tid / ("cu-" + cu_repair["run_id"])
+    else:
+        run_dir = Path(original.get("run_dir") or RUNS_DIR / resume_tid) / turn_id
     report_path = run_dir / "last_message.json"
     worker_prompt = build_worker_prompt(prompt_text, sandbox=sandbox, network=network, is_resume=True)
 
@@ -1790,13 +2017,27 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return 0
 
     ensure_state_dirs()
-    run_dir.mkdir(parents=True, exist_ok=False)
-    _chmod_safe(run_dir, 0o700)
-    _write_private_text(run_dir / "prompt.txt", worker_prompt)
 
     started_at = utc_now()
     with locked_state() as state:
         rec = state["tasks"].get(resume_tid)
+        if cu_repair is not None:
+            if not rec:
+                raise ValueError("Unknown task_id for CU repair.")
+            _validate_cu_repair_state(
+                rec, cu_repair, session_id=session_id, workdir=workdir, sandbox=sandbox,
+                network=network, policy=policy,
+            )
+        elif rec and rec.get("status") == "running" and rec.get("cu_run_id"):
+            raise ValueError("The managed CU task is already running.")
+        run_dir.mkdir(parents=True, exist_ok=False)
+        _chmod_safe(run_dir, 0o700)
+        if cu_repair is not None:
+            lock_file = run_dir / "active.lock"
+            lock_fh = lifetime.enter_context(lock_file.open("a+", encoding="utf-8"))
+            _chmod_safe(lock_file, 0o600)
+            lifetime.enter_context(_exclusive_file_lock(lock_fh))
+        _write_private_text(run_dir / "prompt.txt", worker_prompt)
         if rec:
             rec.update(
                 model=model_used,
@@ -1805,6 +2046,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 status="running",
                 updated_at=started_at,
             )
+            if cu_repair is not None:
+                rec.update(cu_run_id=cu_repair["run_id"], sandbox=sandbox, network=network)
         else:
             state["tasks"][resume_tid] = {
                 "task_id": resume_tid,
@@ -1831,24 +2074,44 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "run_dir": str(run_dir.parent),
             }
 
+    if cu_repair is not None:
+        def _cancel_repair(_signum: int, _frame: Any) -> None:
+            cancelled.set()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ValueError, OSError, AttributeError):
+                signal.signal(sig, _cancel_repair)
+
     stage = "subprocess"
     try:
-        rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-            cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout
-        )
+        if cu_repair is not None:
+            with cu_worker_grant(
+                resume_tid, cu_repair["run_id"], args.timeout, cmd,
+                expected_target=cu_repair.get("target"),
+            ) as worker_env:
+                rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout,
+                    env=worker_env, cancelled=cancelled,
+                )
+        else:
+            rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout
+            )
         stage = "persist_logs"
         _write_private_text(run_dir / "events.jsonl", stdout_text)
         _write_private_text(run_dir / "stderr.log", stderr_text)
         stage = "parse_report"
         parsed_events = parse_codex_events(stdout_text)
-        report = parse_report_file(
-            report_path,
-            parsed_events["last_agent_text"],
-            stderr_text,
-            rc,
-            event_errors=parsed_events["errors"],
-        )
         new_session_id = parsed_events["session_id"] or session_id
+        if cu_repair is not None:
+            if new_session_id != session_id:
+                rc = rc or 1
+                new_session_id = session_id
+            report = parse_cu_report(report_path, rc)
+        else:
+            report = parse_report_file(
+                report_path, parsed_events["last_agent_text"], stderr_text, rc,
+                event_errors=parsed_events["errors"],
+            )
         usage = parsed_events["usage"]
 
         stage = "collect_git_truth"
@@ -1872,6 +2135,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "git_truth": git_truth,
             "run_dir": str(run_dir),
         }
+        if cu_repair is not None:
+            result.update(
+                cu_run_id=cu_repair["run_id"],
+                expected_head=cu_repair["expected_head"],
+                interrupted=bool(cancelled.is_set()),
+            )
+        status = "timed_out" if timed_out else report["status"]
+        if result.get("interrupted"):
+            status = "interrupted"
         stage = "write_result"
         serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
         _write_private_text(run_dir / "result.json", serialized)
@@ -1890,7 +2162,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     sandbox=sandbox,
                     network=network,
                     approval_policy=policy,
-                    status="timed_out" if timed_out else report["status"],
+                    status=status,
                     exit_code=rc,
                     updated_at=utc_now(),
                 )
@@ -1911,6 +2183,27 @@ def cmd_resume(args: argparse.Namespace) -> int:
         raise
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if rc == 0 else 1
+
+
+def cmd_cu_recover(args: argparse.Namespace) -> int:
+    if not CU_TASK_ID.fullmatch(args.task_id) or not CU_RUN_ID.fullmatch(args.repair_id):
+        raise ValueError("Invalid CU recovery reservation.")
+    lock_file = RUNS_DIR / args.task_id / ("cu-" + args.repair_id) / "active.lock"
+    status = "settled"
+    with locked_state() as state:
+        task = state["tasks"].get(args.task_id)
+        if task and task.get("status") == "running" and task.get("cu_run_id") == args.repair_id:
+            try:
+                with lock_file.open("r+", encoding="utf-8") as lock_fh, _exclusive_file_lock(lock_fh, timeout_sec=0):
+                    status = "interrupted"
+            except FileNotFoundError:
+                status = "interrupted"
+            except TimeoutError:
+                status = "active"
+            if status == "interrupted":
+                task.update(status=status, updated_at=utc_now())
+    print(status)
+    return 0
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -2204,6 +2497,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--files", nargs="*", default=None, help="Optional target file hints.")
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--result-file", default=None, help="Optional file path to also write the full structured JSON result.")
+    p_run.add_argument("--cu", action="store_true", help="Launch the worker with a managed CU verification MCP bridge (requires --task-id and a worktree).")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_batch = sub.add_parser("batch", help="Dispatch parallel independent tasks from a JSON manifest.")
@@ -2238,6 +2532,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=None)
     p_res.add_argument("--timeout", type=int, default=600)
     p_res.add_argument("--result-file", default=None)
+    p_res.add_argument("--cu-repair", default=None, help="Resume as a host-authorized CU repair with the JSON reservation context.")
     p_res.add_argument("--dry-run", action="store_true")
 
     p_rev = sub.add_parser("review", help="Run non-interactive read-only Codex code review.")
@@ -2266,6 +2561,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prn.add_argument("--max-tasks", type=int, default=None)
     p_prn.add_argument("--retention-days", type=int, default=None)
 
+    p_cu = sub.add_parser("cu-recover", help="Report whether a CU repair reservation is still running or has settled.")
+    p_cu.add_argument("task_id")
+    p_cu.add_argument("repair_id")
+
     return parser
 
 
@@ -2281,6 +2580,7 @@ def main() -> int:
         "status": cmd_status,
         "cleanup": cmd_cleanup,
         "prune": cmd_prune,
+        "cu-recover": cmd_cu_recover,
     }
     try:
         return handlers[args.subcommand](args)

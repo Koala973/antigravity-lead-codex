@@ -1,0 +1,300 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+import { buildExecEnv, openWorkspaceFile, redactWorkspaceText } from './runner.mjs';
+import { safeGitArgs } from './git-args.mjs';
+import { consoleError, msg } from '../shared/server-messages.mjs';
+
+const exec = promisify(execFile);
+const samePath = (a, b) => !path.relative(a, b);
+const pathError = () => consoleError('unsafe_path', 'The path is outside the registered workspace or is unsafe.');
+const MAX_FILE_BYTES = 128 * 1024;
+const MAX_TOTAL_BYTES = 512 * 1024;
+const PAGE_BYTES = 64 * 1024;
+const sensitiveFile = /(?:^|\/)(?:\.env(?:\..*)?|\.ssh|\.aws|\.kube|\.gnupg|\.docker|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json|(?:[^/]*(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)[^/]*)|id_(?:rsa|ed25519|dsa|ecdsa)[^/]*|[^/]+\.(?:pem|key|p12|pfx|jks|kdbx))(?=\/|$)/i;
+
+async function git(cwd, args, allowed = [0], maxBuffer = 4 * 1024 * 1024) {
+  const opts = { cwd, env: buildExecEnv(), timeout: 15000, maxBuffer, encoding: 'buffer', windowsHide: true };
+  try {
+    const result = await exec('git', safeGitArgs(args, ['--no-optional-locks', '--literal-pathspecs']), opts);
+    return { bytes: result.stdout, code: 0 };
+  } catch (err) {
+    if (allowed.includes(err.code)) return { bytes: err.stdout, code: err.code };
+    throw consoleError('git_command_failed', 'Could not inspect the registered Git workspace.');
+  }
+}
+
+function directory(raw) {
+  if (!raw || !path.isAbsolute(raw) || !fs.statSync(raw, { throwIfNoEntry: false })?.isDirectory()) throw pathError();
+  const real = fs.realpathSync(raw);
+  if (!samePath(real, raw)) throw pathError();
+  return real;
+}
+
+function taskContext(store, threadId) {
+  const matches = store._loadDispatchTasks().filter(r => r.session_id === threadId || r.task_id === threadId);
+  if (matches.length > 1) throw consoleError('ambiguous_session', 'A full registered thread or task ID is required.');
+  if (matches.length) {
+    const record = matches[0];
+    return { task: { id: record.session_id || record.task_id, cwd: record.original_cwd || record.repo_root },
+      record, stateDir: path.dirname(store.dispatchFile) };
+  }
+  const { task } = store.resolveThread(threadId);
+  if (!task || task.id !== threadId) throw consoleError('session_not_found', 'A full registered thread or task ID is required.');
+  return { task, record: null };
+}
+
+function worktreeLocation(stateDir, record) {
+  const id = managedId(record);
+  if (!record.repo_root || !path.isAbsolute(record.repo_root)) throw pathError();
+  const slug = path.basename(record.repo_root).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'repo';
+  return path.join(stateDir, 'worktrees', slug, id);
+}
+
+function workspace({ task, record, stateDir }) {
+  if (record?.worktree_path && !samePath(worktreeLocation(stateDir, record), record.worktree_path)) throw pathError();
+  const cwd = directory(record?.worktree_path || record?.workdir || task.cwd);
+  if (record && !record.worktree_path && record.repo_root) {
+    const rel = path.relative(directory(record.repo_root), cwd);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw pathError();
+  }
+  return cwd;
+}
+
+function managedId(record) {
+  if (!/^[A-Za-z0-9][\w.-]{0,127}$/.test(record?.task_id ?? '') || record.task_id.endsWith('.')) throw pathError();
+  return record.task_id;
+}
+
+// Older clients select a directory. Match it to a stored task before opening anything.
+export function inspectContext(store, { threadId, cwd }) {
+  if (threadId) {
+    const ctx = taskContext(store, threadId);
+    if (cwd && (!path.isAbsolute(cwd) || !samePath(cwd, workspace(ctx)))) throw pathError();
+    return { ...ctx, cwd: workspace(ctx) };
+  }
+  if (!cwd || !path.isAbsolute(cwd)) throw pathError();
+  for (const record of store._loadDispatchTasks()) {
+    const known = record.worktree_path || record.workdir || record.original_cwd || record.repo_root;
+    if (known && samePath(known, cwd)) {
+      const ctx = { task: { cwd: known }, record, stateDir: path.dirname(store.dispatchFile) };
+      return { ...ctx, cwd: workspace(ctx) };
+    }
+  }
+  if (fs.existsSync(store.stateDbPath)) {
+    const db = new DatabaseSync(store.stateDbPath, { readOnly: true });
+    try {
+      const row = db.prepare('SELECT cwd FROM threads WHERE cwd = ? LIMIT 1').get(cwd);
+      if (row) return { task: row, record: null, cwd: directory(row.cwd) };
+    } finally { db.close(); }
+  }
+  throw pathError();
+}
+
+function utf8Prefix(bytes, size) {
+  if (bytes.length <= size) return bytes.toString('utf8');
+  let end = size;
+  while (end && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.toString('utf8', 0, end);
+}
+
+function readBytes(fd, position, size) {
+  const bytes = Buffer.alloc(size);
+  const count = fs.readSync(fd, bytes, 0, size, position);
+  return bytes.subarray(0, count);
+}
+
+async function filePatch(dir, name, base, scratch) {
+  if (sensitiveFile.test(name) || redactWorkspaceText(name) !== name) return { patch: '[REDACTED]' };
+  if (/[\x00-\x1f\\]/.test(name) || path.isAbsolute(name) || name.split('/').includes('..')) throw pathError();
+  const file = path.join(dir, name);
+  let current = null;
+  const handle = openWorkspaceFile(dir, name);
+  if (handle) {
+    try { current = readBytes(handle.fd, 0, MAX_FILE_BYTES + 1); }
+    finally { fs.closeSync(handle.fd); }
+  } else if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+    return { patch: msg('File contents omitted.') };
+  }
+
+  let original = null;
+  if (base) {
+    const entry = (await git(dir, ['ls-tree', '-z', base, '--', name])).bytes.toString();
+    if (entry) {
+      const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
+      if (!blob) return { patch: msg('File contents omitted.') };
+      const size = Number((await git(dir, ['cat-file', '-s', blob[1]])).bytes);
+      if (size > MAX_FILE_BYTES) return { patch: msg('File exceeds the preview limit.'), truncated: true };
+      original = (await git(dir, ['cat-file', 'blob', blob[1]])).bytes;
+    }
+  }
+  if (current?.includes(0) || original?.includes(0)) return { patch: msg('Binary file.') };
+  const limited = current?.length > MAX_FILE_BYTES;
+  // Redact before diffing so partial hunks cannot expose credentials from either side.
+  const sides = [original, current].map((bytes, i) => {
+    if (bytes === null) return process.platform === 'win32' ? 'NUL' : os.devNull;
+    const tmp = path.join(scratch, i ? 'after' : 'before');
+    fs.writeFileSync(tmp, redactWorkspaceText(utf8Prefix(bytes, MAX_FILE_BYTES)), { mode: 0o600 });
+    return tmp;
+  });
+  if (!current && !original) return { patch: '' };
+  const raw = (await git(scratch, ['diff', '--no-index', '--no-color', '-U3', '--', ...sides], [0, 1])).bytes.toString();
+  const hunk = raw.indexOf('\n@@ ');
+  const quote = s => /[\s"\\]/.test(s) ? JSON.stringify(s) : s;
+  const before = quote('a/' + name), after = quote('b/' + name);
+  const lines = ['diff --git ' + before + ' ' + after, '--- ' + (original ? before : '/dev/null'), '+++ ' + (current ? after : '/dev/null')];
+  return { patch: lines.join('\n') + (hunk >= 0 ? raw.slice(hunk) : '\n'), truncated: Boolean(limited) };
+}
+
+export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 64000 } = {}) {
+  const dir = workspace(ctx);
+  const base = ctx.record?.base_sha || (await git(dir, ['rev-parse', '--verify', 'HEAD'], [0, 128])).bytes.toString().trim();
+  if (base && !/^[a-f0-9]{4,64}$/i.test(base)) throw consoleError('invalid_diff_base', 'Diff base must be a Git commit SHA.');
+  const lists = await Promise.all([
+    git(dir, base ? ['diff', '--relative', '--no-renames', '--name-only', '-z', base, '--', '.']
+      : ['ls-files', '--cached', '-z', '--', '.']),
+    git(dir, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.']),
+  ]);
+  const names = [...new Set(lists.flatMap(list => list.bytes.toString().split('\0').filter(Boolean)))].sort();
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'console-patch-'));
+  const files = [];
+  let remaining = MAX_TOTAL_BYTES;
+  try {
+    for (const name of names.slice(0, maxFiles)) {
+      if (!remaining) break;
+      const result = await filePatch(dir, name, base, scratch);
+      const bytes = Buffer.from(result.patch);
+      const limit = Math.min(maxPatchBytes, remaining);
+      const patch = utf8Prefix(bytes, limit);
+      files.push({ path: redactWorkspaceText(name), patch, truncated: Boolean(result.truncated || bytes.length > limit) });
+      remaining -= Buffer.byteLength(patch);
+    }
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  return { files, truncated: names.length > files.length || files.some(f => f.truncated) };
+}
+
+async function cleanWorktree(store, runner, ctx, confirm) {
+  const { record, task } = ctx;
+  const id = managedId(record);
+  const repo = directory(record.repo_root);
+  const expected = worktreeLocation(path.dirname(store.dispatchFile), record);
+  const branch = 'agy-worker/' + id;
+  if (record.isolation !== 'worktree' || !record.worktree_path || !samePath(expected, record.worktree_path) ||
+      record.branch !== branch || samePath(repo, expected)) throw pathError();
+  if (record.status === 'running' || [...runner.activeOps.values()].some(e => e.taskId === id || e.threadId === task.id)) {
+    throw consoleError('WORKTREE_ACTIVE', 'Stop the active task before cleaning its worktree.');
+  }
+  const dir = directory(expected);
+  const list = async () => (await git(repo, ['worktree', 'list', '--porcelain', '-z'])).bytes.toString().split('\0\0').map(row => row.split('\0'));
+  const ref = 'refs/heads/' + branch;
+  const entries = await list();
+  if (samePath(entries[0][0].slice(9), dir) || !entries.some(row =>
+    samePath(row[0].slice(9), dir) && row.includes('branch ' + ref))) throw pathError();
+  const sha = (await git(dir, ['rev-parse', '--verify', 'HEAD'])).bytes.toString().trim();
+  const dirty = (await git(dir, ['status', '--porcelain=v1', '-z', '--ignored', '--untracked-files=all', '--ignore-submodules=none'])).bytes;
+  const flags = (await git(dir, ['ls-files', '-v', '-z'])).bytes.toString().split('\0');
+  if (dirty.length || flags.some(row => /^[a-zS] /.test(row))) throw consoleError('WORKTREE_DIRTY', 'The worktree contains local files or changes.');
+  const merged = (await git(repo, ['merge-base', '--is-ancestor', sha, 'HEAD'], [0, 1])).code === 0;
+  if (!merged && !confirm) return { requiresConfirmation: true, branch };
+  await git(repo, ['worktree', 'remove', '--', dir]);
+  if ((await list()).some(row => row.includes('branch ' + ref))) throw pathError();
+  // Delete only the revision inspected above, even if a competing writer moved the branch.
+  await git(repo, ['update-ref', '-d', ref, sha]);
+  return { cleaned: true, branch };
+}
+
+function readEvents(store, record, cursor) {
+  const id = managedId(record);
+  const dir = path.join(path.dirname(store.dispatchFile), 'runs', id);
+  if (!record.run_dir || !samePath(dir, record.run_dir)) throw pathError();
+  const file = path.join(dir, 'events.jsonl');
+  const handle = openWorkspaceFile(dir, 'events.jsonl');
+  if (!handle) {
+    if (fs.lstatSync(file, { throwIfNoEntry: false }) || (fs.existsSync(dir) && !samePath(dir, fs.realpathSync(dir)))) throw pathError();
+    return { cursor: null, events: [], reset: Boolean(cursor), hasMore: false };
+  }
+  try {
+    const { fd, stat } = handle;
+    const size = Number(stat.size);
+    const identity = [id, stat.dev, stat.ino, stat.birthtimeNs].join('/');
+    const stamp = offset => createHash('sha256').update(identity).update(readBytes(fd, Math.max(0, offset - 128), Math.min(offset, 128))).digest('hex').slice(0, 24);
+    let offset = cursor?.offset ?? 0;
+    const reset = Boolean(cursor && (offset > size || cursor.stamp !== stamp(offset)));
+    if (reset) offset = 0;
+    let skipping = !reset && Boolean(cursor?.skipping);
+    const bytes = readBytes(fd, offset, Math.min(size - offset, PAGE_BYTES));
+    const events = [];
+    let i = 0;
+    while (i < bytes.length && events.length < 100) {
+      let end = bytes.indexOf(10, i);
+      if (end < 0 && (offset + bytes.length < size || record.status === 'running')) {
+        if (i === 0 && bytes.length === PAGE_BYTES) { skipping = true; i = bytes.length; }
+        break;
+      }
+      if (end < 0) end = bytes.length;
+      if (!skipping) {
+        try {
+          const item = JSON.parse(bytes.toString('utf8', i, end));
+          if (typeof item?.type === 'string') {
+            const text = item.text || item.message || item.error?.message || item.item?.text || item.item?.command || item.item?.aggregated_output;
+            events.push({ type: redactWorkspaceText(item.type).slice(0, 100), ...(typeof text === 'string' && { text: redactWorkspaceText(text).slice(0, 3000) }) });
+          }
+        } catch { /* Incomplete or non-event lines do not enter the live log. */ }
+      }
+      skipping = false;
+      i = Math.min(end + 1, bytes.length);
+    }
+    offset += i;
+    return { cursor: { offset, stamp: stamp(offset), skipping }, events, reset, hasMore: offset < size };
+  } finally { fs.closeSync(handle.fd); }
+}
+
+async function diagnostics(store, runner, db) {
+  const health = store.getHealth();
+  const failures = db.db.prepare("SELECT op_type, status, started_at, duration_ms FROM console_ops WHERE status IN ('failed','timed_out','interrupted') ORDER BY started_at DESC LIMIT 20").all();
+  const types = new Set(['spawn_worker', 'dispatch_review', 'dispatch_resume', 'exec_resume', 'queue_send', 'readonly_ask', 'diagnose_blocker']);
+  return { bundle: {
+    os: { platform: process.platform, arch: process.arch, release: os.release().match(/^\d+(?:\.\d+)*/)?.[0] ?? null },
+    nodeVersion: process.version, codexVersion: await runner.codexVersion(),
+    schema: { stateDbExists: health.stateDbExists, compatible: health.stateDbExists ? !(health.schemaWarning || health.dbError) : null,
+      hasWarning: Boolean(health.schemaWarning), hasError: Boolean(health.dbError) },
+    recentFailures: failures.map(f => ({ opType: types.has(f.op_type) ? f.op_type : 'other', status: f.status,
+      startedAt: Number(f.started_at) || null, durationMs: Number(f.duration_ms) || 0 })),
+    config: { ui: db.getUiPrefs(), maxConcurrentOps: runner.maxConcurrentOps },
+  } };
+}
+
+export const diffLimits = {
+  maxFiles: z.number().int().min(1).max(200).optional(),
+  maxPatchBytes: z.number().int().min(1).max(MAX_FILE_BYTES).optional(),
+};
+
+export function registerConsoleActions(server, { store, runner, consoleDb, guarded, ok, meta }) {
+  const thread = { threadId: z.string().min(1).max(256) };
+  const cursor = z.object({ offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), stamp: z.string().regex(/^[a-f0-9]{24}$/), skipping: z.boolean() });
+  function register(name, title, shape, handler) {
+    server.registerTool(name, { title, inputSchema: z.object(shape).strict(), _meta: meta },
+      guarded(async args => ok(msg(title), await handler(args))));
+  }
+  register('console_diff', 'Workspace diff', thread, ({ threadId }) => collectGitDiff(taskContext(store, threadId)));
+  register('console_stop', 'Stop managed operation', thread, ({ threadId }) => {
+    const { task, record } = taskContext(store, threadId);
+    const result = runner.stopManagedTask({ threadId: task.id, taskId: record?.task_id });
+    if (!result.stopped && record?.status === 'running') throw consoleError('operation_not_owned', 'This runner does not own the active process.');
+    return { stopped: result.stopped, alreadyFinished: result.alreadyFinished };
+  });
+  register('console_clean_worktree', 'Clean managed worktree', { ...thread, confirmUnmerged: z.boolean().optional() },
+    ({ threadId, confirmUnmerged }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged));
+  register('console_review', 'Review workspace changes.', thread, ({ threadId }) => {
+    const ctx = taskContext(store, threadId);
+    return { op: runner.startReview({ threadId: ctx.task.id, taskId: ctx.record && managedId(ctx.record), cwd: workspace(ctx) }) };
+  });
+  register('console_events', 'Task events', { ...thread, cursor: cursor.nullable().optional() },
+    ({ threadId, cursor }) => readEvents(store, taskContext(store, threadId).record, cursor));
+  register('console_diagnostics', 'Diagnostics bundle', {}, () => diagnostics(store, runner, consoleDb));
+}

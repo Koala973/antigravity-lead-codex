@@ -6,7 +6,7 @@
 
 1. **动态页顶部悬浮进度卡（零额度本地提炼）**：
    - 固定悬浮在「动态」流最上方，视觉与 `minimal` / `glow` 两套风格及浅/深色主题完全统一。
-   - **中文概览**：优先提炼线程最新中文阶段播报或完成摘要为一句清晰进度；当最新活动为英文思考、命令、工具调用、搜索或英文回复时，通过纯本地零延迟、零额度规则引擎映射为自然中文一句概览。
+   - **双语概览**：根据持久化的 `locale` 本地提炼当前进展；英文为默认，简体中文使用中文语义规则。
    - **真实多步骤进度表（仿反重力 1、2、3 步清单）**：严格按线程自身真实数据提取步骤（`plan` 计划项 / 显式勾选与编号清单 → 多条阶段播报 `phase: 'commentary'` 或多轮 `agentMessage` → 子代理活动 `subAgentActivity`）；无真实多步骤时保持紧凑单句概览，绝不捏造步骤。支持点击卡片头展开/收起步骤表（窄屏 `<= 640px` 默认折叠，宽屏自动展开，状态跨刷新保持）。
 2. **思考与工具调用补全 + 双模式可选展示**：
    - 后端补全读取本地库里的 `mcpToolCall`（工具）与 `webSearch`（搜索），与现有 `reasoning`（思考）、`commandExecution`（命令）、`fileChange`（文件）统一归入过程流。
@@ -18,6 +18,7 @@
    - 沿用 `console.sqlite` 的 `ui_prefs` 表与 `console_ui_prefs` 工具，新增 2 项偏好：
      ```json
      {
+       "locale": "en",
        "uiStyle": "minimal",
        "catEnabled": true,
        "catLinkTaskStatus": false,
@@ -31,14 +32,14 @@
 
 1. **`plugins/codex-console/server/console-db.mjs` & `index.mjs`**：
    - `DEFAULT_UI_PREFS` 扩展 `progressCardEnabled: true` 与 `traceDisplayMode: 'grouped'`（仅允许 `'grouped' | 'expanded'`）。
-   - `console_ui_prefs` 的严格参数校验与 `resetUiPrefs()` 覆盖全部 5 项设置。
+   - `console_ui_prefs` 的严格参数校验与 `resetUiPrefs()` 覆盖全部设置（含 `locale`）。
 2. **`plugins/codex-console/server/progress-summary.mjs`（新增纯函数模块）**：
    - `buildThreadProgress({ task, items, subAgentItems })`：零依赖纯函数，输出：
      ```js
      {
        statusCode, statusLabel, statusTone,
-       summary,          // 一句中文最新进展概览（<= 96 字）
-       currentAction,    // 可选：运行中时的当前微动作中文提示
+       summary,          // 当前语言的一句最新进展概览（<= 96 字）
+       currentAction,    // 可选：运行中时的当前语言的动作提示
        steps,            // [{ index, title, status: 'done'|'in_progress'|'pending'|'failed' }]
        completedSteps,
        totalSteps,
@@ -55,7 +56,7 @@
 
 - `main.js` & `styles.css`：
   - `TRACE_LABELS` 补全 `mcpToolCall -> '工具'`、`webSearch -> '搜索'`。
-  - 「动态」页顶部渲染可悬浮/停靠的 `.progress-card`（受 `uiPrefs.progressCardEnabled` 控制），含 2–4 字状态标签、一句中文概览、多步骤进度计数与迷你进度条，以及点击展开/收起的 `1、2、3` 步骤表；完整适配 `minimal` 与 `glow` 双风格及浅深色/窄屏。
+  - 「动态」页顶部渲染可悬浮/停靠的 `.progress-card`（受 `uiPrefs.progressCardEnabled` 控制），含 2–4 字状态标签、一句当前语言的概览、多步骤进度计数与迷你进度条，以及点击展开/收起的 `1、2、3` 步骤表；完整适配 `minimal` 与 `glow` 双风格及浅深色/窄屏。
   - 「动态」页子导航栏新增 `#btnToggleTraceMode`（与设置页双向同步）；`grouped` 模式下按连续段渲染 `<details class="trace-group">` 胶囊，跨刷新保留用户已展开的分组和明细行。
   - 「设置」页新增「动态显示」卡片并将「恢复默认选项」统一置于设置页底部。
 

@@ -1823,3 +1823,121 @@ details.trace-row summary:hover { background: var(--bg-hover); }
     border-bottom: 1px solid var(--line-0);
   }
 }
+
+/* ---------------- Managed runs and review ---------------- */
+.diff-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.diff-file {
+  margin-bottom: 8px;
+  border: 1px solid var(--line-0);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.diff-file .git-row {
+  border: 0;
+  margin: 0;
+}
+
+.diff-file-title,
+.diff-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diff-patch {
+  padding: 0 10px 8px;
+}
+
+.diff-patch > summary {
+  cursor: pointer;
+  color: var(--text-1);
+  padding-block: 5px;
+}
+
+.diff-code {
+  margin: 4px 0;
+  padding: 4px 0;
+  overflow-x: auto;
+  background: var(--bg-page);
+  border-radius: 5px;
+  font: var(--fs-xs) / 1.6 var(--font-mono, monospace);
+}
+
+.diff-line {
+  display: block;
+  min-width: max-content;
+  padding-inline: 8px;
+}
+
+.diff-meta { color: var(--text-2); }
+.diff-hunk-head { color: var(--violet-ink, var(--text-1)); font-weight: 700; }
+.diff-add { background: color-mix(in srgb, #22c55e 17%, transparent); }
+.diff-delete { background: color-mix(in srgb, #f43f5e 17%, transparent); }
+
+.diff-pick {
+  margin: 8px 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.live-logs,
+.cleanup-confirmation {
+  max-width: 82ch;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line-0);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+
+.live-logs .detail-section-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+}
+
+.live-logs ol {
+  display: grid;
+  gap: 5px;
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
+  font-size: var(--fs-xs);
+}
+
+.live-logs li {
+  display: grid;
+  gap: 2px;
+}
+
+.live-logs li span {
+  color: var(--text-2);
+  white-space: pre-wrap;
+}
+
+.cleanup-confirmation {
+  margin: 8px clamp(16px, 2.4vw, 28px);
+  border-color: var(--red);
+}
+
+.cleanup-confirmation p {
+  margin: 4px 0;
+}
+
+.settings-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}

@@ -81,7 +81,7 @@ jobs:
           npm run build:ui
 
       - name: Verify Built UI Bundle Matches Source
-        run: git diff --exit-code -- plugins/codex-console/dist/
+        run: git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins/codex-console/dist/
 
       - name: Run Wave 1 Hygiene & Guard Tests
         run: node --no-warnings tests/test-wave1-guards.mjs
@@ -91,6 +91,11 @@ jobs:
 
       - name: Run MCP Server & Console Tests
         run: node --no-warnings tests/test-mcp-console.mjs
+
+      - name: Run Wave 3 acceptance tests
+        shell: bash
+        run: |
+          for suite in tests/test-wave3-*.mjs; do node --no-warnings "$suite"; done
 
       - name: Run Dispatcher & Hook Unit Tests
         run: python -m unittest discover -s tests -p "test_*.py" -v

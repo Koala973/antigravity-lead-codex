@@ -29,7 +29,7 @@ function testWorkflowsAndCommunityFiles() {
   assert.match(ci, /timeout-minutes:/);
   assert.match(ci, /ubuntu-latest/);
   assert.match(ci, /macos-latest/);
-  assert.match(ci, /git diff --exit-code -- plugins\/codex-console\/dist\//);
+  assert.match(ci, /git -c core\.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins\/codex-console\/dist\//);
   assert.match(ci, /scripts\/check-version\.mjs/);
   assert.match(ci, /scripts\/verify-mcp-handshake\.mjs/);
 

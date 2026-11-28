@@ -35,7 +35,7 @@ bash scripts/privacy-check.sh
 
 # 3. Rebuild UI bundle and confirm dist/app.html is in sync
 (cd plugins/codex-console && npm run build:ui)
-git diff --exit-code -- plugins/codex-console/dist/
+git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins/codex-console/dist/
 
 # 4. Run automated test suites
 node --no-warnings tests/test-wave1-guards.mjs

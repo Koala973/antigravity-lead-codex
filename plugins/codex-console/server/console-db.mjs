@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DEFAULT_UI_PREFS = Object.freeze({
+  locale: 'en',
   uiStyle: 'minimal',
   catEnabled: true,
   catLinkTaskStatus: false,
@@ -46,6 +47,7 @@ function sanitizeMetaValue(val) {
 }
 
 function validUiPref(key, value) {
+  if (key === 'locale') return value === 'en' || value === 'zh-CN';
   if (key === 'uiStyle') return value === 'minimal' || value === 'glow';
   if (key === 'traceDisplayMode') return value === 'grouped' || value === 'expanded';
   return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled'].includes(key) && typeof value === 'boolean';
@@ -140,7 +142,7 @@ export class ConsoleDB {
       const updateStmt = this.db.prepare(`
         UPDATE console_ops
         SET status = 'interrupted',
-            error_text = COALESCE(error_text, 'MCP 服务重启，上次托管后台操作已中断（如有残留工作树请检查清理）'),
+            error_text = COALESCE(error_text, 'The MCP server restarted and interrupted the background operation. Check for any remaining worktree.'),
             meta_json = ?,
             finished_at = COALESCE(finished_at, ?),
             duration_ms = COALESCE(duration_ms, ?)
@@ -214,11 +216,11 @@ export class ConsoleDB {
 
   setUiPrefs(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      throw new TypeError('界面选项需要使用对象');
+      throw new TypeError('UI preferences must be an object.');
     }
     const entries = Object.entries(patch);
     for (const [key, value] of entries) {
-      if (!validUiPref(key, value)) throw new TypeError(`无效的界面选项 ${key}`);
+      if (!validUiPref(key, value)) throw new TypeError(`Invalid UI preference: ${key}`);
     }
     const write = this.db.prepare(`
       INSERT INTO ui_prefs (key, value, updated_at) VALUES (?, ?, ?)
