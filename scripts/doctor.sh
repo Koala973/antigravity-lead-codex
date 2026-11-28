@@ -21,11 +21,12 @@ fail() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*"; FAIL=$((FAIL + 1)); }
 echo "=== Antigravity-Lead-Codex Doctor ==="
 echo "OS: $(uname -s) $(uname -m)"
 
-# 1. Check Node >= 22.5 + node:sqlite
+# 1. Check Node >= 22.5 + node:sqlite (including --experimental-sqlite on 22.5-22.12)
 NODE_BIN=""
 for cand in "${CODEX_CONSOLE_NODE_BIN:-}" "$(command -v node || true)" /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.local/bin/node"; do
   [[ -n "$cand" && -x "$cand" ]] || continue
-  if "$cand" --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1; then
+  if "$cand" --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1 || \
+     "$cand" --no-warnings --experimental-sqlite -e "require('node:sqlite')" >/dev/null 2>&1; then
     NODE_BIN="$cand"
     break
   fi
@@ -72,7 +73,7 @@ else
 fi
 
 # 4. Check installed plugins & artifacts
-if [[ -f "$CONSOLE_DIR/plugin.json" && -f "$CONSOLE_DIR/dist/app.html" && -x "$CONSOLE_DIR/bin/run-server.sh" ]]; then
+if [[ -f "$CONSOLE_DIR/plugin.json" && -f "$CONSOLE_DIR/dist/app.html" && ( -f "$CONSOLE_DIR/bin/boot.mjs" || -x "$CONSOLE_DIR/bin/run-server.sh" ) ]]; then
   ok "codex-console plugin files intact ($CONSOLE_DIR)"
 else
   fail "codex-console plugin incomplete or not installed at $CONSOLE_DIR"
@@ -91,7 +92,9 @@ else
 fi
 
 # 5. Live MCP stdio handshake smoke test (initialize + tools/list + resources/read)
-if [[ -n "$NODE_BIN" && -x "$CONSOLE_DIR/bin/run-server.sh" && -d "$CONSOLE_DIR/node_modules" ]]; then
+LAUNCHER_ENTRY="$CONSOLE_DIR/bin/boot.mjs"
+[[ -f "$LAUNCHER_ENTRY" ]] || LAUNCHER_ENTRY="$CONSOLE_DIR/bin/run-server.sh"
+if [[ -n "$NODE_BIN" && -f "$LAUNCHER_ENTRY" && -d "$CONSOLE_DIR/node_modules" ]]; then
   TMP_DATA="$(mktemp -d)"
   trap 'rm -rf "$TMP_DATA"' EXIT
   EXPECTED_VER="$(cd "$CONSOLE_DIR" && "$NODE_BIN" -p "require('./package.json').version" 2>/dev/null || true)"
@@ -99,15 +102,16 @@ if [[ -n "$NODE_BIN" && -x "$CONSOLE_DIR/bin/run-server.sh" && -d "$CONSOLE_DIR/
   if [[ -f "$SCRIPT_DIR/verify-mcp-handshake.mjs" ]]; then
     if [[ -n "$EXPECTED_VER" ]]; then
       "$NODE_BIN" --no-warnings "$SCRIPT_DIR/verify-mcp-handshake.mjs" \
-        "$CONSOLE_DIR/bin/run-server.sh" --data-dir "$TMP_DATA" --expected-version "$EXPECTED_VER" >/dev/null 2>&1 && HANDSHAKE_OK=1
+        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" --expected-version "$EXPECTED_VER" >/dev/null 2>&1 && HANDSHAKE_OK=1
     else
       "$NODE_BIN" --no-warnings "$SCRIPT_DIR/verify-mcp-handshake.mjs" \
-        "$CONSOLE_DIR/bin/run-server.sh" --data-dir "$TMP_DATA" >/dev/null 2>&1 && HANDSHAKE_OK=1
+        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" >/dev/null 2>&1 && HANDSHAKE_OK=1
     fi
   else
     "$NODE_BIN" --no-warnings -e '
       import { spawn } from "node:child_process";
-      const child = spawn("bash", [process.argv[1], "--data-dir", process.argv[2]], { stdio: ["pipe", "pipe", "pipe"] });
+      const isJs = process.argv[1].endsWith(".mjs");
+      const child = spawn(isJs ? process.execPath : "bash", [process.argv[1], "--data-dir", process.argv[2]], { stdio: ["pipe", "pipe", "pipe"] });
       const pending = new Map();
       let buf = "", nextId = 1;
       const rpc = (method, params = {}) => new Promise((resolve, reject) => {
@@ -145,7 +149,7 @@ if [[ -n "$NODE_BIN" && -x "$CONSOLE_DIR/bin/run-server.sh" && -d "$CONSOLE_DIR/
         child.kill();
         process.exit(0);
       })().catch(() => { child.kill(); process.exit(1); });
-    ' "$CONSOLE_DIR/bin/run-server.sh" "$TMP_DATA" "$EXPECTED_VER" >/dev/null 2>&1 && HANDSHAKE_OK=1
+    ' "$LAUNCHER_ENTRY" "$TMP_DATA" "$EXPECTED_VER" >/dev/null 2>&1 && HANDSHAKE_OK=1
   fi
   if [[ "$HANDSHAKE_OK" -eq 1 ]]; then
     ok "MCP stdio handshake (initialize + tools/list + resources/read) passed"

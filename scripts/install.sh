@@ -75,7 +75,8 @@ find_node22() {
   local b
   for b in "${candidates[@]}"; do
     [[ -n "$b" && -x "$b" ]] || continue
-    if "$b" --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1; then
+    if "$b" --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1 || \
+       "$b" --no-warnings --experimental-sqlite -e "require('node:sqlite')" >/dev/null 2>&1; then
       printf '%s\n' "$b"
       return 0
     fi
@@ -155,6 +156,7 @@ for entry in "$SOURCE_DIR/plugins/codex-console"/*; do
   cp -R "$entry" "$PLUGINS_DIR/codex-console/"
 done
 chmod +x "$PLUGINS_DIR/codex-console/bin/run-server.sh"
+[[ -f "$PLUGINS_DIR/codex-console/bin/boot.mjs" ]] && chmod +x "$PLUGINS_DIR/codex-console/bin/boot.mjs"
 
 if [[ "$SKIP_UI_BUILD" -eq 1 && -f "$PLUGINS_DIR/codex-console/dist/app.html" ]]; then
   log "Installing production Node.js dependencies for codex-console (npm ci --omit=dev; reusing prebuilt dist/app.html)..."
@@ -171,6 +173,7 @@ if [[ "$MODE" == "all" ]]; then
   rm -rf "$PLUGINS_DIR/codex-auto-router"
   cp -R "$SOURCE_DIR/plugins/codex-auto-router" "$PLUGINS_DIR/codex-auto-router"
   chmod +x "$PLUGINS_DIR/codex-auto-router/hooks/allow_dispatch.py"
+  [[ -f "$PLUGINS_DIR/codex-auto-router/hooks/run_hook.mjs" ]] && chmod +x "$PLUGINS_DIR/codex-auto-router/hooks/run_hook.mjs"
   ok "codex-auto-router installed."
 
   log "Installing skill: multi-agent-dispatch -> $SKILLS_DIR/multi-agent-dispatch"
@@ -181,12 +184,15 @@ if [[ "$MODE" == "all" ]]; then
 fi
 
 # 3. Hot-reload Antigravity MCP server if running inside an Antigravity shell
+# Pass CSRF token via stdin (-K -) so it never appears in process argv (`ps`).
 if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
   LS_ADDR="${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}"
-  if curl -sf -H "Content-Type: application/json" \
-      -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
-      -d '{"serverName":"codex-console_codex_console"}' \
-      "http://${LS_ADDR}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1; then
+  ESCAPED_CSRF="${ANTIGRAVITY_CSRF_TOKEN//\\/\\\\}"
+  ESCAPED_CSRF="${ESCAPED_CSRF//\"/\\\"}"
+  if printf 'header = "Content-Type: application/json"\nheader = "x-codeium-csrf-token: %s"\n' "$ESCAPED_CSRF" | \
+      curl -sf -K - \
+        -d '{"serverName":"codex-console_codex_console"}' \
+        "http://${LS_ADDR}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1; then
     ok "Triggered live Antigravity MCP hot-reload."
   fi
 fi

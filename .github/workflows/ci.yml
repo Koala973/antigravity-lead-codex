@@ -15,7 +15,6 @@ concurrency:
 
 jobs:
   test:
-    # Wave 2 adds windows-latest once bash/fcntl dependencies are removed.
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +29,12 @@ jobs:
             node-version: "22"
             python-version: "3.10"
           - os: macos-latest
+            node-version: "24"
+            python-version: "3.12"
+          - os: windows-latest
+            node-version: "22"
+            python-version: "3.10"
+          - os: windows-latest
             node-version: "24"
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
@@ -52,18 +57,20 @@ jobs:
         run: node scripts/check-version.mjs
 
       - name: Privacy & Secret Scan
+        shell: bash
         run: bash scripts/privacy-check.sh
 
       - name: Syntax Check Shell, Python & JS Modules
+        shell: bash
         run: |
           bash -n scripts/install.sh
           bash -n scripts/doctor.sh
           bash -n scripts/package-release.sh
           bash -n scripts/privacy-check.sh
           bash -n plugins/codex-console/bin/run-server.sh
-          python3 -m py_compile skills/multi-agent-dispatch/scripts/dispatch.py
-          python3 -m py_compile plugins/codex-auto-router/hooks/allow_dispatch.py
-          for f in plugins/codex-console/server/*.mjs scripts/*.mjs tests/*.mjs; do
+          python -m py_compile skills/multi-agent-dispatch/scripts/dispatch.py
+          python -m py_compile plugins/codex-auto-router/hooks/allow_dispatch.py
+          for f in plugins/codex-console/server/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
             node --check "$f"
           done
 
@@ -79,13 +86,18 @@ jobs:
       - name: Run Wave 1 Hygiene & Guard Tests
         run: node --no-warnings tests/test-wave1-guards.mjs
 
+      - name: Run Wave 2 Security, Process & Cross-Platform Tests
+        run: node --no-warnings tests/test-wave2-hardening.mjs
+
       - name: Run MCP Server & Console Tests
         run: node --no-warnings tests/test-mcp-console.mjs
 
       - name: Run Dispatcher & Hook Unit Tests
-        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+        run: python -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Verify Real Install, Doctor & MCP Stdio Handshake
+      - name: Verify Real Install, Doctor & MCP Stdio Handshake (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
           EXPECTED_VERSION="$(node -p "require('./plugins/codex-console/package.json').version")"
@@ -96,13 +108,41 @@ jobs:
             GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash scripts/install.sh "$mode" --no-build --yes
             GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash scripts/doctor.sh
             node --no-warnings scripts/verify-mcp-handshake.mjs \
-              "$TMP_CFG/plugins/codex-console/bin/run-server.sh" \
+              "$TMP_CFG/plugins/codex-console/bin/boot.mjs" \
               --expected-version "$EXPECTED_VERSION"
             rm -rf "$TMP_CFG" "$TMP_CODEX"
           done
 
+      - name: Verify Real Install, Doctor & MCP Stdio Handshake (Windows Native)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = (node -p "require('./plugins/codex-console/package.json').version").Trim()
+          foreach ($mode in @('--all', '--console-only')) {
+            $tmpCfg = Join-Path ([System.IO.Path]::GetTempPath()) ("alc-cfg-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $tmpCodex = Join-Path ([System.IO.Path]::GetTempPath()) ("alc-codex-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Force -Path $tmpCfg, $tmpCodex | Out-Null
+            try {
+              $env:GEMINI_CONFIG_DIR = $tmpCfg
+              $env:CODEX_HOME = $tmpCodex
+              Write-Host "=== Testing install.ps1 $mode --no-build --yes ==="
+              & .\scripts\install.ps1 $mode --no-build --yes
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & .\scripts\doctor.ps1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              node --no-warnings scripts/verify-mcp-handshake.mjs `
+                (Join-Path $tmpCfg "plugins\codex-console\bin\boot.mjs") `
+                --expected-version $expectedVersion
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpCfg, $tmpCodex
+            }
+          }
+
       - name: Smoke-Test Prebuilt UI Release Archive
         if: matrix.os == 'ubuntu-latest' && matrix.node-version == '22'
+        shell: bash
         run: |
           set -euo pipefail
           EXPECTED_VERSION="$(node -p "require('./plugins/codex-console/package.json').version")"
@@ -121,5 +161,5 @@ jobs:
           GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash "$UNPACKED/scripts/install.sh" --no-build --yes
           GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash "$UNPACKED/scripts/doctor.sh"
           node --no-warnings "$UNPACKED/scripts/verify-mcp-handshake.mjs" \
-            "$TMP_CFG/plugins/codex-console/bin/run-server.sh" \
+            "$TMP_CFG/plugins/codex-console/bin/boot.mjs" \
             --expected-version "$EXPECTED_VERSION"

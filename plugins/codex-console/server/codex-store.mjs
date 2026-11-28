@@ -4,29 +4,48 @@ import path from 'node:path';
 import os from 'node:os';
 import { buildThreadProgress, unwrapStructuredReply } from './progress-summary.mjs';
 
+const REQUIRED_STATE_COLUMNS = ['id', 'updated_at', 'cwd', 'source'];
+
 function stateDir(configured, defaultDir) {
   const value = configured || defaultDir;
-  return value === '~' ? os.homedir() : value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value;
+  return value === '~' ? os.homedir()
+    : value.startsWith('~/') || value.startsWith('~\\') ? path.join(os.homedir(), value.slice(2)) : value;
 }
 
-function withReadOnlyDb(dbFile, fn, fallback) {
-  if (!dbFile || !fs.existsSync(dbFile)) return fallback;
+function queryReadOnlyDb(dbFile, fn, fallback) {
+  if (!dbFile || !fs.existsSync(dbFile)) {
+    return { ok: true, missing: true, value: fallback, error: null };
+  }
   let db = null;
   try {
     db = new DatabaseSync(dbFile, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 2000;');
-    return fn(db);
-  } catch {
-    return fallback;
+    return { ok: true, missing: false, value: fn(db), error: null };
+  } catch (err) {
+    return { ok: false, missing: false, value: fallback, error: err?.message || String(err) };
   } finally {
     if (db) {
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
+      try { db.close(); } catch { /* ignore */ }
     }
   }
+}
+
+function withReadOnlyDb(dbFile, fn, fallback, errors) {
+  const result = queryReadOnlyDb(dbFile, fn, fallback);
+  if (!result.ok) {
+    const message = `${path.basename(dbFile)} 查询异常: ${result.error}`;
+    if (!errors) throw new Error(message);
+    errors.push(message);
+  }
+  return result.value;
+}
+
+function tableColumns(db, tableName) {
+  return new Set(db.prepare(`PRAGMA table_info(${tableName})`).all().map(r => r.name));
+}
+
+function tableNames(db) {
+  return new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(r => r.name));
 }
 
 function readDispatchState(statePath) {
@@ -87,11 +106,12 @@ function dispatchMessages(record, task) {
 
 function parseWorktreeLabel(cwd) {
   if (!cwd) return null;
-  let m = cwd.match(/\/worktrees\/([^/]+)\/([^/]+)$/);
+  const norm = String(cwd).replace(/\\/g, '/');
+  let m = norm.match(/\/worktrees\/([^/]+)\/([^/]+)$/);
   if (m) return `${m[1]}/${m[2]}`;
-  m = cwd.match(/\.codex\/worktrees\/([^/]+)/);
+  m = norm.match(/\.codex\/worktrees\/([^/]+)/);
   if (m) return m[1];
-  m = cwd.match(/\/worktrees\/([^/]+)/);
+  m = norm.match(/\/worktrees\/([^/]+)/);
   if (m) return m[1];
   return null;
 }
@@ -151,13 +171,15 @@ function deriveProjectName(row, projectsById, projectRoots, dispatchTask) {
     return path.basename(dispatchTask.repo_root);
   }
   const cwd = row.cwd || '';
+  const normCwd = cwd.replace(/\\/g, '/');
   for (const pr of projectRoots) {
-    if (cwd === pr.path || cwd.startsWith(pr.path + '/')) {
+    const normPr = String(pr.path || '').replace(/\\/g, '/');
+    if (normCwd === normPr || normCwd.startsWith(normPr + '/')) {
       return pr.projectName;
     }
   }
-  if (cwd.includes('/worktrees/')) {
-    const m = cwd.match(/\/worktrees\/([^/]+)/);
+  if (normCwd.includes('/worktrees/')) {
+    const m = normCwd.match(/\/worktrees\/([^/]+)/);
     if (m) return m[1];
   }
   if (cwd && cwd !== '/' && cwd !== '/private/tmp' && cwd !== '/tmp') {
@@ -263,7 +285,7 @@ function readSubAgentItems(db, threadId) {
 function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
   const dispatchTerminal =
     dispatchTask &&
-    ['completed', 'failed', 'cleaned', 'cancelled', 'timed_out', 'stopped', 'partial', 'blocked'].includes(
+    ['completed', 'failed', 'cleaned', 'partial_cleaned', 'cancelled', 'timed_out', 'stopped', 'partial', 'blocked'].includes(
       dispatchTask.status
     );
 
@@ -292,11 +314,13 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
   ) {
     return { code: 'failed', label: '执行异常', tone: 'danger' };
   }
-  if (dispatchTask?.status === 'cleaned') {
+  if (dispatchTask?.status === 'cleaned' || dispatchTask?.status === 'partial_cleaned') {
     return {
       code: 'exec_done',
-      label: dispatchTask.exit_code === 124 ? '已清理(曾超时)' : 'CLI 已清理',
-      tone: 'muted',
+      label: dispatchTask.status === 'partial_cleaned'
+        ? '已部分清理(分支未删)'
+        : dispatchTask.exit_code === 124 ? '已清理(曾超时)' : 'CLI 已清理',
+      tone: dispatchTask.status === 'partial_cleaned' ? 'warning' : 'muted',
     };
   }
   if (dispatchTask?.status === 'blocked' || dispatchTask?.status === 'partial') {
@@ -325,7 +349,64 @@ export class CodexStore {
     this.historyDbPath = path.join(this.codexHome, 'thread_history_1.sqlite');
   }
 
+  _probeSchemas() {
+    const warnings = [];
+    const errors = [];
+
+    const stateProbe = queryReadOnlyDb(
+      this.stateDbPath,
+      (db) => {
+        const tables = tableNames(db);
+        if (!tables.has('threads')) {
+          return { missingTable: 'threads', missingColumns: [], hasUpdatedAtMs: false };
+        }
+        const cols = tableColumns(db, 'threads');
+        const missingColumns = REQUIRED_STATE_COLUMNS.filter(col => !cols.has(col));
+        return {
+          missingTable: null,
+          missingColumns,
+          hasUpdatedAtMs: cols.has('updated_at_ms'),
+        };
+      },
+      null
+    );
+    if (!stateProbe.ok) {
+      errors.push(`state_5.sqlite 读取失败: ${stateProbe.error}`);
+    } else if (!stateProbe.missing && stateProbe.value) {
+      if (stateProbe.value.missingTable) {
+        warnings.push(`state_5.sqlite 缺少必需数据表 "${stateProbe.value.missingTable}"，Codex SQLite Schema 可能已变更`);
+      } else if (stateProbe.value.missingColumns.length) {
+        warnings.push(`state_5.sqlite.threads 缺少关键列 (${stateProbe.value.missingColumns.join(', ')})，Codex SQLite Schema 可能不兼容`);
+      }
+    }
+
+    for (const [file, tables] of [
+      [this.goalsDbPath, { thread_goals: ['thread_id'] }],
+      [this.queueDbPath, { queued_items: ['thread_id', 'id', 'payload_json', 'queue_order', 'created_at_ms'] }],
+      [this.historyDbPath, {
+        thread_turns: ['thread_id', 'turn_id', 'rollout_ordinal', 'status', 'started_at', 'completed_at', 'duration_ms', 'error_json'],
+        thread_items: ['thread_id', 'turn_id', 'item_id', 'rollout_ordinal', 'created_at_ms', 'item_type', 'item_json'],
+      }],
+    ]) {
+      const result = queryReadOnlyDb(file, db => {
+        for (const [table, required] of Object.entries(tables)) {
+          const columns = tableColumns(db, table);
+          const missing = required.filter(column => !columns.has(column));
+          if (missing.length) warnings.push(`${path.basename(file)}.${table} 缺少关键列 (${missing.join(', ')})`);
+        }
+      }, null);
+      if (!result.ok) errors.push(`${path.basename(file)} 读取失败: ${result.error}`);
+    }
+
+    return {
+      schemaWarning: warnings.length ? warnings.join('；') : null,
+      dbError: errors.length ? errors.join('；') : null,
+      hasUpdatedAtMs: Boolean(stateProbe.value?.hasUpdatedAtMs),
+    };
+  }
+
   getHealth() {
+    const probe = this._probeSchemas();
     return {
       codexHome: this.codexHome,
       stateDbExists: fs.existsSync(this.stateDbPath),
@@ -333,28 +414,187 @@ export class CodexStore {
       queueDbExists: fs.existsSync(this.queueDbPath),
       historyDbExists: fs.existsSync(this.historyDbPath),
       dispatchStateExists: fs.existsSync(this.dispatchFile),
+      schemaWarning: probe.schemaWarning,
+      dbError: probe.dbError,
+    };
+  }
+
+  _loadDispatchTasks() {
+    const dispatchState = readDispatchState(this.dispatchFile);
+    return Object.entries(dispatchState.tasks || {})
+      .filter(([, task]) => task && typeof task === 'object' && (
+        task.backend ? ['codex', 'auto'].includes(task.backend) : !String(task.session_id || '').startsWith('sess_')
+      ))
+      .map(([id, task]) => ({ ...task, task_id: task.task_id || id }));
+  }
+
+  _buildTaskCard(row, {
+    pref,
+    goal,
+    dispatchTask,
+    latestTurn,
+    durationMs,
+    latestReplyText,
+    spawnEdge,
+    childEdges,
+    projectsById,
+    projectRoots,
+    queuedCount,
+    threadBindings,
+    threadOps,
+  }) {
+    const subMeta = parseSubagentMeta(row);
+    const isSubagent = subMeta.isSubagent || Boolean(spawnEdge);
+    const projectName = deriveProjectName(row, projectsById, projectRoots, dispatchTask);
+    const worktreeLabel = parseWorktreeLabel(row.cwd || dispatchTask?.worktree_path);
+    const status = computeEffectiveStatus({ thread: row, goal, latestTurn, dispatchTask });
+    const updatedMs = row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0);
+    const createdMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : updatedMs);
+    const durationSec = goal?.time_used_seconds
+      ? Number(goal.time_used_seconds)
+      : Math.round((durationMs || Math.max(0, updatedMs - createdMs)) / 1000);
+
+    const pinned = pref ? pref.pinned : Boolean(row.is_pinned);
+    const title = cleanDisplayTitle({
+      customTitle: pref?.customTitle,
+      threadName: row.name,
+      dispatchTask,
+      rawTitle: row.title,
+      preview: row.preview,
+      agentNickname: subMeta.nickname || row.agent_nickname,
+      agentPath: subMeta.agentPath,
+      id: row.id,
+    });
+
+    const latestReplyRaw = unwrapStructuredReply(latestReplyText || row.preview || '');
+    const latestReply = latestReplyRaw.replace(/\s+/g, ' ').trim().slice(0, 220);
+
+    const isManagedDispatch =
+      Boolean(dispatchTask) ||
+      (row.git_branch || '').startsWith('agy-worker/') ||
+      (row.cwd || '').includes('multi-agent-dispatch');
+    const isExec = row.source === 'exec' || row.originator === 'codex_exec' || isManagedDispatch;
+
+    return {
+      id: row.id,
+      shortId: row.id.slice(0, 8),
+      title,
+      customTitle: pref?.customTitle || null,
+      rawTitle: (row.title || '').slice(0, 400),
+      projectName,
+      worktreeLabel,
+      cwd: row.cwd || '',
+      branch: row.git_branch || dispatchTask?.branch || '',
+      model: row.model || dispatchTask?.model || '',
+      reasoningEffort: row.reasoning_effort || dispatchTask?.effort || '',
+      source: row.source || '',
+      originator: row.originator || '',
+      isExec,
+      isManagedDispatch,
+      isAgyDispatched: isExec,
+      isSubagent,
+      parentThreadId: subMeta.parentThreadId || spawnEdge?.parent_thread_id || null,
+      childCount: childEdges.length,
+      agentNickname: subMeta.nickname || row.agent_nickname || null,
+      agentRole: row.agent_role || null,
+      pinned,
+      pinnedAt: pref?.pinnedAt || null,
+      hidden: Boolean(pref?.hidden),
+      archived: Boolean(row.archived),
+      tokensUsed: Number(goal?.tokens_used || row.tokens_used || 0),
+      durationSec,
+      createdAtMs: createdMs,
+      updatedAtMs: updatedMs,
+      status,
+      goal: goal
+        ? {
+            goalId: goal.goal_id,
+            objective: goal.objective,
+            status: goal.status,
+            tokenBudget: goal.token_budget,
+            tokensUsed: goal.tokens_used,
+            timeUsedSeconds: goal.time_used_seconds,
+            updatedAtMs: goal.updated_at_ms,
+          }
+        : null,
+      queuedCount,
+      latestReply,
+      latestTurnStatus: latestTurn?.status || null,
+      dispatchTask: dispatchTask
+        ? {
+            taskId: dispatchTask.task_id,
+            status: dispatchTask.status,
+            difficulty: dispatchTask.difficulty,
+            branch: dispatchTask.branch,
+            worktreePath: dispatchTask.worktree_path,
+            repoRoot: dispatchTask.repo_root,
+            isolation: dispatchTask.isolation,
+            sandbox: dispatchTask.sandbox,
+            approvalPolicy: dispatchTask.approval_policy || null,
+            exitCode: dispatchTask.exit_code,
+          }
+        : null,
+      bindingCount: threadBindings.length,
+      changeKeys: threadBindings.map((b) => b.changeKey),
+      runningOpsCount: threadOps.filter((o) => o.status === 'running').length,
+    };
+  }
+
+  _buildSyntheticDispatchCard(record, { pref, result, projectsById, projectRoots, threadBindings, threadOps }) {
+    const id = record.session_id || record.task_id;
+    const cwd = record.workdir || record.worktree_path || record.original_cwd || record.repo_root || '';
+    const summary = result?.report?.summary || result?.summary || record.report?.summary || record.summary || '';
+    const model = record.model || result?.model_used || '';
+    const updatedAtMs = Date.parse(record.updated_at || record.created_at) || 0;
+    const createdAtMs = Date.parse(record.created_at) || updatedAtMs;
+    const title = cleanDisplayTitle({ customTitle: pref?.customTitle, dispatchTask: record, rawTitle: record.title || record.prompt, id });
+    const status = computeEffectiveStatus({ thread: {}, dispatchTask: record });
+    return {
+      id, shortId: id.slice(0, 8), sessionId: record.session_id || null,
+      title, customTitle: pref?.customTitle || null, rawTitle: record.title || title,
+      projectName: deriveProjectName({ cwd }, projectsById, projectRoots, record), cwd, branch: record.branch || '',
+      worktreeLabel: parseWorktreeLabel(record.worktree_path || cwd), model,
+      reasoningEffort: record.effort || '', source: 'dispatch', originator: 'codex_exec',
+      isExec: true, isManagedDispatch: true, isAgyDispatched: true, isSubagent: false, childCount: 0, parentThreadId: null,
+      pinned: Boolean(pref?.pinned), hidden: Boolean(pref?.hidden), pinnedAt: pref?.pinnedAt || null, archived: false,
+      tokensUsed: Number(result?.usage?.total_tokens || 0), durationSec: Math.max(0, Math.round((updatedAtMs - createdAtMs) / 1000)),
+      createdAtMs, updatedAtMs, status, goal: null, queuedCount: 0, summary, latestReply: summary.slice(0, 220),
+      latestTurnStatus: record.status,
+      dispatchTask: {
+        taskId: record.task_id, status: record.status, difficulty: record.difficulty,
+        branch: record.branch, worktreePath: record.worktree_path, repoRoot: record.repo_root,
+        isolation: record.isolation, sandbox: record.sandbox, approvalPolicy: record.approval_policy || null,
+        exitCode: record.exit_code,
+      },
+      bindingCount: threadBindings.length, changeKeys: threadBindings.map(b => b.changeKey),
+      runningOpsCount: threadOps.filter(op => op.status === 'running').length,
     };
   }
 
   getSnapshot({ limit = 160, threadId = null } = {}) {
     const prefsMap = this.consoleDb.getAllPrefs();
-    const dispatchState = readDispatchState(this.dispatchFile);
-    const dispatchTasksList = Object.entries(dispatchState.tasks || {})
-      .filter(([, task]) => task && typeof task === 'object' && (
-        task.backend ? ['codex', 'auto'].includes(task.backend) : !String(task.session_id || '').startsWith('sess_')
-      ))
-      .map(([id, task]) => ({ ...task, task_id: task.task_id || id }));
+    const dispatchTasksList = this._loadDispatchTasks();
     const dispatchBySession = new Map(dispatchTasksList.filter(t => t.session_id).map(t => [t.session_id, t]));
     const includedIds = [...dispatchBySession.keys()];
     if (threadId) includedIds.push(threadId);
 
-    // 1. Read state_5.sqlite
-    const stateData = withReadOnlyDb(
+    const probe = this._probeSchemas();
+    const stateWarnings = probe.schemaWarning ? [probe.schemaWarning] : [];
+    const dbErrors = probe.dbError ? [probe.dbError] : [];
+
+    // 1. Read state_5.sqlite with unified COALESCE(updated_at_ms, updated_at * 1000) ordering
+    const orderExpr = probe.hasUpdatedAtMs ? 'COALESCE(updated_at_ms, updated_at * 1000)' : 'updated_at';
+    const stateQuery = queryReadOnlyDb(
       this.stateDbPath,
       (db) => {
-        // The desktop client adds project metadata and spawn edges to the
-        // state database. CLI-only installations may have just the threads.
-        const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name));
+        const tables = tableNames(db);
+        if (!tables.has('threads')) {
+          return { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] };
+        }
+        const cols = tableColumns(db, 'threads');
+        if (REQUIRED_STATE_COLUMNS.some(col => !cols.has(col))) {
+          return { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] };
+        }
         const projects = tables.has('projects') ? db.prepare('SELECT id, name FROM projects').all() : [];
         const roots = tables.has('project_roots') && tables.has('projects') ? db.prepare(`
           SELECT pr.project_id, pr.path, p.name AS project_name
@@ -363,18 +603,27 @@ export class CodexStore {
         `).all() : [];
         const threads = db.prepare(`
           SELECT * FROM threads
-          WHERE id IN (SELECT id FROM threads ORDER BY updated_at DESC LIMIT ?)
+          WHERE id IN (SELECT id FROM threads ORDER BY ${orderExpr} DESC LIMIT ?)
              OR id IN (SELECT value FROM json_each(?))
-          ORDER BY updated_at DESC
+          ORDER BY ${orderExpr} DESC
         `).all(limit, JSON.stringify(includedIds));
         const totalRow = db.prepare('SELECT COUNT(*) AS c FROM threads').get();
-        const spawnEdges = tables.has('thread_spawn_edges') ? db.prepare(
-          'SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges'
-        ).all() : [];
+        let spawnEdges = [];
+        if (tables.has('thread_spawn_edges') && threads.length) {
+          const ids = threads.map(t => t.id);
+          const ph = ids.map(() => '?').join(',');
+          spawnEdges = db.prepare(`
+            SELECT parent_thread_id, child_thread_id, status
+            FROM thread_spawn_edges
+            WHERE parent_thread_id IN (${ph}) OR child_thread_id IN (${ph})
+          `).all(...ids, ...ids);
+        }
         return { projects, roots, threads, totalThreads: totalRow?.c || threads.length, spawnEdges };
       },
       { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] }
     );
+    if (!stateQuery.ok) dbErrors.push(`state_5.sqlite 查询异常: ${stateQuery.error}`);
+    const stateData = stateQuery.value;
 
     const projectsById = new Map(stateData.projects.map((p) => [p.id, p.name]));
     const projectRoots = stateData.roots
@@ -390,31 +639,34 @@ export class CodexStore {
       childrenByParent.set(edge.parent_thread_id, list);
     }
 
-    // 2. Read goals_1.sqlite
-    const goalsMap = withReadOnlyDb(
+    const threadIds = stateData.threads.map((t) => t.id);
+
+    // 2. Read goals_1.sqlite filtered by loaded threadIds (no full-table scan)
+    const goalsMap = threadIds.length ? withReadOnlyDb(
       this.goalsDbPath,
       (db) => {
-        const rows = db.prepare('SELECT * FROM thread_goals').all();
+        const ph = threadIds.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT * FROM thread_goals WHERE thread_id IN (${ph})`).all(...threadIds);
         return new Map(rows.map((r) => [r.thread_id, r]));
       },
-      new Map()
-    );
+      new Map(), dbErrors
+    ) : new Map();
 
-    // 3. Read queue_1.sqlite
-    const queueCountMap = withReadOnlyDb(
+    // 3. Read queue_1.sqlite filtered by loaded threadIds
+    const queueCountMap = threadIds.length ? withReadOnlyDb(
       this.queueDbPath,
       (db) => {
+        const ph = threadIds.map(() => '?').join(',');
         const rows = db.prepare(
-          'SELECT thread_id, COUNT(*) AS cnt FROM queued_items GROUP BY thread_id'
-        ).all();
+          `SELECT thread_id, COUNT(*) AS cnt FROM queued_items WHERE thread_id IN (${ph}) GROUP BY thread_id`
+        ).all(...threadIds);
         return new Map(rows.map((r) => [r.thread_id, r.cnt]));
       },
-      new Map()
-    );
+      new Map(), dbErrors
+    ) : new Map();
 
     // 4. Read latest turn + latest agent reply in thread_history_1.sqlite for loaded threads
-    const threadIds = stateData.threads.map((t) => t.id);
-    const { latestTurnMap, durationMap, latestReplyMap } = this._fetchThreadActivityBatch(threadIds);
+    const { latestTurnMap, durationMap, latestReplyMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
 
     // 5. Read console ops & collab bindings
     const recentOps = this.consoleDb.listOps({ limit: 80 });
@@ -436,113 +688,24 @@ export class CodexStore {
     }
 
     // 6. Assemble Codex task cards
-    const tasks = stateData.threads.map((row) => {
-      const pref = prefsMap.get(row.id) || null;
-      const goal = goalsMap.get(row.id) || null;
-      const dispatchTask = dispatchBySession.get(row.id) || null;
-      const latestTurn = latestTurnMap.get(row.id) || null;
-      const subMeta = parseSubagentMeta(row);
-      const spawnEdge = spawnByChild.get(row.id) || null;
-      const isSubagent = subMeta.isSubagent || Boolean(spawnEdge);
-      const childEdges = childrenByParent.get(row.id) || [];
-
-      const projectName = deriveProjectName(row, projectsById, projectRoots, dispatchTask);
-      const worktreeLabel = parseWorktreeLabel(row.cwd || dispatchTask?.worktree_path);
-      const status = computeEffectiveStatus({ thread: row, goal, latestTurn, dispatchTask });
-      const updatedMs = row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : Date.now());
-      const createdMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : updatedMs);
-      const durationSec = goal?.time_used_seconds
-        ? Number(goal.time_used_seconds)
-        : Math.round((durationMap.get(row.id) || Math.max(0, updatedMs - createdMs)) / 1000);
-
-      const pinned = pref ? pref.pinned : Boolean(row.is_pinned);
-      const title = cleanDisplayTitle({
-        customTitle: pref?.customTitle,
-        threadName: row.name,
-        dispatchTask,
-        rawTitle: row.title,
-        preview: row.preview,
-        agentNickname: subMeta.nickname || row.agent_nickname,
-        agentPath: subMeta.agentPath,
-        id: row.id,
-      });
-
-      const latestReplyRaw = unwrapStructuredReply(latestReplyMap.get(row.id) || row.preview || '');
-      const latestReply = latestReplyRaw.replace(/\s+/g, ' ').trim().slice(0, 220);
-      const threadBindings = bindingsByThread.get(row.id) || [];
-      const threadOps = opsByThread.get(row.id) || [];
-
-      const isManagedDispatch =
-        Boolean(dispatchTask) ||
-        (row.git_branch || '').startsWith('agy-worker/') ||
-        (row.cwd || '').includes('multi-agent-dispatch');
-      const isExec = row.source === 'exec' || row.originator === 'codex_exec' || isManagedDispatch;
-
-      return {
-        id: row.id,
-        shortId: row.id.slice(0, 8),
-        title,
-        customTitle: pref?.customTitle || null,
-        rawTitle: (row.title || '').slice(0, 400),
-        projectName,
-        worktreeLabel,
-        cwd: row.cwd || '',
-        branch: row.git_branch || dispatchTask?.branch || '',
-        model: row.model || dispatchTask?.model || '',
-        reasoningEffort: row.reasoning_effort || dispatchTask?.effort || '',
-        source: row.source || '',
-        originator: row.originator || '',
-        isExec,
-        isManagedDispatch,
-        isAgyDispatched: isExec,
-        isSubagent,
-        parentThreadId: subMeta.parentThreadId || spawnEdge?.parent_thread_id || null,
-        childCount: childEdges.length,
-        agentNickname: subMeta.nickname || row.agent_nickname || null,
-        agentRole: row.agent_role || null,
-        pinned,
-        pinnedAt: pref?.pinnedAt || null,
-        hidden: Boolean(pref?.hidden),
-        archived: Boolean(row.archived),
-        tokensUsed: Number(goal?.tokens_used || row.tokens_used || 0),
-        durationSec,
-        createdAtMs: createdMs,
-        updatedAtMs: updatedMs,
-        status,
-        goal: goal
-          ? {
-              goalId: goal.goal_id,
-              objective: goal.objective,
-              status: goal.status,
-              tokenBudget: goal.token_budget,
-              tokensUsed: goal.tokens_used,
-              timeUsedSeconds: goal.time_used_seconds,
-              updatedAtMs: goal.updated_at_ms,
-            }
-          : null,
+    const tasks = stateData.threads.map((row) =>
+      this._buildTaskCard(row, {
+        pref: prefsMap.get(row.id) || null,
+        goal: goalsMap.get(row.id) || null,
+        dispatchTask: dispatchBySession.get(row.id) || null,
+        latestTurn: latestTurnMap.get(row.id) || null,
+        durationMs: durationMap.get(row.id) || 0,
+        latestReplyText: latestReplyMap.get(row.id) || '',
+        spawnEdge: spawnByChild.get(row.id) || null,
+        childEdges: childrenByParent.get(row.id) || [],
+        projectsById,
+        projectRoots,
         queuedCount: queueCountMap.get(row.id) || 0,
-        latestReply,
-        latestTurnStatus: latestTurn?.status || null,
-        dispatchTask: dispatchTask
-          ? {
-              taskId: dispatchTask.task_id,
-              status: dispatchTask.status,
-              difficulty: dispatchTask.difficulty,
-              branch: dispatchTask.branch,
-              worktreePath: dispatchTask.worktree_path,
-              repoRoot: dispatchTask.repo_root,
-              isolation: dispatchTask.isolation,
-              sandbox: dispatchTask.sandbox,
-              exitCode: dispatchTask.exit_code,
-            }
-          : null,
-        bindingCount: threadBindings.length,
-        changeKeys: threadBindings.map((b) => b.changeKey),
-        runningOpsCount: threadOps.filter((o) => o.status === 'running').length,
-      };
-    });
+        threadBindings: bindingsByThread.get(row.id) || [],
+        threadOps: opsByThread.get(row.id) || [],
+      })
+    );
 
-    // A newly dispatched task may not yet have a row in the Codex state database.
     const byId = new Map(tasks.map(task => [task.id, task]));
     const results = new Map();
     for (const record of dispatchTasksList) {
@@ -550,35 +713,19 @@ export class CodexStore {
       results.set(record.task_id, result);
       const id = record.session_id || record.task_id;
       if (byId.has(id)) continue;
-      const cwd = record.workdir || record.worktree_path || record.original_cwd || record.repo_root || '';
-      const pref = prefsMap.get(id);
-      const summary = result?.report?.summary || result?.summary || record.report?.summary || record.summary || '';
-      const model = record.model || result?.model_used || '';
-      const updatedAtMs = Date.parse(record.updated_at || record.created_at) || 0;
-      const createdAtMs = Date.parse(record.created_at) || updatedAtMs;
-      const title = cleanDisplayTitle({ customTitle: pref?.customTitle, dispatchTask: record, rawTitle: record.title || record.prompt, id });
-      const status = computeEffectiveStatus({ thread: {}, dispatchTask: record });
-      const bindings = bindingsByThread.get(id) || [];
-      const card = {
-        id, shortId: id.slice(0, 8), sessionId: record.session_id || null,
-        title, customTitle: pref?.customTitle || null, rawTitle: record.title || title,
-        projectName: deriveProjectName({ cwd }, projectsById, projectRoots, record), cwd, branch: record.branch || '',
-        worktreeLabel: parseWorktreeLabel(record.worktree_path || cwd), model,
-        reasoningEffort: record.effort || '', source: 'dispatch', originator: 'codex_exec',
-        isExec: true, isManagedDispatch: true, isAgyDispatched: true, isSubagent: false, childCount: 0, parentThreadId: null,
-        pinned: Boolean(pref?.pinned), hidden: Boolean(pref?.hidden), pinnedAt: pref?.pinnedAt || null, archived: false,
-        tokensUsed: Number(result?.usage?.total_tokens || 0), durationSec: Math.max(0, Math.round((updatedAtMs - createdAtMs) / 1000)),
-        createdAtMs, updatedAtMs, status, goal: null, queuedCount: 0, summary, latestReply: summary.slice(0, 220),
-        latestTurnStatus: record.status, dispatchTask: { taskId: record.task_id, status: record.status, difficulty: record.difficulty,
-          branch: record.branch, worktreePath: record.worktree_path, repoRoot: record.repo_root, isolation: record.isolation,
-          sandbox: record.sandbox, exitCode: record.exit_code },
-        bindingCount: bindings.length, changeKeys: bindings.map(b => b.changeKey),
-        runningOpsCount: (opsByThread.get(id) || []).filter(op => op.status === 'running').length,
-      };
+      const card = this._buildSyntheticDispatchCard(record, {
+        pref: prefsMap.get(id) || null,
+        result,
+        projectsById,
+        projectRoots,
+        threadBindings: bindingsByThread.get(id) || [],
+        threadOps: opsByThread.get(id) || [],
+      });
       byId.set(id, card);
       tasks.push(card);
     }
     tasks.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
     const managedAgents = dispatchTasksList
       .map((t) => {
         const result = results.get(t.task_id);
@@ -603,6 +750,7 @@ export class CodexStore {
           repoRoot: t.repo_root || t.original_cwd || '',
           isolation: t.isolation || '',
           sandbox: t.sandbox || '',
+          approvalPolicy: t.approval_policy || null,
           exitCode: t.exit_code ?? null,
           createdAt: t.created_at,
           updatedAt: t.updated_at,
@@ -621,7 +769,18 @@ export class CodexStore {
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
 
     const nonSubagentTasks = tasks.filter((t) => !t.isSubagent);
-    const health = this.getHealth();
+    const schemaWarning = stateWarnings.length ? [...new Set(stateWarnings)].join('；') : null;
+    const dbError = dbErrors.length ? [...new Set(dbErrors)].join('；') : null;
+    const health = {
+      codexHome: this.codexHome,
+      stateDbExists: fs.existsSync(this.stateDbPath),
+      goalsDbExists: fs.existsSync(this.goalsDbPath),
+      queueDbExists: fs.existsSync(this.queueDbPath),
+      historyDbExists: fs.existsSync(this.historyDbPath),
+      dispatchStateExists: fs.existsSync(this.dispatchFile),
+      schemaWarning,
+      dbError,
+    };
     const stats = {
       totalThreads: stateData.totalThreads + tasks.length - stateData.threads.length,
       loadedThreads: tasks.length,
@@ -642,7 +801,9 @@ export class CodexStore {
     const worktrees = [...new Set(tasks.map((t) => t.worktreeLabel).filter(Boolean))].sort();
 
     return {
-      connected: health.stateDbExists,
+      connected: health.stateDbExists && !dbError && !schemaWarning,
+      schemaWarning,
+      dbError,
       health,
       stats,
       filters: { projects, worktrees },
@@ -654,7 +815,7 @@ export class CodexStore {
     };
   }
 
-  _fetchThreadActivityBatch(threadIds) {
+  _fetchThreadActivityBatch(threadIds, dbErrors) {
     const latestTurnMap = new Map();
     const durationMap = new Map();
     const latestReplyMap = new Map();
@@ -698,23 +859,136 @@ export class CodexStore {
           if (text) latestReplyMap.set(r.thread_id, text);
         }
       },
-      null
+      null, dbErrors
     );
 
     return { latestTurnMap, durationMap, latestReplyMap };
   }
 
+  /**
+   * Resolve a single thread by exact ID, task_id, or unambiguous prefix directly
+   * without scanning 200+ threads via getSnapshot().
+   */
+  resolveThread(threadIdOrPrefix) {
+    const dispatchTasksList = this._loadDispatchTasks();
+    const stateMatch = withReadOnlyDb(
+      this.stateDbPath,
+      (db) => {
+        const tables = tableNames(db);
+        if (!tables.has('threads')) throw new Error('缺少 threads 表');
+        const cols = tableColumns(db, 'threads');
+        if (REQUIRED_STATE_COLUMNS.some(col => !cols.has(col))) {
+          throw new Error('threads 缺少必需列');
+        }
+        const exact = db.prepare('SELECT * FROM threads WHERE id = ? LIMIT 1').get(threadIdOrPrefix) || null;
+        let matches = exact ? [exact] : db.prepare('SELECT * FROM threads WHERE id LIKE ? LIMIT 5').all(`${threadIdOrPrefix}%`);
+        const projects = tables.has('projects') ? db.prepare('SELECT id, name FROM projects').all() : [];
+        const roots = tables.has('project_roots') && tables.has('projects') ? db.prepare(`
+          SELECT pr.project_id, pr.path, p.name AS project_name
+          FROM project_roots pr
+          JOIN projects p ON p.id = pr.project_id
+        `).all() : [];
+        let spawnEdge = null;
+        let childEdges = [];
+        if (matches.length === 1 && tables.has('thread_spawn_edges')) {
+          const tid = matches[0].id;
+          spawnEdge = db.prepare('SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges WHERE child_thread_id = ? LIMIT 1').get(tid) || null;
+          childEdges = db.prepare('SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges WHERE parent_thread_id = ?').all(tid);
+        }
+        return { exact, matches, projects, roots, spawnEdge, childEdges };
+      },
+      { exact: null, matches: [], projects: [], roots: [], spawnEdge: null, childEdges: [] }
+    );
+
+    const projectsById = new Map(stateMatch.projects.map(p => [p.id, p.name]));
+    const projectRoots = stateMatch.roots
+      .map(r => ({ path: r.path, projectName: r.project_name }))
+      .sort((a, b) => b.path.length - a.path.length);
+
+    if (stateMatch.matches.length > 1) {
+      return { ambiguous: true, task: null, dispatchRecord: null };
+    }
+    if (stateMatch.matches.length === 1) {
+      const row = stateMatch.matches[0];
+      const dispatchTask = dispatchTasksList.find(t => t.session_id === row.id || t.task_id === row.id) || null;
+      const goal = withReadOnlyDb(
+        this.goalsDbPath,
+        db => db.prepare('SELECT * FROM thread_goals WHERE thread_id = ? LIMIT 1').get(row.id) || null,
+        null
+      );
+      const queuedCount = withReadOnlyDb(
+        this.queueDbPath,
+        db => db.prepare('SELECT COUNT(*) AS cnt FROM queued_items WHERE thread_id = ?').get(row.id)?.cnt || 0,
+        0
+      );
+      const { latestTurnMap, durationMap, latestReplyMap } = this._fetchThreadActivityBatch([row.id]);
+      const ops = this.consoleDb.listOps({ threadId: row.id, limit: 25 });
+      const bindings = this.consoleDb.listBindings({ threadId: row.id, limit: 20 });
+      const task = this._buildTaskCard(row, {
+        pref: this.consoleDb.getThreadPref(row.id),
+        goal,
+        dispatchTask,
+        latestTurn: latestTurnMap.get(row.id) || null,
+        durationMs: durationMap.get(row.id) || 0,
+        latestReplyText: latestReplyMap.get(row.id) || '',
+        spawnEdge: stateMatch.spawnEdge,
+        childEdges: stateMatch.childEdges,
+        projectsById,
+        projectRoots,
+        queuedCount,
+        threadBindings: bindings,
+        threadOps: ops,
+      });
+      return { ambiguous: false, task, dispatchRecord: dispatchTask, childEdges: stateMatch.childEdges, ops, bindings };
+    }
+
+    // Fallback: synthetic dispatch-only task (exact or prefix match)
+    const exactDispatch = dispatchTasksList.find(t => t.session_id === threadIdOrPrefix || t.task_id === threadIdOrPrefix);
+    const dispatchMatches = exactDispatch
+      ? [exactDispatch]
+      : dispatchTasksList.filter(t => (t.session_id || t.task_id).startsWith(threadIdOrPrefix));
+    if (dispatchMatches.length > 1) {
+      return { ambiguous: true, task: null, dispatchRecord: null };
+    }
+    if (dispatchMatches.length === 1) {
+      const record = dispatchMatches[0];
+      const id = record.session_id || record.task_id;
+      const ops = this.consoleDb.listOps({ threadId: id, limit: 25 });
+      const bindings = this.consoleDb.listBindings({ threadId: id, limit: 20 });
+      const task = this._buildSyntheticDispatchCard(record, {
+        pref: this.consoleDb.getThreadPref(id),
+        result: readDispatchRunResult(record.run_dir),
+        projectsById,
+        projectRoots,
+        threadBindings: bindings,
+        threadOps: ops,
+      });
+      return { ambiguous: false, task, dispatchRecord: record, childEdges: [], ops, bindings };
+    }
+
+    return { ambiguous: false, task: null, dispatchRecord: null };
+  }
+
   getThreadDetail(threadId) {
-    const snapshot = this.getSnapshot({ limit: 200, threadId });
-    const task = snapshot.tasks.find(t => t.id === threadId || t.dispatchTask?.taskId === threadId) || null;
+    const resolved = this.resolveThread(threadId);
+    const task = resolved.task;
     if (!task) return { task: null, turns: [], messages: [], queuedItems: [], childThreads: [], ops: [], bindings: [] };
     threadId = task.id;
+
     if (task.source === 'dispatch') {
-      const record = readDispatchState(this.dispatchFile).tasks?.[task.dispatchTask.taskId];
+      const record = resolved.dispatchRecord;
       const messages = dispatchMessages(record, task);
       const subAgentItems = task.sessionId ? withReadOnlyDb(this.historyDbPath, db => readSubAgentItems(db, threadId), []) : [];
-      return { task, turns: [], messages, progress: buildThreadProgress({ task, items: messages, subAgentItems }), queuedItems: [], childThreads: [],
-        ops: this.consoleDb.listOps({ threadId, limit: 25 }), bindings: this.consoleDb.listBindings({ threadId, limit: 20 }) };
+      return {
+        task,
+        turns: [],
+        messages,
+        progress: buildThreadProgress({ task, items: messages, subAgentItems }),
+        queuedItems: [],
+        childThreads: [],
+        ops: resolved.ops,
+        bindings: resolved.bindings,
+      };
     }
 
     const history = withReadOnlyDb(
@@ -752,8 +1026,6 @@ export class CodexStore {
 
         const messages = items.reverse().map(historyMessage).filter(m => m.text.trim());
         let progressItems = messages;
-        // Keep the latest explicit plan authoritative even after it scrolls
-        // out of the bounded feed. Long plan bodies are parsed before clipping.
         if (items.length === 160 && !messages.some(m => m.type === 'plan')) {
           const plan = db.prepare(`
             SELECT turn_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json
@@ -770,39 +1042,47 @@ export class CodexStore {
 
     const queuedItems = withReadOnlyDb(
       this.queueDbPath,
-      (db) => {
-        return db.prepare(`
-          SELECT id, payload_json, queue_order, created_at_ms
-          FROM queued_items
-          WHERE thread_id = ?
-          ORDER BY queue_order ASC
-        `).all(threadId);
-      },
+      (db) => db.prepare(`
+        SELECT id, payload_json, queue_order, created_at_ms
+        FROM queued_items
+        WHERE thread_id = ?
+        ORDER BY queue_order ASC
+      `).all(threadId),
       []
     );
 
-    const childThreads = snapshot.tasks
-      .filter((t) => t.parentThreadId === threadId)
-      .map((t) => ({
-        id: t.id,
-        shortId: t.shortId,
-        title: t.title,
-        status: t.status,
-        updatedAtMs: t.updatedAtMs,
-      }));
-
-    const ops = this.consoleDb.listOps({ threadId, limit: 25 });
-    const bindings = this.consoleDb.listBindings({ threadId, limit: 20 });
+    const childIds = (resolved.childEdges || []).map(e => e.child_thread_id);
+    const childThreads = childIds.length ? withReadOnlyDb(
+      this.stateDbPath,
+      (db) => {
+        const ph = childIds.map(() => '?').join(',');
+        return db.prepare(`SELECT id, title, name, preview, updated_at, updated_at_ms, source, archived FROM threads WHERE id IN (${ph})`)
+          .all(...childIds)
+          .map(row => ({
+            id: row.id,
+            shortId: row.id.slice(0, 8),
+            title: cleanDisplayTitle({ threadName: row.name, rawTitle: row.title, preview: row.preview, id: row.id }),
+            status: computeEffectiveStatus({ thread: row }),
+            updatedAtMs: row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0),
+          }));
+      },
+      []
+    ) : [];
 
     return {
       task,
       turns: history.turns,
       messages: history.messages.map(m => m.text.length > 4000 ? { ...m, text: m.text.slice(0, 4000) + '\n…(已截断)' } : m),
-      progress: buildThreadProgress({ task, items: history.progressItems, subAgentItems: history.subAgentItems, turns: history.turns }),
+      progress: buildThreadProgress({
+        task,
+        turns: history.turns,
+        items: history.progressItems,
+        subAgentItems: history.subAgentItems,
+      }),
       queuedItems,
       childThreads,
-      ops,
-      bindings,
+      ops: resolved.ops,
+      bindings: resolved.bindings,
     };
   }
 }

@@ -12,7 +12,7 @@
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.0-7c3aed.svg" alt="Release v2.0.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"/></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20(WSL2)-lightgrey.svg" alt="Platform"/>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="Platform"/>
   <img src="https://img.shields.io/badge/node-%3E%3D22.5-339933.svg" alt="Node 22.5+"/>
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB.svg" alt="Python 3.10+"/>
 </p>
@@ -77,9 +77,9 @@ See [docs/CAPABILITIES.md](docs/CAPABILITIES.md) for verified extension recipes 
 
 | Component | Minimum Version | Notes |
 | :--- | :--- | :--- |
-| **OS** | macOS / Linux (incl. WSL2) | Tested on macOS & Ubuntu CI; native Windows is on the Roadmap |
+| **OS** | macOS / Linux (incl. WSL2) / Windows | Native Windows installation and diagnostics use PowerShell, not Bash |
 | **Google Antigravity** | MCP Apps enabled build | Hosts the `Codex Console` side pane and rules |
-| **Node.js** | `>= 22.5` | Uses built-in `node:sqlite` (zero native C++ builds); auto-detected by `bin/run-server.sh` |
+| **Node.js** | `>= 22.5` | MCP runs `bin/boot.mjs` with `node`; Node 22.5–22.12 gets the experimental SQLite flag automatically |
 | **Codex CLI** | Recommended `>= 0.170` | Supports `codex exec fork --ephemeral` and `codex queue` |
 | **Python + Git** | Python `>= 3.10` + Git | Required only for full suite (`dispatch.py`); optional for `--console-only` |
 
@@ -88,6 +88,8 @@ See [docs/CAPABILITIES.md](docs/CAPABILITIES.md) for verified extension recipes 
 ## Installation
 
 ### Option 1: One-Line Installer (Recommended)
+
+On native Windows, run `.\scripts\install.ps1 --all` from the checkout (use `--console-only` for just the console), then `.\scripts\doctor.ps1`. If dispatch cannot find Codex, point `CODEX_BIN` at the native `codex.exe`, not an npm `.cmd` wrapper.
 
 Install the full suite (`codex-console` + `codex-auto-router` + `multi-agent-dispatch`):
 

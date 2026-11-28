@@ -48,6 +48,7 @@ const state = {
   quota: null,
   refreshingQuota: false,
   runtime: {},
+  health: null,
   codexEnv: null,
   uiPrefs: DEFAULT_UI_PREFS,
   savingPrefs: false,
@@ -259,6 +260,7 @@ async function refreshSnapshot({ silent = false } = {}) {
   try {
     const data = await callTool('console_snapshot', { limit: 180 });
     state.connected = Boolean(data.connected);
+    state.health = data.health || null;
     state.stats = data.stats || state.stats;
     state.tasks = data.tasks || [];
     state.managedAgents = data.managedAgents || [];
@@ -378,6 +380,20 @@ async function triggerReadonly(threadId, prompt = '', preset = 'diagnose_blocker
     showToast(preset === 'diagnose_blocker' ? '已发起只读诊断' : '已发起只读提问');
     await loadThreadDetail(threadId, { silent: true });
     if (res?.op?.id) pollOp(res.op.id, threadId);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function stopRunningOp(opId) {
+  if (!opId) return;
+  try {
+    const res = await callTool('console_stop_op', { opId });
+    showToast(res?.alreadyFinished ? '该操作已结束' : '已停止运行');
+    await refreshSnapshot({ silent: true });
+    if (state.selectedThreadId) {
+      await loadThreadDetail(state.selectedThreadId, { silent: true });
+    }
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -873,6 +889,7 @@ function renderOps(detail, task) {
             <span class="msg-role">${esc(names[op.opType] || op.opType)} · ${esc(op.status.toUpperCase())}</span>
             <div style="display:flex;align-items:center;gap:6px">
               <span>${esc(clockTime(op.startedAt))}</span>
+              ${op.status === 'running' ? `<button class="text-btn danger" data-stop-op="${esc(op.id)}">停止运行</button>` : ''}
               ${canSend && op.status !== 'running' ? `<button class="text-btn violet" data-send-back="${esc(chatText)}">发回对话</button>` : ''}
             </div>
           </div>
@@ -913,6 +930,7 @@ function renderTaskDetailPane() {
   ].filter(Boolean);
   const mode = composerModeFor(task);
   const modeTip = MODE_TIPS[mode] || MODE_TIPS.queue;
+  const runningOp = detail?.ops?.find((o) => o.status === 'running') || null;
 
   return `
     <main class="detail-pane">
@@ -920,6 +938,7 @@ function renderTaskDetailPane() {
         <div class="doc-title-row">
           <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="点击自定义任务别名">${esc(task.title)}</div>
           <div class="doc-actions">
+            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="立即中止当前托管后台进程组">停止</button>` : ''}
             <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="只读卡点诊断：fork read-only 提取进度与阻塞原因，不改文件">诊断</button>
             <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="向该会话发起自定义只读提问，不污染原上下文">只读</button>
             <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? '取消置顶' : '置顶此任务'}">${task.pinned ? '★' : '☆'}</button>
@@ -1116,10 +1135,11 @@ function renderSettingsWorkspace() {
           <p class="settings-route">Antigravity (Gemini) ⇄ OpenAI Codex</p>
           <dl class="readiness">
             <dt>Codex CLI</dt><dd>${!env ? '待检测' : env.available ? '已检测到' : '未检测到'}</dd>
-            <dt>会话数据库</dt><dd>${!env ? '待检测' : state.connected ? '已连接' : '未检测到'}</dd>
+            <dt>会话数据库</dt><dd>${!env ? '待检测' : state.health?.dbError ? `读取异常` : state.health?.schemaWarning ? 'Schema 不兼容' : state.connected ? '已连接' : '未检测到'}</dd>
             <dt>旗舰模型</dt><dd>${esc(env?.flagshipModel || '待检测')}${modelSource}</dd>
             <dt>快速模型</dt><dd>${esc(env?.wideFastModel || '待检测')}${modelSource}</dd>
           </dl>
+          ${(state.health?.dbError || state.health?.schemaWarning) ? `<p class="settings-warn">${esc(state.health.dbError || state.health.schemaWarning)}</p>` : ''}
           <p class="settings-hint">${env && !env.models?.length ? '当前使用内置模型，' : ''}默认按任务难度选择模型和推理强度，优先保证输出质量。</p>
         </section>
         <section class="settings-card">
@@ -1183,6 +1203,14 @@ function renderModal() {
             <div class="field-grid-2">
               <div class="field"><label for="mSpawnTaskId">Task ID</label><input id="mSpawnTaskId"></div>
               <div class="field"><label for="mSpawnChange">Change 绑定</label><input id="mSpawnChange"></div>
+            </div>
+            <div class="field">
+              <label for="mSpawnApproval">审批策略</label>
+              <select id="mSpawnApproval">
+                <option value="on-failure" selected>on-failure（默认）</option>
+                <option value="on-request">on-request</option>
+                <option value="never">never</option>
+              </select>
             </div>
           </details>
           <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">取消</button><button type="submit" class="solid-btn" id="btnSubmitSpawn">启动</button></div>
@@ -1343,6 +1371,7 @@ function render() {
             <nav class="nav-seg" aria-label="工作区"></nav>
             <div class="topbar-right"><span id="catSlot"></span><div class="topbar-tools"></div></div>
           </header>
+          <div id="healthBannerSlot"></div>
           <div class="workspace"></div>
           <div id="modalSlot"></div>
           <div id="toastSlot" aria-live="polite"></div>
@@ -1378,6 +1407,14 @@ function render() {
     ${renderQuotaWidget()}
     <button class="icon-btn tip-trigger tip-bottom-right" id="btnRefresh" aria-label="刷新" data-tip="刷新任务与额度">${state.loadingSnapshot ? '·' : '↻'}</button>
     <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnOpenSpawn" aria-label="新建 Codex 子代理" data-tip="新建 Codex 子代理">+</button>`;
+
+  const healthMsg = state.health?.dbError || state.health?.schemaWarning || '';
+  const bannerSlot = document.getElementById('healthBannerSlot');
+  if (bannerSlot) {
+    bannerSlot.innerHTML = healthMsg
+      ? `<div class="schema-banner" role="alert"><span class="schema-banner-text">⚠ Codex 数据库异常：${esc(healthMsg)}</span><button type="button" class="text-btn" id="btnRetryHealth">重试</button></div>`
+      : '';
+  }
 
   let workspaceHtml;
   if (state.activeTab === 'settings') workspaceHtml = renderSettingsWorkspace();
@@ -1419,6 +1456,10 @@ function bindEvents() {
   document.getElementById('btnQuotaRing')?.addEventListener('click', () => refreshQuotaLive());
   document.getElementById('btnQuotaRefresh')?.addEventListener('click', () => refreshQuotaLive());
   document.getElementById('btnDetect')?.addEventListener('click', () => refreshSnapshot());
+  document.getElementById('btnRetryHealth')?.addEventListener('click', () => refreshSnapshot());
+  document.querySelectorAll('[data-stop-op]').forEach((el) =>
+    el.addEventListener('click', () => stopRunningOp(el.dataset.stopOp))
+  );
   document.querySelectorAll('[data-style-option]').forEach((el) =>
     el.addEventListener('click', () => saveUiPrefs({ uiStyle: el.dataset.styleOption }))
   );
@@ -1622,6 +1663,7 @@ function bindModalEvents() {
         quality: document.getElementById('mSpawnQuality')?.value,
         difficulty: document.getElementById('mSpawnDiff')?.value,
         isolation: document.getElementById('mSpawnIso')?.value,
+        approvalPolicy: document.getElementById('mSpawnApproval')?.value || 'on-failure',
         taskId: document.getElementById('mSpawnTaskId')?.value?.trim() || undefined,
         changeKey: document.getElementById('mSpawnChange')?.value?.trim() || undefined,
       });

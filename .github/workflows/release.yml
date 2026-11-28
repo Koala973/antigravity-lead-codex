@@ -45,7 +45,7 @@ jobs:
           bash -n plugins/codex-console/bin/run-server.sh
           python3 -m py_compile skills/multi-agent-dispatch/scripts/dispatch.py
           python3 -m py_compile plugins/codex-auto-router/hooks/allow_dispatch.py
-          for f in plugins/codex-console/server/*.mjs scripts/*.mjs tests/*.mjs; do
+          for f in plugins/codex-console/server/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
             node --check "$f"
           done
           (cd plugins/codex-console && npm ci --no-audit --no-fund && npm run build:ui)
@@ -54,6 +54,7 @@ jobs:
       - name: Run Full Test Suite Before Packaging
         run: |
           node --no-warnings tests/test-wave1-guards.mjs
+          node --no-warnings tests/test-wave2-hardening.mjs
           node --no-warnings tests/test-mcp-console.mjs
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
@@ -75,7 +76,7 @@ jobs:
           GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash "$UNPACKED/scripts/install.sh" --no-build --yes
           GEMINI_CONFIG_DIR="$TMP_CFG" CODEX_HOME="$TMP_CODEX" bash "$UNPACKED/scripts/doctor.sh"
           node --no-warnings "$UNPACKED/scripts/verify-mcp-handshake.mjs" \
-            "$TMP_CFG/plugins/codex-console/bin/run-server.sh" \
+            "$TMP_CFG/plugins/codex-console/bin/boot.mjs" \
             --expected-version "$EXPECTED_VERSION"
 
       - name: Generate SHA256SUMS.txt

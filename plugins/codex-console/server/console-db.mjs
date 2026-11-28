@@ -11,6 +11,40 @@ const DEFAULT_UI_PREFS = Object.freeze({
   traceDisplayMode: 'grouped',
 });
 
+const DEFAULT_MAX_OPS = 500;
+const DEFAULT_OPS_RETENTION_DAYS = 30;
+
+export function redactSensitiveText(text) {
+  if (typeof text !== 'string' || !text) return text;
+  return text
+    .replace(/\bsk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GH_TOKEN]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_GH_PAT]')
+    .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]')
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[REDACTED_SLACK_TOKEN]')
+    .replace(/(x-codeium-csrf-token\s*[:=]\s*["']?)[^\s"',]+/gi, '$1[REDACTED]')
+    .replace(/(ANTIGRAVITY_CSRF_TOKEN\s*=\s*["']?)[^\s"',]+/gi, '$1[REDACTED]')
+    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s"',]+/gi, '$1[REDACTED]');
+}
+
+function sanitizeMetaValue(val) {
+  if (typeof val === 'string') return redactSensitiveText(val);
+  if (Array.isArray(val)) return val.map(sanitizeMetaValue);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (/(token|secret|password|api_?key|csrf)/i.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = sanitizeMetaValue(v);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
 function validUiPref(key, value) {
   if (key === 'uiStyle') return value === 'minimal' || value === 'glow';
   if (key === 'traceDisplayMode') return value === 'grouped' || value === 'expanded';
@@ -19,9 +53,13 @@ function validUiPref(key, value) {
 
 export class ConsoleDB {
   constructor(dataDir) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(dataDir, 0o700); } catch { /* ignore */ }
+    }
     this.dbPath = path.join(dataDir, 'console.sqlite');
     this.db = new DatabaseSync(this.dbPath);
+    this._lastPruneMs = 0;
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 3000;
@@ -89,22 +127,80 @@ export class ConsoleDB {
       CREATE INDEX IF NOT EXISTS idx_collab_messages_binding ON collab_messages(binding_id, created_at DESC);
     `);
 
-    // Safe schema migration for existing console.sqlite databases
     try {
       this.db.exec('ALTER TABLE thread_prefs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
     } catch {
       // column already exists
     }
 
-    // Mark orphaned running ops from previous server lifetime as interrupted
+    // Mark orphaned running ops from previous server lifetime as interrupted with explicit restart diagnostics
     const now = Date.now();
-    this.db.prepare(`
-      UPDATE console_ops
-      SET status = 'interrupted',
-          error_text = COALESCE(error_text, 'MCP 服务重启，后台任务已中断'),
-          finished_at = COALESCE(finished_at, ?)
-      WHERE status = 'running'
-    `).run(now);
+    const staleRunning = this.db.prepare(`SELECT id, started_at, meta_json FROM console_ops WHERE status = 'running'`).all();
+    if (staleRunning.length) {
+      const updateStmt = this.db.prepare(`
+        UPDATE console_ops
+        SET status = 'interrupted',
+            error_text = COALESCE(error_text, 'MCP 服务重启，上次托管后台操作已中断（如有残留工作树请检查清理）'),
+            meta_json = ?,
+            finished_at = COALESCE(finished_at, ?),
+            duration_ms = COALESCE(duration_ms, ?)
+        WHERE id = ? AND status = 'running'
+      `);
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const row of staleRunning) {
+          let meta = {};
+          try { meta = row.meta_json ? JSON.parse(row.meta_json) : {}; } catch { meta = {}; }
+          const nextMeta = JSON.stringify({
+            ...meta,
+            recoveredOnStartup: true,
+            interruptedReason: 'server_restart',
+            recoveredAt: now,
+          });
+          const durationMs = Math.max(0, now - Number(row.started_at || now));
+          updateStmt.run(nextMeta, now, durationMs, row.id);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    this.pruneOldOps();
+  }
+
+  pruneOldOps({ maxRows = null, retentionDays = null } = {}) {
+    const maxKeep = Math.max(
+      1,
+      Number.isInteger(maxRows) ? maxRows : Number(process.env.CODEX_CONSOLE_MAX_OPS) || DEFAULT_MAX_OPS
+    );
+    const days = Math.max(
+      0,
+      Number.isInteger(retentionDays)
+        ? retentionDays
+        : Number(process.env.CODEX_CONSOLE_OPS_RETENTION_DAYS ?? DEFAULT_OPS_RETENTION_DAYS)
+    );
+    let deleted = 0;
+    if (days > 0) {
+      const cutoff = Date.now() - days * 86_400_000;
+      const res = this.db.prepare(`
+        DELETE FROM console_ops WHERE status != 'running' AND started_at < ?
+      `).run(cutoff);
+      deleted += Number(res.changes || 0);
+    }
+    const overflow = this.db.prepare(`
+      DELETE FROM console_ops
+      WHERE id IN (
+        SELECT id FROM console_ops
+        WHERE status != 'running'
+        ORDER BY started_at DESC
+        LIMIT -1 OFFSET ?
+      )
+    `).run(maxKeep);
+    deleted += Number(overflow.changes || 0);
+    this._lastPruneMs = Date.now();
+    return { deleted };
   }
 
   getUiPrefs() {
@@ -163,6 +259,21 @@ export class ConsoleDB {
     return map;
   }
 
+  getThreadPref(threadId) {
+    const row = this.db.prepare(`
+      SELECT thread_id, pinned, pinned_at, hidden, custom_title, updated_at
+      FROM thread_prefs WHERE thread_id = ?
+    `).get(threadId);
+    if (!row) return null;
+    return {
+      pinned: Boolean(row.pinned),
+      pinnedAt: row.pinned_at ?? null,
+      hidden: Boolean(row.hidden),
+      customTitle: row.custom_title ?? null,
+      updatedAt: row.updated_at,
+    };
+  }
+
   setThreadPref(threadId, { pinned, hidden, customTitle }) {
     const now = Date.now();
     const existing = this.db.prepare(
@@ -170,7 +281,6 @@ export class ConsoleDB {
     ).get(threadId);
 
     const nextHidden = hidden !== undefined ? (hidden ? 1 : 0) : (existing?.hidden ?? 0);
-    // Hiding a thread automatically unpins it so it moves cleanly into the hidden drawer
     const nextPinned =
       hidden === true
         ? 0
@@ -229,10 +339,12 @@ export class ConsoleDB {
   createOp({ threadId = null, opType, prompt, mode = null, meta = null, dedupKey = null }) {
     const id = `op_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const now = Date.now();
+    const cleanPrompt = redactSensitiveText(prompt);
+    const cleanMeta = meta ? JSON.stringify(sanitizeMetaValue(meta)) : null;
     this.db.prepare(`
       INSERT INTO console_ops (id, thread_id, op_type, prompt, mode, status, meta_json, dedup_key, started_at)
       VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
-    `).run(id, threadId, opType, prompt, mode, meta ? JSON.stringify(meta) : null, dedupKey, now);
+    `).run(id, threadId, opType, cleanPrompt, mode, cleanMeta, dedupKey, now);
     return this.getOp(id);
   }
 
@@ -248,14 +360,20 @@ export class ConsoleDB {
       } catch {
         parsed = {};
       }
-      nextMeta = JSON.stringify({ ...parsed, ...metaPatch });
+      nextMeta = JSON.stringify(sanitizeMetaValue({ ...parsed, ...metaPatch }));
     }
+    const cleanOut = outputText == null ? null : redactSensitiveText(String(outputText));
+    const cleanErr = errorText == null ? null : redactSensitiveText(String(errorText));
     const durationMs = Math.max(0, now - Number(cur.started_at || now));
     this.db.prepare(`
       UPDATE console_ops
       SET status = ?, output_text = ?, error_text = ?, meta_json = ?, finished_at = ?, duration_ms = ?
       WHERE id = ?
-    `).run(status, outputText, errorText, nextMeta, now, durationMs, id);
+    `).run(status, cleanOut, cleanErr, nextMeta, now, durationMs, id);
+
+    if (now - this._lastPruneMs > 5 * 60_000) {
+      try { this.pruneOldOps(); } catch { /* ignore background prune error */ }
+    }
     return this.getOp(id);
   }
 
@@ -300,18 +418,32 @@ export class ConsoleDB {
     };
   }
 
-  listBindings({ threadId = null, limit = 100 } = {}) {
-    const rows = threadId
-      ? this.db.prepare(`
-          SELECT * FROM collab_bindings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT ?
-        `).all(threadId, limit)
-      : this.db.prepare(`
-          SELECT * FROM collab_bindings ORDER BY updated_at DESC LIMIT ?
-        `).all(limit);
+  _hydrateBindings(rows) {
+    if (!rows.length) return [];
+    const ids = rows.map(r => r.id);
+    const placeholders = ids.map(() => '?').join(',');
+    const msgRows = this.db.prepare(`
+      SELECT * FROM collab_messages
+      WHERE binding_id IN (${placeholders})
+      ORDER BY created_at DESC
+    `).all(...ids);
 
-    const msgStmt = this.db.prepare(`
-      SELECT * FROM collab_messages WHERE binding_id = ? ORDER BY created_at DESC LIMIT 10
-    `);
+    const msgsByBinding = new Map();
+    for (const m of msgRows) {
+      const list = msgsByBinding.get(m.binding_id) || [];
+      if (list.length < 10) {
+        list.push({
+          id: m.id,
+          bindingId: m.binding_id,
+          threadId: m.thread_id,
+          direction: m.direction,
+          author: m.author,
+          content: m.content,
+          createdAt: m.created_at,
+        });
+        msgsByBinding.set(m.binding_id, list);
+      }
+    }
 
     return rows.map((r) => ({
       id: r.id,
@@ -326,16 +458,24 @@ export class ConsoleDB {
       notes: r.notes || '',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
-      messages: msgStmt.all(r.id).map((m) => ({
-        id: m.id,
-        bindingId: m.binding_id,
-        threadId: m.thread_id,
-        direction: m.direction,
-        author: m.author,
-        content: m.content,
-        createdAt: m.created_at,
-      })),
+      messages: msgsByBinding.get(r.id) || [],
     }));
+  }
+
+  getBinding(id) {
+    const row = this.db.prepare('SELECT * FROM collab_bindings WHERE id = ?').get(id);
+    return row ? this._hydrateBindings([row])[0] : null;
+  }
+
+  listBindings({ threadId = null, limit = 100 } = {}) {
+    const rows = threadId
+      ? this.db.prepare(`
+          SELECT * FROM collab_bindings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT ?
+        `).all(threadId, limit)
+      : this.db.prepare(`
+          SELECT * FROM collab_bindings ORDER BY updated_at DESC LIMIT ?
+        `).all(limit);
+    return this._hydrateBindings(rows);
   }
 
   upsertBinding({
@@ -376,7 +516,7 @@ export class ConsoleDB {
         now,
         existing.id
       );
-      return this.listBindings().find((b) => b.id === existing.id);
+      return this.getBinding(existing.id);
     }
 
     const newId = `bnd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -399,13 +539,20 @@ export class ConsoleDB {
       now,
       now
     );
-    return this.listBindings().find((b) => b.id === newId);
+    return this.getBinding(newId);
   }
 
   deleteBinding(id) {
-    this.db.prepare('DELETE FROM collab_messages WHERE binding_id = ?').run(id);
-    const res = this.db.prepare('DELETE FROM collab_bindings WHERE id = ?').run(id);
-    return { deleted: res.changes > 0, id };
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM collab_messages WHERE binding_id = ?').run(id);
+      const res = this.db.prepare('DELETE FROM collab_bindings WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+      return { deleted: res.changes > 0, id };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   addCollabMessage({ bindingId = null, threadId = null, direction = 'note', author = 'antigravity', content }) {

@@ -11,7 +11,8 @@ bash scripts/doctor.sh
 ### 1. `Node.js >= 22.5 with built-in node:sqlite not found`
 `codex-console` uses Node's built-in `node:sqlite` module so no C++ native addons need to be compiled.
 - Install Node 22+ via Homebrew (`brew install node@22`), `nvm install 22`, or `fnm install 22`.
-- If Node lives in a non-standard path, export `CODEX_CONSOLE_NODE_BIN=/path/to/node` before launching Antigravity or edit `plugins/codex-console/bin/run-server.sh`.
+- The MCP host must be able to start `node` on its PATH. The cross-platform `plugins/codex-console/bin/boot.mjs` entry can use `CODEX_CONSOLE_NODE_BIN` to locate a compatible runtime if the initial Node lacks SQLite support. On native Windows run `.\scripts\doctor.ps1`.
+- If the dispatch hook asks for standard approval, use the absolute path of the Python interpreter running the hook for eligible offline commands. For a nonstandard Python installation, set `PYTHON_BIN` to its absolute executable path in the host environment. Bare interpreter names deliberately use standard approval.
 
 ### 2. `Antigravity Lead Codex` does not appear in Antigravity's `+` side-pane menu
 - Verify `~/.gemini/config/plugins/codex-console/plugin.json` and `mcp_config.json` exist.

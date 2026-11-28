@@ -11,7 +11,8 @@ import { buildThreadProgress, summarizeEnglishToChinese } from '../plugins/codex
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const LAUNCHER = path.join(ROOT, 'plugins', 'codex-console', 'bin', 'run-server.sh');
+const LAUNCHER = path.join(ROOT, 'plugins', 'codex-console', 'bin', 'boot.mjs');
+const IS_WIN = process.platform === 'win32';
 
 function testProgressRules() {
   const progress = (code, items = [], extra = {}) => buildThreadProgress({ task: { status: { code } }, items, ...extra });
@@ -318,7 +319,11 @@ function createSyntheticCodexHome(codexHome, dispatchDir) {
 }
 
 async function connect(env, pluginData) {
-  const child = spawn('bash', [LAUNCHER, '--data-dir', pluginData], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--no-warnings', LAUNCHER, '--data-dir', pluginData], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
   const pending = new Map();
   let nextId = 1;
   let buf = '';
@@ -383,8 +388,9 @@ async function connect(env, pluginData) {
       return res.structuredContent;
     },
     async close() {
+      try { child.stdin.end(); } catch { /* ignore */ }
       child.kill();
-      await closed;
+      await Promise.race([closed, new Promise(r => setTimeout(r, 3000))]);
     },
   };
 }
@@ -395,7 +401,8 @@ async function runTests() {
   const codexHome = path.join(tmp, 'codex-home');
   const dispatchDir = path.join(tmp, 'dispatch-state');
   const pluginData = path.join(tmp, 'plugin-data');
-  const codexBin = path.join(tmp, 'fixture-codex');
+  const codexScript = path.join(tmp, 'fixture-codex.mjs');
+  const codexBin = IS_WIN ? codexScript : path.join(tmp, 'fixture-codex');
   const cache = path.join(codexHome, 'models_cache.json');
   const script = path.join(tmp, 'dispatch fixture.py');
   const env = {
@@ -406,14 +413,24 @@ async function runTests() {
   let client;
   try {
     createSyntheticCodexHome(codexHome, dispatchDir);
-    fs.writeFileSync(codexBin, `#!/usr/bin/env node
+    const codexBody = `import fs from 'node:fs';
 const args = process.argv.slice(2);
 const i = args.indexOf('-o');
-if (i >= 0) require('node:fs').writeFileSync(args[i + 1], JSON.stringify(args));
+if (i >= 0) fs.writeFileSync(args[i + 1], JSON.stringify(args));
 else console.log(JSON.stringify(args));
-`, { mode: 0o755 });
-    fs.writeFileSync(script, `import json, sys
-print(json.dumps({"args": sys.argv[1:], "session_id": "fixture-session"}))
+`;
+    if (IS_WIN) {
+      fs.writeFileSync(codexScript, codexBody);
+    } else {
+      fs.writeFileSync(codexBin, `#!/usr/bin/env node\n${codexBody}`, { mode: 0o755 });
+    }
+    fs.writeFileSync(script, `import json, pathlib, sys
+args = sys.argv[1:]
+payload = {"args": args, "session_id": "fixture-session", "report": {"status": "completed", "summary": "fixture done"}}
+if "--result-file" in args:
+    rf = pathlib.Path(args[args.index("--result-file") + 1])
+    rf.write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps(payload))
 `);
     const models = [
       { slug: 'gpt-6.9-astra', priority: 0 },
@@ -450,14 +467,14 @@ print(json.dumps({"args": sys.argv[1:], "session_id": "fixture-session"}))
     assert.equal(snap.stats.goalBlockedCount, 1);
     assert.equal(snap.stats.agyCount, 2);
     assert.equal(snap.stats.managedCount, 2);
-    assert.equal(snap.codexEnv.binPath, codexBin);
+    assert.equal(snap.codexEnv.binPath, fs.realpathSync(codexBin));
     assert.equal(snap.codexEnv.available, true);
     assert.equal(snap.codexEnv.cacheExists, true);
     assert.equal(snap.codexEnv.cachePath, cache);
     assert.equal(snap.codexEnv.flagshipModel, 'gpt-6.10-astra');
     assert.equal(snap.codexEnv.wideFastModel, 'gpt-6.10-sol');
     assert.equal(snap.codexEnv.models.length, 3);
-    assert.equal(snap.runtime.dispatchScript, script);
+    assert.equal(snap.runtime.dispatchScript, fs.realpathSync(script));
     assert.equal(snap.quota.planType, 'plus');
     assert.equal(snap.quota.windows.length, 2);
     assert.equal(snap.quota.bottleneck.key, '5h');
@@ -619,13 +636,22 @@ print(json.dumps({"args": sys.argv[1:], "session_id": "fixture-session"}))
 
     const prompt = 'Compile the project';
     const spawn = (options = {}) => finish('spawn_codex_worker', { cwd: tmp, prompt, ...options });
-    const baseArgs = ['run', '--cwd', tmp, '--difficulty', 'auto', '--quality', 'smart', '--isolation', 'worktree', '--prompt', prompt];
-    assert.deepEqual((await spawn()).args, baseArgs);
-    const requested = await spawn({ model: 'gpt-6.10-sol', network: true, taskId: 'demo-worker', changeKey });
-    assert.deepEqual(requested.args.slice(0, baseArgs.length), baseArgs);
+    const spawned = await spawn();
+    assert.deepEqual(spawned.args.slice(0, 11), [
+      'run', '--cwd', path.resolve(tmp), '--difficulty', 'auto', '--quality', 'smart', '--isolation', 'worktree',
+      '--approval-policy', 'on-failure',
+    ]);
+    assert.equal(spawned.args[11], '--result-file');
+    assert.equal(spawned.args[13], '--prompt');
+    assert.equal(spawned.args[14], prompt);
+    // Network without explicit approval must be rejected server-side
+    const unapprovedNet = await client.call('spawn_codex_worker', { cwd: tmp, prompt, network: true });
+    assert.equal(unapprovedNet.isError, true);
+    const requested = await spawn({ model: 'gpt-6.10-sol', network: true, networkApproved: true, taskId: 'demo-worker', changeKey });
     assert.equal(requested.args[requested.args.indexOf('--model') + 1], 'gpt-6.10-sol');
     assert.equal(requested.args[requested.args.indexOf('--task-id') + 1], 'demo-worker');
     assert.ok(requested.args.includes('--network'));
+    assert.ok(requested.args.includes('--network-approved'));
     assert.equal((await data('manage_collab_binding', { action: 'list' })).bindings[0].threadId, 'fixture-session');
 
     fs.unlinkSync(cache);
@@ -653,7 +679,7 @@ print(json.dumps({"args": sys.argv[1:], "session_id": "fixture-session"}))
     console.log('[PASS] Codex MCP tools, progress and traces, model discovery, SQLite preferences, terminal states and execution arguments.');
   } finally {
     if (client) await client.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

@@ -2,38 +2,158 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const IS_WIN = process.platform === 'win32';
+const catalogCache = new Map();
+
 function expandPath(value) {
+  if (!value) return value;
   if (value === '~') return os.homedir();
-  return value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value;
+  return value.startsWith('~/') || value.startsWith('~\\')
+    ? path.join(os.homedir(), value.slice(2))
+    : value;
+}
+
+function hasControlChars(value) {
+  return /[\x00\r\n]/.test(value);
 }
 
 function isFile(file, executable = false) {
+  if (!file || hasControlChars(file)) return false;
   try {
-    if (executable) fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return false;
+    if (executable && !IS_WIN) fs.accessSync(file, fs.constants.X_OK);
+    return true;
   } catch {
     return false;
   }
 }
 
+function candidateNames(name) {
+  if (!IS_WIN) return [name];
+  if (path.extname(name)) return [name];
+  const rawExts = (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM')
+    .split(';')
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+  const ordered = ['.exe', '.cmd', '.bat', ...rawExts.filter(e => !['.exe', '.cmd', '.bat'].includes(e))];
+  return [name, ...ordered.map(ext => name + ext)];
+}
+
+function extraBinDirs() {
+  if (IS_WIN) {
+    const dirs = [];
+    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
+    if (process.env.LOCALAPPDATA) {
+      dirs.push(path.join(process.env.LOCALAPPDATA, 'Volta', 'bin'));
+      dirs.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs'));
+    }
+    if (process.env.ProgramFiles) {
+      dirs.push(path.join(process.env.ProgramFiles, 'nodejs'));
+      dirs.push(path.join(process.env.ProgramFiles, 'Git', 'cmd'));
+    }
+    return dirs;
+  }
+  return ['~/.local/bin', '~/.npm-global/bin', '~/.volta/bin', '/opt/homebrew/bin', '/usr/local/bin'];
+}
+
+export function validateBinaryOverride(override, envName) {
+  if (!override) return null;
+  const trimmed = String(override).trim();
+  if (!trimmed || hasControlChars(trimmed)) {
+    throw new Error(`Invalid ${envName} override: contains control characters`);
+  }
+  const expanded = expandPath(trimmed);
+  const direct = candidateNames(expanded).find(f => isFile(f, true));
+  if (direct) return fs.realpathSync(direct);
+  if (!expanded.includes(path.sep) && !expanded.includes('/')) {
+    const fromPath = findExecutable(expanded);
+    if (fromPath) return fs.realpathSync(fromPath);
+  }
+  throw new Error(`Invalid ${envName} override: executable not found`);
+}
+
 function findExecutable(name) {
-  if (!name) return null;
+  if (!name || hasControlChars(name)) return null;
   const bin = expandPath(name);
-  if (bin.includes(path.sep)) return isFile(bin, true) ? path.resolve(bin) : null;
+  if (bin.includes(path.sep) || bin.includes('/')) {
+    const hit = candidateNames(bin).find(f => isFile(f, true));
+    return hit ? path.resolve(hit) : null;
+  }
   const dirs = [
     ...(process.env.PATH || '').split(path.delimiter).filter(Boolean),
-    '~/.local/bin', '~/.npm-global/bin', '~/.volta/bin', '/opt/homebrew/bin', '/usr/local/bin',
+    ...extraBinDirs(),
   ];
-  return dirs.map(dir => path.resolve(expandPath(dir), bin)).find(file => isFile(file, true)) || null;
+  for (const dir of dirs) {
+    const base = path.resolve(expandPath(dir), bin);
+    const hit = candidateNames(base).find(f => isFile(f, true));
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export function resolveCodexBin() {
-  return findExecutable(process.env.CODEX_BIN) || findExecutable('codex')
-    || findExecutable('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
+  if (process.env.CODEX_BIN) {
+    try {
+      return validateBinaryOverride(process.env.CODEX_BIN, 'CODEX_BIN');
+    } catch {
+      return null;
+    }
+  }
+  return findExecutable('codex')
+    || (!IS_WIN ? findExecutable('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex') : null);
 }
 
 export function resolveNodeBin() {
-  return findExecutable(process.env.NODE_BIN) || findExecutable('node') || findExecutable(process.execPath);
+  if (process.env.NODE_BIN) {
+    try {
+      return validateBinaryOverride(process.env.NODE_BIN, 'NODE_BIN');
+    } catch {
+      return null;
+    }
+  }
+  return findExecutable('node') || findExecutable(process.execPath);
+}
+
+function parseCatalogFile(cachePath) {
+  let stat;
+  try {
+    stat = fs.statSync(cachePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    catalogCache.delete(cachePath);
+    return null;
+  }
+  const cached = catalogCache.get(cachePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.models;
+  }
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  } catch {
+    catalogCache.delete(cachePath);
+    return null;
+  }
+  const entries = raw?.models ?? raw;
+  if (!Array.isArray(entries)) return null;
+  const models = new Map();
+  for (const entry of entries) {
+    const id = entry?.slug || entry?.id;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9._/:@-]{1,160}$/.test(id) || models.has(id)
+        || (entry.visibility != null && entry.visibility !== 'list') || entry.supported_in_api === false) continue;
+    models.set(id, {
+      id, label: id, description: typeof entry.description === 'string' ? entry.description : '',
+      priority: Number.isInteger(entry.priority) ? entry.priority : 9999,
+      contextWindow: Number.isInteger(entry.context_window) ? entry.context_window : 0,
+    });
+  }
+  const sorted = [...models.values()].sort(compareModels);
+  if (sorted.length) {
+    catalogCache.set(cachePath, { mtimeMs: stat.mtimeMs, size: stat.size, models: sorted });
+    return sorted;
+  }
+  return null;
 }
 
 function loadCatalog(file) {
@@ -43,28 +163,10 @@ function loadCatalog(file) {
     ['models_cache.json', 'models_cache.codex_work_desktop.json'].map(name => path.join(home, name));
 
   for (const cachePath of paths) {
-    let raw;
-    try {
-      raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    } catch {
-      continue;
-    }
-    const entries = raw?.models ?? raw;
-    if (!Array.isArray(entries)) continue;
-    const models = new Map();
-    for (const entry of entries) {
-      const id = entry?.slug || entry?.id;
-      if (typeof id !== 'string' || !/^[A-Za-z0-9._/:@-]{1,160}$/.test(id) || models.has(id)
-          || (entry.visibility != null && entry.visibility !== 'list') || entry.supported_in_api === false) continue;
-      models.set(id, {
-        id, label: id, description: typeof entry.description === 'string' ? entry.description : '',
-        priority: Number.isInteger(entry.priority) ? entry.priority : 9999,
-        contextWindow: Number.isInteger(entry.context_window) ? entry.context_window : 0,
-      });
-    }
-    if (models.size) return { cachePath, models: [...models.values()].sort(compareModels) };
+    const models = parseCatalogFile(cachePath);
+    if (models && models.length) return { cachePath, models };
   }
-  return { cachePath: paths.find(file => isFile(file)) || paths[0], models: [] };
+  return { cachePath: paths.find(p => isFile(p)) || paths[0], models: [] };
 }
 
 function modelGeneration(id) {
@@ -84,6 +186,10 @@ function compareModels(a, b) {
 
 export function discoverCodexModels(file) {
   return loadCatalog(file).models;
+}
+
+export function clearCatalogCache() {
+  catalogCache.clear();
 }
 
 function flagshipRank(model) {

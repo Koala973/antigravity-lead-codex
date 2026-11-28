@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "codex_console": {
-      "command": "bash",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/bin/run-server.sh",
+        "${PLUGIN_ROOT}/bin/boot.mjs",
         "--data-dir",
         "${PLUGIN_DATA}"
       ]
