@@ -92,7 +92,7 @@ function testVersionConsistencyChecker() {
       'plugins/codex-console/dist/app.html',
       'plugins/codex-auto-router/plugin.json',
       'README.md',
-      'README_EN.md',
+      'README_ZH.md',
       'CHANGELOG.md',
     ];
     for (const rel of files) {
@@ -101,6 +101,18 @@ function testVersionConsistencyChecker() {
       fs.copyFileSync(path.join(ROOT, rel), dest);
     }
     assert.equal(checkVersions({ root: tmp }).ok, true);
+
+    const zhReadme = path.join(tmp, 'README_ZH.md');
+    const originalZhReadme = fs.readFileSync(zhReadme, 'utf8');
+    fs.writeFileSync(zhReadme, originalZhReadme.replace('badge/release-v2.0.0-', 'badge/release-v1.9.9-'));
+    const staleZhReadme = checkVersions({ root: tmp });
+    assert.equal(staleZhReadme.ok, false);
+    assert.ok(staleZhReadme.errors.some(error => error.startsWith('README_ZH.md (release badge)')));
+    fs.renameSync(zhReadme, `${zhReadme}.bak`);
+    const missingZhReadme = checkVersions({ root: tmp });
+    assert.equal(missingZhReadme.ok, false);
+    assert.ok(missingZhReadme.errors.some(error => error.startsWith('README_ZH.md: missing')));
+    fs.writeFileSync(zhReadme, originalZhReadme);
 
     // Mutate one manifest version -> must fail
     const routerJson = path.join(tmp, 'plugins/codex-auto-router/plugin.json');

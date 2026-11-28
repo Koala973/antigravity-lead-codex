@@ -154,9 +154,12 @@ export function checkVersions({ root = DEFAULT_ROOT, tag = null } = {}) {
   }
 
   // 4. README badges & release archive examples
-  for (const readmeName of ['README.md', 'README_EN.md']) {
+  for (const readmeName of ['README.md', 'README_ZH.md']) {
     const readmePath = p(readmeName);
-    if (!fs.existsSync(readmePath)) continue;
+    if (!fs.existsSync(readmePath)) {
+      errors.push(`${readmeName}: missing README`);
+      continue;
+    }
     const text = fs.readFileSync(readmePath, 'utf8');
     const badgeMatch = text.match(/badge\/release-v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-/);
     if (!badgeMatch) {

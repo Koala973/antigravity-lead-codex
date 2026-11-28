@@ -54,7 +54,7 @@ rm -rf "$TMP_CFG"
 
 ## Versioning Policy
 
-`plugins/codex-console/package.json` is the canonical version source. Whenever bumping versions, keep `plugins/codex-console/package-lock.json`, `plugins/codex-console/plugin.json`, `plugins/codex-auto-router/plugin.json`, `plugins/codex-console/dist/app.html` (via `npm run build:ui`), `README.md`, `README_EN.md`, and `CHANGELOG.md` synchronized. `scripts/check-version.mjs` enforces this in CI and release packaging.
+`plugins/codex-console/package.json` is the canonical version source. Whenever bumping versions, keep `plugins/codex-console/package-lock.json`, `plugins/codex-console/plugin.json`, `plugins/codex-auto-router/plugin.json`, `plugins/codex-console/dist/app.html` (via `npm run build:ui`), `README.md`, `README_ZH.md`, and `CHANGELOG.md` synchronized. `scripts/check-version.mjs` enforces this in CI and release packaging.
 
 ## Pull Request Guidelines
 
