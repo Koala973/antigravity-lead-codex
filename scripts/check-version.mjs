@@ -190,7 +190,8 @@ export function checkVersions({ root = DEFAULT_ROOT, tag = null } = {}) {
   return { ok: errors.length === 0, version: expected, errors };
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+const isDirectRun = import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1])
+  && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename));
 if (isDirectRun) {
   try {
     const opts = parseArgs(process.argv.slice(2));

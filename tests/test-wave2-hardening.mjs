@@ -402,12 +402,37 @@ print("X" * 300000)
 
 async function main() {
   testBootVersionFlagsAndMcpConfig();
+  testAliasedEntrypoints();
   testHookConfigAndLauncherAndInstallSecurity();
   testEnvWhitelistAndRedaction();
   testSchemaDetectionAndOrderingStability();
   await testLeaderExitReleasesSlot();
   await testStopOpTimeoutConcurrencyAndHugeStdout();
   console.log('[PASS] Wave 2 security, process-control, schema, and cross-platform hardening tests passed.');
+}
+
+function testAliasedEntrypoints() {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alc-entry-'));
+  const alias = path.join(tempDir, 'checkout');
+  try {
+    fs.symlinkSync(ROOT, alias, IS_WIN ? 'junction' : 'dir');
+    const boot = path.join(alias, 'plugins/codex-console/bin/boot.mjs');
+    const verify = path.join(alias, 'scripts/verify-mcp-handshake.mjs');
+    const check = path.join(alias, 'scripts/check-version.mjs');
+    for (const [args, expected] of [
+      [[fs.realpathSync(verify), boot], /\[PASS\] MCP stdio handshake OK/],
+      [[verify, boot], /\[PASS\] MCP stdio handshake OK/],
+      [[check], /\[PASS\] All repository versions/],
+    ]) {
+      const result = spawnSync(process.execPath, args, {
+        encoding: 'utf8', timeout: 20000, env: { ...process.env, CODEX_HOME: tempDir },
+      });
+      assert.equal(result.status, 0, result.stderr || result.error?.message);
+      assert.match(result.stdout, expected);
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 }
 
 main().catch(err => {

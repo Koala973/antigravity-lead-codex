@@ -102,10 +102,10 @@ if [[ -n "$NODE_BIN" && -f "$LAUNCHER_ENTRY" && -d "$CONSOLE_DIR/node_modules" ]
   if [[ -f "$SCRIPT_DIR/verify-mcp-handshake.mjs" ]]; then
     if [[ -n "$EXPECTED_VER" ]]; then
       "$NODE_BIN" --no-warnings "$SCRIPT_DIR/verify-mcp-handshake.mjs" \
-        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" --expected-version "$EXPECTED_VER" >/dev/null 2>&1 && HANDSHAKE_OK=1
+        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" --expected-version "$EXPECTED_VER" >/dev/null && HANDSHAKE_OK=1
     else
       "$NODE_BIN" --no-warnings "$SCRIPT_DIR/verify-mcp-handshake.mjs" \
-        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" >/dev/null 2>&1 && HANDSHAKE_OK=1
+        "$LAUNCHER_ENTRY" --data-dir "$TMP_DATA" >/dev/null && HANDSHAKE_OK=1
     fi
   else
     "$NODE_BIN" --no-warnings -e '

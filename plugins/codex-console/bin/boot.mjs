@@ -174,7 +174,8 @@ async function main() {
   process.exit(1);
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+const isDirectRun = import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1])
+  && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename));
 if (isDirectRun) {
   main().catch(err => {
     process.stderr.write(`[codex-console] Boot error: ${err.message || err}\n`);
