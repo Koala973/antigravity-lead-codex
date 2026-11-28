@@ -1,3 +1,4 @@
+import { consoleError } from '../shared/server-messages.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,7 +62,7 @@ export function validateBinaryOverride(override, envName) {
   if (!override) return null;
   const trimmed = String(override).trim();
   if (!trimmed || hasControlChars(trimmed)) {
-    throw new Error(`Invalid ${envName} override: contains control characters`);
+    throw consoleError('invalid_binary_override', 'Invalid {0} override: contains control characters', envName);
   }
   const expanded = expandPath(trimmed);
   const direct = candidateNames(expanded).find(f => isFile(f, true));
@@ -70,7 +71,7 @@ export function validateBinaryOverride(override, envName) {
     const fromPath = findExecutable(expanded);
     if (fromPath) return fs.realpathSync(fromPath);
   }
-  throw new Error(`Invalid ${envName} override: executable not found`);
+  throw consoleError('binary_not_found', 'Invalid {0} override: executable not found', envName);
 }
 
 function findExecutable(name) {

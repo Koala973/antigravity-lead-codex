@@ -127,7 +127,7 @@ async function main() {
       process.exit(1);
     }
     ok(`Python verified: ${py.version} (${py.bin})`);
-    const gitCheck = spawnSync('git', ['--version'], { encoding: 'utf8', windowsHide: true });
+    const gitCheck = spawnSync('git', ['-c', 'core.fsmonitor=false', '--version'], { encoding: 'utf8', windowsHide: true });
     if (gitCheck.error || gitCheck.status !== 0) {
       err('git is required for isolated Worktree dispatch.');
       process.exit(1);

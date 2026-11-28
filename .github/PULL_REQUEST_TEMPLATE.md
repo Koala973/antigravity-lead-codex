@@ -13,7 +13,7 @@
 
 - [ ] `node scripts/check-version.mjs` passes (if version changed, all manifests, docs, and `dist/app.html` are synchronized)
 - [ ] `bash scripts/privacy-check.sh` passes with 0 hits
-- [ ] UI changes rebuilt via `cd plugins/codex-console && npm run build:ui` and `git diff --exit-code -- plugins/codex-console/dist/` is clean
+- [ ] UI changes rebuilt via `cd plugins/codex-console && npm run build:ui` and `git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins/codex-console/dist/` is clean
 - [ ] `node --no-warnings tests/test-wave1-guards.mjs` passes
 - [ ] `node --no-warnings tests/test-mcp-console.mjs` passes
 - [ ] `python3 -m unittest discover -s tests -p "test_*.py" -v` passes

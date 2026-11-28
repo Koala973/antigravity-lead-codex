@@ -149,7 +149,7 @@ mkdir -p "$PLUGINS_DIR" "$SKILLS_DIR"
 # 1. Install codex-console plugin (exclude dev node_modules from source checkout)
 log "Installing plugin: codex-console -> $PLUGINS_DIR/codex-console"
 mkdir -p "$PLUGINS_DIR/codex-console"
-rm -rf "$PLUGINS_DIR/codex-console"/{assets,bin,dist,server,ui,skills}
+rm -rf "$PLUGINS_DIR/codex-console"/{assets,bin,dist,server,shared,ui,skills}
 for entry in "$SOURCE_DIR/plugins/codex-console"/*; do
   base="$(basename "$entry")"
   [[ "$base" == "node_modules" ]] && continue

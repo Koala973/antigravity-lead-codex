@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,10 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { resolveCodexBin, validateBinaryOverride } from './engine-config.mjs';
 import { redactSensitiveText } from './console-db.mjs';
+import { pathHasSymlink, realPath, sameResolvedPath } from './path-utils.mjs';
+import { safeGitArgs } from './git-args.mjs';
+import { consoleError, DIAGNOSE_BLOCKER_PROMPT, msg } from '../shared/server-messages.mjs';
+export { DIAGNOSE_BLOCKER_PROMPT } from '../shared/server-messages.mjs';
 export { resolveCodexBin, resolveNodeBin } from './engine-config.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -116,12 +121,6 @@ function dispatchStateDir() {
   return path.resolve(expandHome(raw));
 }
 
-export const DIAGNOSE_BLOCKER_PROMPT =
-  '请基于当前完整上下文和 Goal 目标，用 3~5 条要点精炼说明：' +
-  '1) 当前明确卡点或阻塞原因是什么；' +
-  '2) 已完成和未完成的关键项分别是什么；' +
-  '3) 需要用户或主控做出的下一步最小决策/动作是什么。' +
-  '请严格保持只读，不要修改任何文件或执行写操作。';
 
 function isWorkingPython(bin) {
   if (!bin || hasControlChars(bin)) return false;
@@ -219,7 +218,7 @@ function safeCwd(cwd) {
 
 function checkThreadId(threadId) {
   if (typeof threadId !== 'string' || !threadId.trim() || threadId.trimStart().startsWith('-')) {
-    throw new Error('无效的 Codex 会话 ID');
+    throw consoleError('invalid_thread_id', 'Invalid Codex session ID');
   }
 }
 
@@ -265,7 +264,7 @@ function killProcessTree(child) {
 
 function spawnNormalized(bin, args, opts) {
   if (IS_WIN && /\.(cmd|bat)$/i.test(bin)) {
-    throw new Error('Windows 批处理不能安全转发参数，请指定原生 exe 或 mjs 入口');
+    throw consoleError('unsafe_windows_batch', 'Windows batch files cannot forward arguments safely. Use a native exe or .mjs entrypoint.');
   }
   if (IS_WIN && /\.mjs$/i.test(bin)) {
     return spawn(process.execPath, [bin, ...args], { ...opts, windowsHide: true });
@@ -278,7 +277,7 @@ function spawnNormalized(bin, args, opts) {
 
 function execFileNormalized(bin, args, opts) {
   if (IS_WIN && /\.(cmd|bat)$/i.test(bin)) {
-    throw new Error('Windows 批处理不能安全转发参数，请指定原生 exe 或 mjs 入口');
+    throw consoleError('unsafe_windows_batch', 'Windows batch files cannot forward arguments safely. Use a native exe or .mjs entrypoint.');
   }
   if (IS_WIN && /\.mjs$/i.test(bin)) {
     return execFileAsync(process.execPath, [bin, ...args], { ...opts, windowsHide: true });
@@ -289,6 +288,49 @@ function execFileNormalized(bin, args, opts) {
 function envTimeout(envName, fallbackMs) {
   const n = Number(process.env[envName]);
   return Number.isFinite(n) && n > 0 ? n : fallbackMs;
+}
+
+export function redactWorkspaceText(text) {
+  if (/-----BEGIN [^-]*PRIVATE KEY-----/i.test(text)) return '[REDACTED]';
+  return redactSensitiveText(text)
+    .split('\n').map(line => /(?:password|passwd|secret|credential|token|api[_-]?key|private[_-]?key|authorization|cookie)["'\s]*[:=]|\w+:\/\/[^/\s]+:[^/\s]+@/i.test(line)
+      ? '[REDACTED]' : line).join('\n');
+}
+
+// Verify the opened inode as well as the path before reading any workspace bytes.
+export function openWorkspaceFile(root, relative) {
+  let canonicalRoot;
+  try {
+    if (pathHasSymlink(root)) return null;
+    canonicalRoot = realPath(root);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  const file = path.resolve(canonicalRoot, relative);
+  const rel = path.relative(canonicalRoot, file);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+  let fd;
+  try {
+    // The root is canonical, so any remaining symlink component changes this lexical comparison.
+    if (!sameResolvedPath(file, realPath(file))) return null;
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    fd = fs.openSync(file, flags);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(file, { bigint: true });
+    if (stat.isFile() && stat.nlink === 1n && stat.ino === current.ino && stat.dev === current.dev &&
+        sameResolvedPath(file, realPath(file))) {
+      const handle = { fd, stat };
+      fd = undefined;
+      return handle;
+    }
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return null;
 }
 
 const VALID_APPROVAL_POLICIES = new Set(['on-request', 'on-failure', 'never']);
@@ -319,11 +361,11 @@ export class CodexRunner {
 
   _assertConcurrencySlot() {
     if (this.activeOps.size >= this.maxConcurrentOps) {
-      throw new Error(`并发后台任务已达上限（${this.activeOps.size}/${this.maxConcurrentOps}），请等待完成或先停止已有任务`);
+      throw consoleError('concurrency_limit', 'Background operation limit reached ({0}/{1}). Wait for completion or stop an existing operation.', this.activeOps.size, this.maxConcurrentOps);
     }
   }
 
-  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, onClose }) {
+  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, onClose, threadId = null, taskId = null }) {
     let child;
     try {
       child = spawnNormalized(bin, args, {
@@ -346,6 +388,8 @@ export class CodexRunner {
       stopReason: null,
       timedOut: false,
       settled: false,
+      threadId,
+      taskId,
     };
     this.activeOps.set(opId, entry);
 
@@ -384,13 +428,13 @@ export class CodexRunner {
       this.activeOps.delete(opId);
 
       let status = code === 0 ? 'succeeded' : 'failed';
-      let errorText = startupError || stderr.trim() || (signal ? '进程终止 ' + signal : code ? '退出码 ' + code : null);
+      let errorText = startupError || stderr.trim() || (signal ? msg('Process terminated by {0}', signal) : code ? msg('Process exited with code {0}', code) : null);
       if (entry.stopping) {
         status = 'stopped';
-        errorText = entry.stopReason || '已手动中止';
+        errorText = entry.stopReason || msg('Stopped manually');
       } else if (entry.timedOut) {
         status = 'timed_out';
-        errorText = `执行超时（>${Math.round(timeoutMs / 1000)}s），已终止进程组` + (stderr.trim() ? `\n${stderr.trim()}` : '');
+        errorText = msg('Execution exceeded {0}s; the process group was terminated.', Math.round(timeoutMs / 1000)) + (stderr.trim() ? `\n${stderr.trim()}` : '');
       }
 
       onClose({
@@ -408,9 +452,9 @@ export class CodexRunner {
     });
   }
 
-  stopOp(opId, reason = '已手动中止') {
+  stopOp(opId, reason = msg('Stopped manually')) {
     const existing = this.consoleDb.getOp(opId);
-    if (!existing) throw new Error(`未找到操作: ${opId}`);
+    if (!existing) throw consoleError('operation_not_found', 'Operation not found: {0}', opId);
     const entry = this.activeOps.get(opId);
     if (!entry) {
       if (existing.status === 'running') {
@@ -436,7 +480,23 @@ export class CodexRunner {
     return { op: updated, stopped: true, alreadyFinished: false };
   }
 
-  shutdownAll(reason = 'MCP 服务关闭，托管子进程已终止') {
+  stopManagedTask({ threadId, taskId, reason = msg('Stopped manually') }) {
+    const opIds = [];
+    for (const [opId, entry] of this.activeOps) {
+      if ((threadId && entry.threadId === threadId) || (taskId && entry.taskId === taskId)) {
+        opIds.push(opId);
+      }
+    }
+    if (!opIds.length) return { stopped: false, alreadyFinished: true, ops: [] };
+    const results = opIds.map(opId => this.stopOp(opId, reason));
+    return {
+      stopped: results.some(result => result.stopped),
+      alreadyFinished: results.every(result => result.alreadyFinished),
+      ops: results.map(result => result.op),
+    };
+  }
+
+  shutdownAll(reason = msg('MCP server is closing; managed child processes were terminated.')) {
     for (const [opId, entry] of [...this.activeOps.entries()]) {
       entry.stopping = true;
       entry.stopReason = reason;
@@ -456,7 +516,7 @@ export class CodexRunner {
   }
 
   startReadonlyAsk({ threadId, prompt, cwd, opType = 'readonly_ask' }) {
-    const question = (prompt || '').trim() || DIAGNOSE_BLOCKER_PROMPT;
+    const question = (prompt || '').trim() || msg(DIAGNOSE_BLOCKER_PROMPT);
     return this.startCodexExec({ threadId, prompt: question, cwd, opType, mode: 'fork_readonly' });
   }
 
@@ -476,6 +536,7 @@ export class CodexRunner {
       : envTimeout('CODEX_CONSOLE_EXEC_TIMEOUT_MS', 600_000);
     this._startManagedProcess({
       opId: op.id,
+      threadId,
       bin: this.codexBin || 'codex',
       args,
       cwd: dir,
@@ -509,9 +570,9 @@ export class CodexRunner {
   }) {
     checkThreadId(threadId);
     const prompt = (message || '').trim();
-    if (!prompt) throw new Error('消息内容不能为空');
+    if (!prompt) throw consoleError('message_empty', 'Message cannot be empty.');
     if (network && !networkApproved) {
-      throw new Error('开启 --network 联网权限需要显式二次确认（networkApproved: true）');
+      throw consoleError('network_confirmation', 'Network access requires explicit confirmation (networkApproved: true).');
     }
     if (mode === 'readonly') return this.startReadonlyAsk({ threadId, prompt, cwd });
 
@@ -519,14 +580,14 @@ export class CodexRunner {
     const dedupKey = this.consoleDb.makeDedupKey(threadId, mode, prompt);
     const duplicate = !allowDuplicate && this.consoleDb.findRecentDuplicate(dedupKey, 60_000);
     if (duplicate) {
-      throw new Error('60秒内已投递过相同消息（操作 ' + duplicate.id + '）。如需重发，请勾选「重发」。');
+      throw consoleError('duplicate_message', 'This message was sent in the last 60 seconds (operation {0}). Select Resend to send it again.', duplicate.id);
     }
 
     if (mode === 'dispatch_resume') {
       this._assertConcurrencySlot();
       const script = dispatchScript({ strict: true });
-      if (!taskId) throw new Error('Dispatch 续跑需要已关联的调度任务 ID');
-      if (!fs.existsSync(script)) throw new Error('未找到 Codex 调度脚本 ' + script);
+      if (!taskId) throw consoleError('task_unlinked', 'A linked dispatch task ID is required to resume.');
+      if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
       const op = this.consoleDb.createOp({
         threadId,
         prompt,
@@ -539,6 +600,7 @@ export class CodexRunner {
       if (network) args.push('--network', '--network-approved');
       this._startManagedProcess({
         opId: op.id,
+        threadId, taskId,
         bin: this.pythonBin,
         args,
         cwd: dir,
@@ -555,7 +617,7 @@ export class CodexRunner {
     if (mode === 'resume') {
       return this.startCodexExec({ threadId, prompt, cwd, opType: 'exec_resume', mode, dedupKey });
     }
-    if (mode !== 'queue') throw new Error('未知的消息模式 ' + mode);
+    if (mode !== 'queue') throw consoleError('unknown_mode', 'Unknown message mode: {0}', mode);
 
     const op = this.consoleDb.createOp({ threadId, prompt, mode, opType: 'queue_send', dedupKey, meta: { cwd: dir } });
     const args = ['queue', '--thread', threadId, ...cliOption('--message', prompt), '--resume'];
@@ -565,7 +627,7 @@ export class CodexRunner {
         cwd: dir, env: buildExecEnv(), timeout: 30_000, maxBuffer: 1024 * 1024,
       });
       return this.consoleDb.finishOp(op.id, {
-        status: 'succeeded', outputText: stdout.trim() || '消息已入队并触发唤醒',
+        status: 'succeeded', outputText: stdout.trim() || msg('Message queued and wake requested.'),
         errorText: stderr.trim() || null, metaPatch: { exitCode: 0 },
       });
     } catch (err) {
@@ -623,19 +685,21 @@ export class CodexRunner {
     const dir = (cwd || '').trim();
     const instruction = (prompt || '').trim();
     if (!dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
-      throw new Error('目标工作目录不存在 ' + (dir || '(空)'));
+      throw consoleError('workdir_not_found', 'Working directory does not exist: {0}', dir || '(empty)');
     }
-    if (!instruction) throw new Error('任务指令不能为空');
+    taskId = taskId.trim() || 'run-' + randomBytes(12).toString('hex');
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(taskId) || taskId.endsWith('.')) throw consoleError('invalid_task_id', 'Invalid managed task ID.');
+    if (!instruction) throw consoleError('prompt_empty', 'Task instructions cannot be empty.');
     if (network && !networkApproved) {
-      throw new Error('开启 --network 联网权限需要显式二次确认（networkApproved: true）');
+      throw consoleError('network_confirmation', 'Network access requires explicit confirmation (networkApproved: true).');
     }
     if (!VALID_APPROVAL_POLICIES.has(approvalPolicy)) {
-      throw new Error('无效的审批策略 ' + approvalPolicy);
+      throw consoleError('invalid_policy', 'Invalid approval policy: {0}', approvalPolicy);
     }
     this._assertConcurrencySlot();
 
     const script = dispatchScript({ strict: true });
-    if (!fs.existsSync(script)) throw new Error('未找到 Codex 调度脚本 ' + script);
+    if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
 
     const op = this.consoleDb.createOp({
       opType: 'spawn_worker',
@@ -662,6 +726,7 @@ export class CodexRunner {
 
     this._startManagedProcess({
       opId: op.id,
+      taskId,
       bin: this.pythonBin,
       args,
       cwd: dir,
@@ -686,7 +751,7 @@ export class CodexRunner {
           ...(parseError && !report ? { parseError } : {}),
         };
         if (result.status === 'succeeded' && !report && parseError) {
-          result.errorText = [result.errorText, `结构化结果解析失败（${source}）: ${parseError}`].filter(Boolean).join('\n');
+          result.errorText = [result.errorText, msg('Failed to parse the structured result ({0}): {1}', source, parseError)].filter(Boolean).join('\n');
         }
         if (changeKey.trim()) {
           let bindingStatus = 'blocked';
@@ -713,7 +778,7 @@ export class CodexRunner {
               notes: report?.report?.summary || report?.summary || (parseError ? `Parse error: ${parseError}` : ''),
             });
           } catch (error) {
-            result.errorText = [result.errorText, '保存 Change 绑定失败 ' + error.message].filter(Boolean).join('\n');
+            result.errorText = [result.errorText, msg('Failed to save change binding: {0}', error.message)].filter(Boolean).join('\n');
           }
         }
         if (this.consoleDb.getOp(op.id)?.status === 'running') {
@@ -724,22 +789,59 @@ export class CodexRunner {
     return op;
   }
 
+  startReview({ threadId, taskId, cwd }) {
+    this._assertConcurrencySlot();
+    const script = dispatchScript({ strict: true });
+    if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
+    const args = [script, 'review', '--cwd', cwd, '--approval-policy', 'never'];
+    if (taskId) args.push('--task-id', taskId);
+    const op = this.consoleDb.createOp({ threadId, opType: 'dispatch_review', mode: 'read-only', prompt: msg('Review workspace changes.') });
+    this._startManagedProcess({
+      opId: op.id, threadId, taskId, bin: this.pythonBin, args, cwd,
+      env: buildExecEnv({ includeDispatchVars: true }),
+      timeoutMs: envTimeout('CODEX_CONSOLE_READONLY_TIMEOUT_MS', 360_000),
+      onClose: result => {
+        if (this.consoleDb.getOp(op.id)?.status === 'running') this.consoleDb.finishOp(op.id, result);
+      },
+    });
+    return op;
+  }
+
+  async codexVersion() {
+    try {
+      const { stdout } = await execFileNormalized(this.codexBin || 'codex', ['--version'], {
+        env: buildExecEnv(), timeout: 4000, maxBuffer: 2048,
+      });
+      return /^(?:codex(?:-cli)?\s+)?(\d+\.\d+\.\d+)\b/i.exec(stdout.trim())?.[1] ?? null;
+    } catch { return null; }
+  }
+
   async inspectGit(cwd) {
     if (!cwd || !fs.existsSync(cwd)) {
-      return { isGit: false, error: '工作目录不存在或已被清理', cwd };
+      return { isGit: false, error: msg('Working directory is missing or was cleaned.'), cwd };
     }
-    const blackboardPath = [path.join(cwd, 'docs', 'BLACKBOARD.md'), path.join(cwd, 'BLACKBOARD.md')]
-      .find(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile()) || null;
+    let blackboardPath = null;
     let blackboardPreview = '';
-    if (blackboardPath) {
-      try { blackboardPreview = fs.readFileSync(blackboardPath, 'utf8').slice(0, 1200); } catch { /* Optional preview. */ }
+    for (const name of ['docs/BLACKBOARD.md', 'BLACKBOARD.md']) {
+      let handle;
+      try {
+        handle = openWorkspaceFile(cwd, name);
+        if (!handle) continue;
+        const bytes = Buffer.alloc(8192);
+        const count = fs.readSync(handle.fd, bytes, 0, bytes.length, 0);
+        blackboardPreview = redactWorkspaceText(bytes.toString('utf8', 0, count)).slice(0, 1200);
+        blackboardPath = path.join(cwd, name);
+        break;
+      } catch { /* Optional preview. */ }
+      finally { if (handle) fs.closeSync(handle.fd); }
     }
     try {
       const env = buildExecEnv();
+      const git = (...args) => execFileAsync('git', safeGitArgs(args), { cwd, env, timeout: 5000, windowsHide: true });
       const [{ stdout: branch }, { stdout: status }, { stdout: diffStat }] = await Promise.all([
-        execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, env, timeout: 5000, windowsHide: true }),
-        execFileAsync('git', ['status', '--short'], { cwd, env, timeout: 5000, windowsHide: true }),
-        execFileAsync('git', ['diff', '--stat'], { cwd, env, timeout: 5000, windowsHide: true }),
+        git('rev-parse', '--abbrev-ref', 'HEAD'),
+        git('status', '--short'),
+        git('diff', '--stat'),
       ]);
       const files = status
         .split('\n')
@@ -764,7 +866,7 @@ export class CodexRunner {
         isGit: false,
         cwd,
         hasBlackboard: Boolean(blackboardPath), blackboardPath, blackboardPreview,
-        error: (err.stderr || err.message || '非 Git 仓库').trim(),
+        error: (err.stderr || err.message || msg('Not a Git repository.')).trim(),
       };
     }
   }

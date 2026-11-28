@@ -1,3 +1,5 @@
+import { DEFAULT_LOCALE, translate } from '../shared/i18n.mjs';
+
 // Each SVG unit is one pixel of the original 16 × 13 sprite.
 const BODY = '#927CE5';
 const PAW = '#725EC8';
@@ -29,11 +31,11 @@ function legs(xs) {
   return xs.map(x => rect(x, 9) + rect(x, 10, 1, 1, PAW)).join('');
 }
 
-const bubbles = { hop: '喵~', happy: '♥', shake: '哼!', angry: '💢 别戳啦!' };
+const bubbles = { hop: 'Meow~', happy: '♥', shake: 'Hmph!', angry: '💢 Stop poking!' };
 
-function overlay(mode) {
+function overlay(mode, locale) {
   if (Object.hasOwn(bubbles, mode)) {
-    return `<span class="cat-meow" aria-hidden="true">${bubbles[mode]}</span>`;
+    return `<span class="cat-meow" aria-hidden="true">${translate(locale, bubbles[mode])}</span>`;
   }
   if (mode === 'sleeping') {
     return '<span class="cat-zzz" aria-hidden="true"><span>z</span><span>Z</span><span>z</span></span>';
@@ -43,7 +45,8 @@ function overlay(mode) {
   return '';
 }
 
-export function renderPixelCat({ mode = 'strolling', reaction, label = '点击像素小猫', freezeLeft, freezeFlip }) {
+export function renderPixelCat({ mode = 'strolling', reaction, locale = DEFAULT_LOCALE,
+  label = translate(locale, 'Play with the pixel cat'), freezeLeft, freezeFlip }) {
   const reacting = Object.hasOwn(bubbles, reaction);
   const pose = reacting ? reaction : ['working', 'blocked', 'sleeping'].includes(mode) ? mode : 'strolling';
   const walkerStyle = reacting && Number.isFinite(freezeLeft) ? `style="left:${freezeLeft}px"` : '';
@@ -53,7 +56,7 @@ export function renderPixelCat({ mode = 'strolling', reaction, label = '点击�
     <button type="button" id="btnCatPet" class="cat-runway mode-${pose} tip-trigger tip-bottom-right"
             data-tip="${name}" aria-label="${name}">
       <span class="cat-walker" ${walkerStyle}>
-        ${overlay(pose)}
+        ${overlay(pose, locale)}
         <span class="cat-facing" ${facingStyle}>
           <svg class="cat-svg" viewBox="0 0 16 13" width="26" height="21" shape-rendering="crispEdges" aria-hidden="true">
             <rect x="1" y="11" width="12" height="1" fill="var(--cat-shadow)"/>

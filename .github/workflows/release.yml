@@ -49,13 +49,14 @@ jobs:
             node --check "$f"
           done
           (cd plugins/codex-console && npm ci --no-audit --no-fund && npm run build:ui)
-          git diff --exit-code -- plugins/codex-console/dist/
+          git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins/codex-console/dist/
 
       - name: Run Full Test Suite Before Packaging
         run: |
           node --no-warnings tests/test-wave1-guards.mjs
           node --no-warnings tests/test-wave2-hardening.mjs
           node --no-warnings tests/test-mcp-console.mjs
+          for suite in tests/test-wave3-*.mjs; do node --no-warnings "$suite"; done
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Package Prebuilt UI Release Tarball

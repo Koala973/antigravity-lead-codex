@@ -15,7 +15,7 @@ const LAUNCHER = path.join(ROOT, 'plugins', 'codex-console', 'bin', 'boot.mjs');
 const IS_WIN = process.platform === 'win32';
 
 function testProgressRules() {
-  const progress = (code, items = [], extra = {}) => buildThreadProgress({ task: { status: { code } }, items, ...extra });
+  const progress = (code, items = [], extra = {}) => buildThreadProgress({ locale: 'zh-CN', task: { status: { code } }, items, ...extra });
   for (const [code, label] of Object.entries({
     running: '执行中', goal_active: '执行中', blocked: '已阻塞', limited: '额度受限', failed: '执行异常',
     paused: '已暂停', exec_done: '已完成', complete: '已完成', completed: '已完成', archived: '已归档', idle: '已就绪',
@@ -409,7 +409,7 @@ async function runTests() {
     ...process.env, CODEX_HOME: codexHome, CODEX_BIN: codexBin, AGY_MODELS_CACHE_FILE: '',
     AGY_DISPATCH_STATE_DIR: dispatchDir, AGY_DISPATCH_SCRIPT: script,
   };
-  const defaults = { uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false, progressCardEnabled: true, traceDisplayMode: 'grouped' };
+  const defaults = { locale: 'en', uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false, progressCardEnabled: true, traceDisplayMode: 'grouped' };
   let client;
   try {
     createSyntheticCodexHome(codexHome, dispatchDir);
@@ -484,7 +484,7 @@ print(json.dumps(payload))
     const cleaned = snap.tasks.find(t => t.id.endsWith('003'));
     assert.equal(task.latestReply, 'Implemented JWT auth with 18 passing tests.');
     assert.equal(cleaned.status.code, 'exec_done');
-    assert.equal(cleaned.status.label, '已清理(曾超时)');
+    assert.equal(cleaned.status.label, 'Cleaned after timeout');
     const agent = snap.managedAgents.find(m => m.id === 'demo-task-1');
     assert.equal(agent.summary, 'Resume turn verified all 18 tests cleanly.');
     assert.equal(agent.changedFiles.length, 2);
@@ -494,12 +494,15 @@ print(json.dumps(payload))
     assert.ok(english.git);
     assert.deepEqual(english.messages.map(m => m.type), ['userMessage', 'agentMessage', 'reasoning', 'commandExecution', 'mcpToolCall', 'webSearch', 'fileChange']);
     assert.equal(english.messages[1].phase, 'final');
-    assert.equal(english.messages[4].text, 'codex.open_in_codex ui/main.js [completed]\n参数 {"path":"ui/main.js"}\n结果 Opened file');
-    assert.equal(english.messages[5].text, 'UI preferences · 4 条结果\nFirst · example.org\nSecond · example.org\nThird · example.org');
-    assert.equal(english.progress.statusLabel, '执行中');
+    assert.equal(english.messages[4].text, 'codex.open_in_codex ui/main.js [completed]\nArguments {"path":"ui/main.js"}\nResult Opened file');
+    assert.equal(english.messages[5].text, 'UI preferences · 4 results\nFirst · example.org\nSecond · example.org\nThird · example.org');
+    assert.equal(english.progress.statusLabel, 'In progress');
     assert.deepEqual(english.progress.steps, []);
-    assert.equal(english.progress.summary, '已实现 JWT 认证，18 项测试已通过');
-    assert.equal(english.progress.currentAction, '正在修改 main.js 等 2 个文件');
+    assert.equal(english.progress.summary, 'Implemented JWT auth with 18 passing tests.');
+    assert.equal(english.progress.currentAction, 'update: ui/main.js, edit: ui/styles.css');
+    await prefs('save', { locale: 'zh-CN' });
+    assert.equal((await detail(task.id)).progress.summary, '已实现 JWT 认证，18 项测试已通过');
+    assert.equal((await snapshot()).quota.bottleneck.label, '5 小时额度');
     const chinese = await detail(snap.tasks.find(t => t.status.code === 'blocked').id);
     assert.ok(chinese.messages.every(m => m.phase === 'commentary'));
     assert.equal(chinese.progress.source, 'commentary');
@@ -553,6 +556,8 @@ print(json.dumps(payload))
     const ambiguous = await client.call('send_codex_message', { threadId: task.shortId, message: 'Continue' });
     assert.equal(ambiguous.isError, true);
     assert.match(ambiguous.content[0].text, /完整会话 ID/);
+    assert.equal(ambiguous.structuredContent.code, 'ambiguous_session');
+    assert.match(ambiguous.structuredContent.error, /full session ID/);
     assert.equal((await data('list_codex_tasks', { status: 'blocked' })).totalMatched, 1);
     const stateFile = path.join(dispatchDir, 'state.json');
     const recorded = JSON.parse(fs.readFileSync(stateFile));
@@ -574,10 +579,10 @@ print(json.dumps(payload))
     assert.equal(updated.pinned, false);
     await data('console_toggle_pin', { threadId: task.id, hidden: false });
 
-    const chosen = { uiStyle: 'glow', catEnabled: false, catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded' };
+    const chosen = { locale: 'zh-CN', uiStyle: 'glow', catEnabled: false, catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded' };
     await prefs('save', { uiStyle: 'glow', catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded' });
     assert.deepEqual(await prefs('save', { catEnabled: false }), chosen);
-    for (const patch of [{ uiStyle: 'unknown' }, { uiStyle: 'minimal', catEnabled: 'true' }, { unknown: 'field' },
+    for (const patch of [{ locale: 'de' }, { uiStyle: 'unknown' }, { uiStyle: 'minimal', catEnabled: 'true' }, { unknown: 'field' },
       { traceDisplayMode: 'invalid', progressCardEnabled: true }, { progressCardEnabled: 'yes' }]) {
       assert.equal((await client.call('console_ui_prefs', { action: 'save', prefs: patch })).isError, true);
     }
@@ -623,6 +628,11 @@ print(json.dumps(payload))
     assert.ok(ask.includes('--ephemeral'));
     assert.ok(ask.includes('sandbox_mode="read-only"'));
     assert.deepEqual(ask.slice(-2), [task.id, 'Look at the tests']);
+    const diagnose = () => finish('ask_codex_readonly', { threadId: task.id, preset: 'diagnose_blocker' });
+    assert.match((await diagnose()).at(-1), /Stay read-only/);
+    await prefs('save', { locale: 'zh-CN' });
+    assert.match((await diagnose()).at(-1), /保持只读/);
+    await prefs('reset');
     const message = { threadId: task.id, message: 'Continue' };
     const queue = await finish('send_codex_message', message);
     assert.ok(queue.includes('queue') && queue.includes('--resume'));
@@ -670,12 +680,12 @@ print(json.dumps(payload))
     const synthetic = await detail(task.id);
     assert.equal(synthetic.task.source, 'dispatch');
     assert.deepEqual(synthetic.progress.steps, []);
-    assert.match(synthetic.progress.summary, /检查.*测试/);
+    assert.match(synthetic.progress.summary, /18 tests/);
     assert.equal((await detail('pending')).progress.source, 'summary');
     assert.equal((await detail(cleaned.id)).progress.source, 'subagents');
     const pendingAsk = await client.call('ask_codex_readonly', { threadId: 'pending', prompt: 'Status?' });
     assert.equal(pendingAsk.isError, true);
-    assert.match(pendingAsk.content[0].text, /尚未关联 Codex 会话/);
+    assert.match(pendingAsk.content[0].text, /no linked Codex session/);
     console.log('[PASS] Codex MCP tools, progress and traces, model discovery, SQLite preferences, terminal states and execution arguments.');
   } finally {
     if (client) await client.close();

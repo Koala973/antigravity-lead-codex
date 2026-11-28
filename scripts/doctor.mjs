@@ -59,7 +59,7 @@ async function main() {
   if (pyFound) ok(`Python: ${pyFound.ver} (${pyFound.bin})`);
   else warn('Python >= 3.10 not found (optional if using --console-only)');
 
-  const gitRes = spawnSync('git', ['--version'], { encoding: 'utf8', windowsHide: true });
+  const gitRes = spawnSync('git', ['-c', 'core.fsmonitor=false', '--version'], { encoding: 'utf8', windowsHide: true });
   if (!gitRes.error && gitRes.status === 0) ok(`Git: ${(gitRes.stdout || '').trim()}`);
   else warn('git not found (required for Worktree isolation)');
 

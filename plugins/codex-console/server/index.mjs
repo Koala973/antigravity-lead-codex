@@ -1,3 +1,4 @@
+import { DIAGNOSE_BLOCKER_PROMPT, msg, consoleError, localeMessage, withLocale, currentLocale } from '../shared/server-messages.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -8,9 +9,11 @@ import { fileURLToPath } from 'node:url';
 
 import { ConsoleDB, redactSensitiveText } from './console-db.mjs';
 import { CodexStore } from './codex-store.mjs';
-import { CodexRunner, DIAGNOSE_BLOCKER_PROMPT, buildExecEnv } from './runner.mjs';
+import { CodexRunner, buildExecEnv } from './runner.mjs';
 import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
-import { QuotaTracker } from './quota.mjs';
+import { QuotaTracker, localizeQuota } from './quota.mjs';
+import { registerConsoleActions, collectGitDiff, inspectContext, diffLimits } from './console-actions.mjs';
+import { registerCuHost } from './cu-host.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,9 +71,10 @@ const BOTH_META = {
 function readAppHtml() {
   const htmlPath = process.env.CODEX_CONSOLE_HTML || path.join(PLUGIN_ROOT, 'dist', 'app.html');
   if (!fs.existsSync(htmlPath)) {
-    return `<!doctype html><html><body style="font-family:system-ui;padding:20px;background:#111318;color:#e5e7eb">
-      <h3>Antigravity Lead Codex UI 未构建</h3>
-      <p>请运行 <code>npm run build:ui</code> 生成界面文件</p>
+    const locale = consoleDb.getUiPrefs().locale;
+    return `<!doctype html><html lang="${locale}"><body style="font-family:system-ui;padding:20px;background:#111318;color:#e5e7eb">
+      <h3>${localeMessage(locale, 'Antigravity Lead Codex UI has not been built')}</h3>
+      <p>${localeMessage(locale, 'Run {0} to build the console.', '<code>npm run build:ui</code>')}</p>
     </body></html>`;
   }
   return fs.readFileSync(htmlPath, 'utf8');
@@ -83,41 +87,45 @@ function ok(text, structuredContent) {
   };
 }
 
-function fail(message) {
+function fail(error) {
+  const message = redactSensitiveText(error.message || String(error));
+  const displayMessage = redactSensitiveText(error.displayMessage || message);
   return {
     isError: true,
-    content: [{ type: 'text', text: message }],
-    structuredContent: { ok: false, error: message },
+    content: [{ type: 'text', text: displayMessage }],
+    structuredContent: { ok: false, code: error.code || 'console_error', error: message, message: displayMessage },
   };
 }
 
 function guarded(handler) {
   return async args => {
     try {
-      return await handler(args);
+      return await withLocale(consoleDb.getUiPrefs().locale, () => handler(args));
     } catch (err) {
-      return fail(redactSensitiveText(err.message || String(err)));
+      return fail(err);
     }
   };
 }
 
 function resolveTask(threadId) {
   const res = store.resolveThread(threadId);
-  if (res.ambiguous) throw new Error('多个 Codex 会话使用此前缀，请提供完整会话 ID');
-  if (!res.task) throw new Error(`未找到 Codex 会话 ${threadId}`);
+  if (res.ambiguous) throw consoleError('ambiguous_session', "Multiple Codex sessions match this prefix. Provide the full session ID.");
+  if (!res.task) throw consoleError('session_not_found', "Codex session {0} was not found.", threadId);
   return res.task;
 }
 
 function ensureSession(task) {
   if (task.source === 'dispatch' && !task.sessionId) {
-    throw new Error('此调度任务尚未关联 Codex 会话');
+    throw consoleError('session_unlinked', "This dispatch task has no linked Codex session.");
   }
 }
 
 const server = new McpServer({
   name: 'codex-console',
   version: PLUGIN_VERSION,
-});
+}, { capabilities: { logging: {} } });
+const cuHost = registerCuHost(server, { dataDir });
+registerConsoleActions(server, { store, runner, consoleDb, guarded, ok, meta: APP_ONLY_META });
 
 // UI Resource
 server.registerResource(
@@ -125,7 +133,7 @@ server.registerResource(
   APP_URI,
   {
     title: 'Antigravity Lead Codex',
-    description: 'Antigravity 侧栏可视化 Codex 任务控制台',
+    description: "Codex task console in the Antigravity side pane",
     mimeType: APP_MIME,
     _meta: { ui: { prefersBorder: false } },
   },
@@ -147,21 +155,21 @@ server.registerTool(
   {
     title: 'Antigravity Lead Codex',
     description:
-      '打开 Antigravity (Gemini) 与 OpenAI Codex 的协作控制台，查看任务和子代理、诊断阻塞或投递消息。',
+      "Open the Antigravity and Codex console to inspect tasks and subagents, diagnose blockers, or send messages.",
     inputSchema: {
-      tab: z.enum(['tasks', 'subagents', 'collab', 'settings']).optional().describe('初始激活页签'),
-      threadId: z.string().optional().describe('默认聚焦的 Codex 会话 ID'),
-      query: z.string().optional().describe('初始搜索关键字'),
+      tab: z.enum(['tasks', 'subagents', 'collab', 'settings']).optional().describe("Initially active tab"),
+      threadId: z.string().optional().describe("Codex session to focus"),
+      query: z.string().optional().describe("Initial search query"),
     },
     _meta: PANE_META,
   },
   guarded(async (args = {}) => {
     const snap = store.getSnapshot({ limit: 80 });
     const summaryText =
-      `Antigravity Lead Codex（${snap.connected ? '已连接 Codex 会话库' : '未检测到 Codex 会话库'}，总会话 ${snap.stats.totalThreads}，已加载 ${snap.stats.loadedThreads}，` +
-      `CLI Exec ${snap.stats.execCount}，运行中 ${snap.stats.runningCount}，` +
-      `Goal 阻塞 ${snap.stats.goalBlockedCount}，受管子代理 ${snap.stats.managedCount}，` +
-      `跨会话绑定 ${snap.stats.collabCount}）。`;
+      msg("Antigravity Lead Codex ({0}): {1} total threads, {2} loaded, ", snap.connected ? msg("connected") : msg("disconnected"), snap.stats.totalThreads, snap.stats.loadedThreads) +
+      msg("{0} CLI executions, {1} running, ", snap.stats.execCount, snap.stats.runningCount) +
+      msg("{0} blocked goals, {1} managed agents, ", snap.stats.goalBlockedCount, snap.stats.managedCount) +
+      msg("{0} cross-session bindings.", snap.stats.collabCount);
 
     return ok(summaryText, {
       initialTab: args.tab || 'tasks',
@@ -178,15 +186,15 @@ server.registerTool(
 server.registerTool(
   'list_codex_tasks',
   {
-    title: '列出 Codex 任务',
-    description: '查询本地 Codex CLI/Desktop/Worktree 会话、Goal 阻塞状态与受管子代理清单。',
+    title: "List Codex tasks",
+    description: "Find local Codex CLI, Desktop and worktree sessions, goal blockers and managed agents.",
     inputSchema: {
-      query: z.string().optional().describe('按任务名、项目、分支或路径搜索'),
-      project: z.string().optional().describe('按项目名过滤'),
-      status: z.string().optional().describe('状态过滤：running/blocked/goal_active/exec_done/failed/archived'),
-      onlyExec: z.boolean().optional().describe('仅看 CLI Exec / Worktree 派发任务'),
-      includeSubagents: z.boolean().optional().describe('是否包含子代理线程'),
-      limit: z.number().int().min(1).max(200).optional().describe('返回条数上限，默认 40'),
+      query: z.string().optional().describe("Search by task, project, branch or path"),
+      project: z.string().optional().describe("Filter by project"),
+      status: z.string().optional().describe("Filter by status code, e.g. running, blocked, goal_active, exec_done, failed or archived"),
+      onlyExec: z.boolean().optional().describe("Show only CLI and worktree tasks"),
+      includeSubagents: z.boolean().optional().describe("Include subagent threads"),
+      limit: z.number().int().min(1).max(200).optional().describe("Maximum results (default 40)"),
     },
     _meta: BOTH_META,
   },
@@ -216,10 +224,10 @@ server.registerTool(
     const sliced = list.slice(0, args.limit || 40);
     const lines = sliced.map(
       (t) =>
-        `- [${t.status.label}] ${t.title} (${t.shortId}) | 项目:${t.projectName} | 分支:${t.branch || '-'} | 模型:${t.model || '-'} | tokens:${t.tokensUsed}`
+        msg("- [{0}] {1} ({2}) | Project: {3} | Branch: {4} | Model: {5} | Tokens: {6}", t.status.label, t.title, t.shortId, t.projectName, t.branch || '-', t.model || '-', t.tokensUsed)
     );
     return ok(
-      `共匹配 ${list.length} 条 Codex 任务（展示前 ${sliced.length} 条）：\n${lines.join('\n')}`,
+      msg("Matched {0} Codex tasks (showing {1}):\n{2}", list.length, sliced.length, lines.join('\n')),
       { stats: snap.stats, totalMatched: list.length, tasks: sliced }
     );
   })
@@ -229,24 +237,24 @@ server.registerTool(
 server.registerTool(
   'get_codex_task_detail',
   {
-    title: '获取 Codex 任务详情',
-    description: '获取指定 Codex 会话的 Goal 状态、最近对话记录、排队消息、控制台诊断记录与跨会话绑定。',
+    title: "Get Codex task details",
+    description: "Read the session goal, recent messages, queue, operations and cross-session bindings.",
     inputSchema: {
-      threadId: z.string().min(4).describe('Codex 会话 UUID 或前 8 位短 ID'),
+      threadId: z.string().min(4).describe("Full Codex session UUID or eight-character prefix"),
     },
     _meta: BOTH_META,
   },
   guarded(async ({ threadId }) => {
     const detail = store.getThreadDetail(resolveTask(threadId).id);
     if (!detail.task) {
-      return fail(`未找到 Codex 会话: ${threadId}`);
+      return fail(consoleError('session_not_found', "Codex session {0} was not found.", threadId));
     }
     const git = await runner.inspectGit(detail.task.cwd);
     const summary =
-      `会话 ${detail.task.title} (${detail.task.shortId})\n` +
-      `状态: ${detail.task.status.label} | 项目: ${detail.task.projectName} | 目录: ${detail.task.cwd}\n` +
-      `分支: ${detail.task.branch || '-'} | 模型: ${detail.task.model || '-'} | Tokens: ${detail.task.tokensUsed}\n` +
-      `最近消息数: ${detail.messages.length} | 控制台操作数: ${detail.ops.length} | 绑定数: ${detail.bindings.length}`;
+      msg("Session {0} ({1})\n", detail.task.title, detail.task.shortId) +
+      msg("Status: {0} | Project: {1} | Directory: {2}\n", detail.task.status.label, detail.task.projectName, detail.task.cwd) +
+      msg("Branch: {0} | Model: {1} | Tokens: {2}\n", detail.task.branch || '-', detail.task.model || '-', detail.task.tokensUsed) +
+      msg("Recent messages: {0} | Operations: {1} | Bindings: {2}", detail.messages.length, detail.ops.length, detail.bindings.length);
     return ok(summary, { ...detail, git });
   })
 );
@@ -255,13 +263,13 @@ server.registerTool(
 server.registerTool(
   'ask_codex_readonly',
   {
-    title: '只读提问 / 一键诊断卡点',
+    title: "Ask a read-only question or diagnose a blocker",
     description:
-      '在临时的只读 Codex 分支会话中提问，或根据当前 Goal 诊断任务阻塞原因。',
+      "Ask in a temporary read-only Codex session or diagnose the current goal.",
     inputSchema: {
-      threadId: z.string().min(4).describe('目标 Codex 会话 UUID'),
-      prompt: z.string().optional().describe('自定义只读提问内容；留空则使用默认卡点诊断模板'),
-      preset: z.enum(['diagnose_blocker', 'custom']).optional().describe('diagnose_blocker 为一键诊断卡点'),
+      threadId: z.string().min(4).describe("Target Codex session UUID"),
+      prompt: z.string().optional().describe("Custom question (omit to diagnose the current blocker)"),
+      preset: z.enum(['diagnose_blocker', 'custom']).optional().describe("Choose diagnose_blocker for a blocker diagnosis"),
     },
     _meta: BOTH_META,
   },
@@ -272,13 +280,13 @@ server.registerTool(
     const isDiagnose = preset === 'diagnose_blocker' || !prompt?.trim();
     const op = runner.startReadonlyAsk({
       threadId: match.id,
-      prompt: isDiagnose ? DIAGNOSE_BLOCKER_PROMPT : prompt,
+      prompt: isDiagnose ? msg(DIAGNOSE_BLOCKER_PROMPT) : prompt,
       cwd: match.cwd,
       opType: isDiagnose ? 'diagnose_blocker' : 'readonly_ask',
     });
 
     return ok(
-      `已启动只读${isDiagnose ? '卡点诊断' : '提问'}（操作ID: ${op.id}，目标会话: ${match.title} [${match.shortId}]）。请稍后在控制台或通过 console_get_op 查看结果。`,
+      msg("Started read-only {0} for {1} [{2}]. Check console_get_op for operation {3}.", isDiagnose ? msg("diagnosis") : msg("question"), match.title, match.shortId, op.id),
       { op }
     );
   })
@@ -288,15 +296,15 @@ server.registerTool(
 server.registerTool(
   'send_codex_message',
   {
-    title: '向 Codex 会话发送消息',
-    description: '向指定 Codex 会话投递指令，支持排队唤醒（codex queue --resume）、同步续跑（codex exec resume）、dispatch.py 续跑或只读提问。',
+    title: "Send a message to Codex",
+    description: "Deliver instructions via codex queue --resume, codex exec resume, dispatch.py resume or a read-only question.",
     inputSchema: {
-      threadId: z.string().min(4).describe('目标 Codex 会话 UUID'),
-      message: z.string().min(1).describe('要发送的消息或执行指令'),
-      mode: z.enum(['queue', 'resume', 'dispatch_resume', 'readonly']).optional().describe('默认 queue'),
-      allowDuplicate: z.boolean().optional().describe('是否允许 60 秒内重复投递同一条消息'),
-      network: z.boolean().optional().describe('仅 dispatch_resume 可用：是否开启联网（须同步传 networkApproved: true）'),
-      networkApproved: z.boolean().optional().describe('联网操作显式确认开关'),
+      threadId: z.string().min(4).describe("Target Codex session UUID"),
+      message: z.string().min(1).describe("Message or instructions to send"),
+      mode: z.enum(['queue', 'resume', 'dispatch_resume', 'readonly']).optional().describe("Delivery mode (default queue)"),
+      allowDuplicate: z.boolean().optional().describe("Allow duplicate delivery within 60 seconds"),
+      network: z.boolean().optional().describe("Enable networking for dispatch_resume (requires networkApproved)"),
+      networkApproved: z.boolean().optional().describe("Explicit approval for network access"),
     },
     _meta: BOTH_META,
   },
@@ -315,7 +323,7 @@ server.registerTool(
       networkApproved,
     });
     return ok(
-      `消息操作已提交（模式: ${mode}，状态: ${op.status}，操作ID: ${op.id}）${op.errorText ? `\n说明: ${op.errorText}` : ''}`,
+      msg("Message submitted ({0}, {1}, operation {2}).", mode, op.status, op.id) + (op.errorText ? "\n" + op.errorText : ""),
       { op }
     );
   })
@@ -325,28 +333,28 @@ server.registerTool(
 server.registerTool(
   'spawn_codex_worker',
   {
-    title: '新建受管 Codex 子代理',
-    description: '通过 multi-agent-dispatch (dispatch.py run) 在隔离 Git Worktree 中启动新的 Codex 子代理任务，并可选写入跨会话 Change 绑定。',
+    title: "Start a managed Codex subagent",
+    description: "Run dispatch.py in an isolated Git worktree and optionally bind the task to a change.",
     inputSchema: {
-      cwd: z.string().min(1).describe('目标仓库或工作目录绝对路径'),
-      prompt: z.string().min(1).describe('给 Codex 子代理的清晰任务指令'),
-      model: z.string().min(1).optional().describe('可选 Codex 模型 ID，默认自动选择'),
-      taskId: z.string().optional().describe('可选自定义 task_id'),
+      cwd: z.string().min(1).describe("Absolute repository or working directory path"),
+      prompt: z.string().min(1).describe("Instructions for the Codex subagent"),
+      model: z.string().min(1).optional().describe("Optional model ID (selected automatically by default)"),
+      taskId: z.string().optional().describe("Optional custom dispatch task ID"),
       difficulty: z.enum(['auto', 'low', 'medium', 'hard', 'extreme']).optional(),
       quality: z.enum(['smart', 'max', 'balanced']).optional(),
       isolation: z.enum(['worktree', 'inplace', 'auto']).optional(),
-      network: z.boolean().optional().describe('是否开启 workspace-write 联网权限（--network，仅在用户确认后设为 true 并同步传 networkApproved: true）'),
-      networkApproved: z.boolean().optional().describe('联网任务显式二次确认标志，与 network: true 配对使用'),
-      approvalPolicy: z.enum(['on-request', 'on-failure', 'never']).optional().describe('Codex CLI 审批策略，默认 on-failure'),
-      changeKey: z.string().optional().describe('可选 OpenSpec Change / Goal 标识，用于跨会话绑定'),
-      goalTitle: z.string().optional().describe('可选 Goal 标题'),
+      network: z.boolean().optional().describe("Enable workspace-write networking only with explicit approval and networkApproved"),
+      networkApproved: z.boolean().optional().describe("Explicit approval for network access when network is true"),
+      approvalPolicy: z.enum(['on-request', 'on-failure', 'never']).optional().describe("Codex approval policy (default on-failure)"),
+      changeKey: z.string().optional().describe("Optional OpenSpec change or goal key for cross-session binding"),
+      goalTitle: z.string().optional().describe("Optional goal title"),
     },
     _meta: BOTH_META,
   },
   guarded(async (args) => {
     const op = runner.spawnWorker(args);
     return ok(
-      `已启动受管 Codex 子代理任务（操作ID: ${op.id}，目录: ${args.cwd}，策略: ${args.quality || 'smart'}/${args.difficulty || 'auto'}/${args.isolation || 'worktree'}/${args.approvalPolicy || 'on-failure'}${args.network ? '/network' : ''}）。`,
+      msg("Started managed agent (operation {0}, directory {1}, policy {2}/{3}/{4}/{5}{6}).", op.id, args.cwd, args.quality || 'smart', args.difficulty || 'auto', args.isolation || 'worktree', args.approvalPolicy || 'on-failure', args.network ? '/network' : ''),
       { op }
     );
   })
@@ -356,20 +364,20 @@ server.registerTool(
 server.registerTool(
   'console_stop_op',
   {
-    title: '停止后台操作',
-    description: '终止正在运行的只读诊断、同步续跑或受管子代理进程组，并将其状态标记为 stopped。',
+    title: "Stop a background operation",
+    description: "Stop a running diagnosis, resume or managed subagent process group.",
     inputSchema: {
-      opId: z.string().min(3).describe('要停止的后台操作 ID'),
-      reason: z.string().optional().describe('可选中止说明'),
+      opId: z.string().min(3).describe("Background operation ID"),
+      reason: z.string().optional().describe("Optional reason for stopping"),
     },
     _meta: BOTH_META,
   },
   guarded(async ({ opId, reason }) => {
-    const res = runner.stopOp(opId, reason || '已手动中止');
+    const res = runner.stopOp(opId, reason || msg("Stopped manually"));
     return ok(
       res.alreadyFinished
-        ? `操作 ${opId} 已处于终态（${res.op.status}），无需停止。`
-        : `已停止后台操作 ${opId}。`,
+        ? msg("Operation {0} already ended ({1}).", opId, res.op.status)
+        : msg("Stopped operation {0}.", opId),
       res
     );
   })
@@ -379,22 +387,22 @@ server.registerTool(
 server.registerTool(
   'manage_collab_binding',
   {
-    title: '管理跨会话 Change ↔ Codex 绑定',
+    title: "Manage cross-session bindings",
     description:
-      '关联 Change 或 BLACKBOARD 任务与 Codex 会话，记录 Antigravity 和 Codex 的分工与交接。',
+      "Link a change or BLACKBOARD task to a Codex session and record handoffs.",
     inputSchema: {
       action: z.enum(['list', 'upsert', 'delete', 'log_message']),
-      id: z.string().optional().describe('绑定记录 ID（删除/更新/写日志时使用）'),
-      changeKey: z.string().optional().describe('Change / 任务标识，如 feat-codex-console'),
-      goalTitle: z.string().optional().describe('目标描述'),
-      threadId: z.string().optional().describe('绑定的 Codex thread_id'),
-      taskId: z.string().optional().describe('绑定的 dispatch task_id'),
-      ownerRole: z.enum(['codex', 'antigravity', 'shared']).optional().describe('责任归属'),
+      id: z.string().optional().describe("Binding ID to update, delete or log against"),
+      changeKey: z.string().optional().describe("Change or task key (e.g. feat-codex-console)"),
+      goalTitle: z.string().optional().describe("Goal description"),
+      threadId: z.string().optional().describe("Linked Codex thread ID"),
+      taskId: z.string().optional().describe("Linked dispatch task ID"),
+      ownerRole: z.enum(['codex', 'antigravity', 'shared']).optional().describe("Responsible role"),
       status: z.enum(['active', 'blocked', 'reviewing', 'completed', 'archived', 'unknown', 'parse_error']).optional(),
       repoPath: z.string().optional(),
       branch: z.string().optional(),
       notes: z.string().optional(),
-      messageContent: z.string().optional().describe('action=log_message 时的交接记录正文'),
+      messageContent: z.string().optional().describe("Handoff message for log_message"),
       author: z.string().optional(),
     },
     _meta: BOTH_META,
@@ -402,10 +410,10 @@ server.registerTool(
   guarded(async (args) => {
     if (args.action === 'list') {
       const bindings = consoleDb.listBindings({ threadId: args.threadId || null });
-      return ok(`当前共有 ${bindings.length} 条跨会话协作绑定。`, { bindings });
+      return ok(msg("{0} cross-session bindings.", bindings.length), { bindings });
     }
     if (args.action === 'upsert') {
-      if (!args.changeKey?.trim()) return fail('upsert 需要提供 changeKey');
+      if (!args.changeKey?.trim()) return fail(consoleError('missing_change_key', "upsert requires changeKey"));
       const binding = consoleDb.upsertBinding({
         id: args.id || null,
         changeKey: args.changeKey.trim(),
@@ -418,25 +426,25 @@ server.registerTool(
         branch: args.branch || null,
         notes: args.notes || '',
       });
-      return ok(`已保存跨会话绑定：${binding.changeKey} -> ${binding.threadId || '未绑定会话'}`, { binding });
+      return ok(msg("Saved binding {0} -> {1}", binding.changeKey, binding.threadId || msg("unbound")), { binding });
     }
     if (args.action === 'delete') {
-      if (!args.id) return fail('delete 需要提供绑定 id');
+      if (!args.id) return fail(consoleError('missing_binding_id', "delete requires a binding ID"));
       const res = consoleDb.deleteBinding(args.id);
-      return ok(`已删除绑定 ${args.id}`, res);
+      return ok(msg("Deleted binding {0}", args.id), res);
     }
     if (args.action === 'log_message') {
-      if (!args.messageContent?.trim()) return fail('log_message 需要提供 messageContent');
-      const msg = consoleDb.addCollabMessage({
+      if (!args.messageContent?.trim()) return fail(consoleError('missing_message', "log_message requires messageContent"));
+      const message = consoleDb.addCollabMessage({
         bindingId: args.id || null,
         threadId: args.threadId || null,
         direction: 'handoff',
         author: args.author || 'antigravity',
         content: args.messageContent.trim(),
       });
-      return ok(`已记录跨会话协作日志 (${msg.id})`, { message: msg });
+      return ok(msg("Recorded handoff ({0})", message.id), { message });
     }
-    return fail(`不支持的操作: ${args.action}`);
+    return fail(consoleError('unsupported_action', "Unsupported action: {0}", args.action));
   })
 );
 
@@ -445,7 +453,7 @@ server.registerTool(
   'console_snapshot',
   {
     title: 'Console Snapshot',
-    description: '获取控制台完整实时快照（仅前端 App 可调用）',
+    description: "Read the live console snapshot (app only)",
     inputSchema: {
       limit: z.number().int().min(10).max(250).optional(),
     },
@@ -453,8 +461,8 @@ server.registerTool(
   },
   guarded(async ({ limit = 160 } = {}) => {
     const snap = store.getSnapshot({ limit });
-    const quota = quotaTracker.getFastQuota();
-    return ok('snapshot ok', {
+    const quota = localizeQuota(quotaTracker.getFastQuota(), currentLocale());
+    return ok(msg("Snapshot loaded"), {
       ...snap,
       quota,
       uiPrefs: consoleDb.getUiPrefs(),
@@ -467,11 +475,12 @@ server.registerTool(
 server.registerTool(
   'console_ui_prefs',
   {
-    title: '控制台界面偏好',
-    description: '读取、保存或恢复本地界面偏好。',
+    title: "Console preferences",
+    description: "Read, save or reset local console preferences.",
     inputSchema: {
       action: z.enum(['get', 'save', 'reset']).optional(),
       prefs: z.object({
+        locale: z.enum(['en', 'zh-CN']).optional(),
         uiStyle: z.enum(['minimal', 'glow']).optional(),
         catEnabled: z.boolean().optional(),
         catLinkTaskStatus: z.boolean().optional(),
@@ -482,9 +491,11 @@ server.registerTool(
     _meta: BOTH_META,
   },
   guarded(async ({ action = 'get', prefs = {} } = {}) => {
-    if (action === 'reset') return ok('已恢复默认选项', { uiPrefs: consoleDb.resetUiPrefs() });
-    if (action === 'save') return ok('已保存界面选项', { uiPrefs: consoleDb.setUiPrefs(prefs) });
-    return ok('界面选项', { uiPrefs: consoleDb.getUiPrefs() });
+    if (action === 'reset' || action === 'save') {
+      const uiPrefs = action === 'reset' ? consoleDb.resetUiPrefs() : consoleDb.setUiPrefs(prefs);
+      return ok(localeMessage(uiPrefs.locale, action === 'reset' ? 'Restored default preferences' : 'Saved preferences'), { uiPrefs });
+    }
+    return ok(msg("Console preferences"), { uiPrefs: consoleDb.getUiPrefs() });
   })
 );
 
@@ -492,13 +503,13 @@ server.registerTool(
   'console_refresh_quota',
   {
     title: 'Refresh Codex Quota Live',
-    description: '通过官方 codex app-server 实时查询 5 小时/周额度与重置时间（仅前端 App 可调用）',
+    description: "Query live Codex quota windows and reset times (app only)",
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
   guarded(async () => {
-    const quota = await quotaTracker.refreshLive();
-    return ok('quota refreshed', { quota });
+    const quota = localizeQuota(await quotaTracker.refreshLive(), currentLocale());
+    return ok(msg("Quota refreshed"), { quota });
   })
 );
 
@@ -506,7 +517,7 @@ server.registerTool(
   'console_toggle_pin',
   {
     title: 'Toggle Pin / Hide / Rename Thread',
-    description: '置顶、软隐藏或设置任务别名（保存在控制台自有 SQLite，不修改 Codex 原库）',
+    description: "Pin, hide or rename a session in the console database.",
     inputSchema: {
       threadId: z.string().min(4),
       pinned: z.boolean().optional(),
@@ -517,7 +528,7 @@ server.registerTool(
   },
   guarded(async ({ threadId, pinned, hidden, customTitle }) => {
     const pref = consoleDb.setThreadPref(threadId, { pinned, hidden, customTitle });
-    return ok('updated pref', { pref });
+    return ok(msg("Task preference updated"), { pref });
   })
 );
 
@@ -525,7 +536,7 @@ server.registerTool(
   'console_get_op',
   {
     title: 'Get Background Operation',
-    description: '轮询后台操作状态与结果',
+    description: "Poll a background operation for status and results",
     inputSchema: {
       opId: z.string().min(3),
     },
@@ -533,8 +544,8 @@ server.registerTool(
   },
   guarded(async ({ opId }) => {
     const op = consoleDb.getOp(opId);
-    if (!op) return fail(`未找到操作: ${opId}`);
-    return ok(`op ${op.status}`, { op });
+    if (!op) return fail(consoleError('operation_not_found', "Operation {0} was not found.", opId));
+    return ok(msg("Operation status: {0}", op.status), { op });
   })
 );
 
@@ -542,15 +553,24 @@ server.registerTool(
   'console_git_inspect',
   {
     title: 'Inspect Git & Worktree',
-    description: '只读检查会话目录的 Git 分支、变更文件与 docs/BLACKBOARD.md',
-    inputSchema: {
-      cwd: z.string().min(1),
-    },
+    description: "Inspect the session Git branch, changes and docs/BLACKBOARD.md.",
+    inputSchema: z.object({
+      threadId: z.string().min(1).optional(),
+      cwd: z.string().min(1).optional(),
+      ...diffLimits,
+    }).strict(),
     _meta: APP_ONLY_META,
   },
-  guarded(async ({ cwd }) => {
-    const git = await runner.inspectGit(cwd);
-    return ok('git inspect ok', { git });
+  guarded(async args => {
+    const ctx = inspectContext(store, args);
+    const git = await runner.inspectGit(ctx.cwd);
+    if (git.isGit) {
+      const diff = await collectGitDiff(ctx, args);
+      const statuses = new Map(git.files.map(f => [f.file, f]));
+      git.files = diff.files.map(f => ({ ...statuses.get(f.path), file: f.path, ...f }));
+      git.truncated = diff.truncated;
+    }
+    return ok(msg("Git inspection complete"), { git });
   })
 );
 
@@ -559,7 +579,8 @@ function gracefulShutdown(signalName) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
-    runner.shutdownAll(`MCP 服务收到 ${signalName} 信号，托管子进程已终止`);
+    cuHost.close();
+    runner.shutdownAll(msg("MCP server received {0}. Managed processes stopped.", signalName));
   } finally {
     consoleDb.close();
   }
@@ -579,6 +600,7 @@ process.on('exit', () => {
 
 async function main() {
   const transport = new StdioServerTransport();
+  await cuHost.start();
   await server.connect(transport);
 }
 

@@ -52,7 +52,7 @@ else
 fi
 
 if command -v git >/dev/null 2>&1; then
-  ok "Git: $(git --version)"
+  ok "Git: $(git -c core.fsmonitor=false --version)"
 else
   warn "git not found (required for Worktree isolation)"
 fi

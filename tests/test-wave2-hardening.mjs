@@ -342,7 +342,7 @@ print("X" * 300000)
     // Second concurrent op must be rejected (maxConcurrentOps = 1)
     const blockedConcurrent = await client.call('spawn_codex_worker', { cwd: tmp, prompt: 'sleep' });
     assert.equal(blockedConcurrent.isError, true);
-    assert.match(blockedConcurrent.content[0].text, /并发/);
+    assert.match(blockedConcurrent.content[0].text, /Background operation limit reached/);
 
     const stopRes = await client.data('console_stop_op', { opId: started.op.id });
     assert.equal(stopRes.stopped, true);
@@ -383,7 +383,7 @@ print("X" * 300000)
       ({ op } = await client.data('console_get_op', { opId: op.id }));
     }
     assert.equal(op.status, 'timed_out', `expected timed_out, got ${op.status}`);
-    assert.match(op.errorText, /超时/);
+    assert.match(op.errorText, /Execution exceeded 1s/);
 
     // 6. Test server-side --network rejection on send_codex_message too
     const badNetMsg = await client.call('send_codex_message', {

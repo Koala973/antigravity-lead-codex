@@ -5,25 +5,27 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { renderPixelCat } from './cat-pet.js';
+import { diffKey, selectedPatch, splitPatch } from './diff.js';
+import { DEFAULT_LOCALE, normalizeLocale, translate } from '../shared/i18n.mjs';
 import { version as APP_VERSION } from '../package.json';
 
 const app = new App({ name: 'Antigravity Lead Codex', version: APP_VERSION }, {});
 const SLEEP_IDLE_MS = 12 * 60 * 1000;
 const TRACE_LABELS = new Map([
-  ['reasoning', '思考'], ['commandExecution', '命令'], ['mcpToolCall', '工具'],
-  ['webSearch', '搜索'], ['fileChange', '文件'],
+  ['reasoning', 'Reasoning'], ['commandExecution', 'Command'], ['mcpToolCall', 'Tool'],
+  ['webSearch', 'Search'], ['fileChange', 'File'],
 ]);
 const DEFAULT_UI_PREFS = Object.freeze({
   uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false,
-  progressCardEnabled: true, traceDisplayMode: 'grouped',
+  progressCardEnabled: true, traceDisplayMode: 'grouped', locale: DEFAULT_LOCALE,
 });
 document.documentElement.dataset.uiStyle = DEFAULT_UI_PREFS.uiStyle;
 
 const MODE_TIPS = {
-  queue: '排队唤醒：通过 codex queue 入队并唤醒会话；若 CLI 已退出可切「同步续跑」',
-  resume: '同步续跑：通过 codex exec resume 继续当前会话并在后台返回结果',
-  dispatch_resume: 'Dispatch 续跑：通过 dispatch.py 在隔离 Worktree 中继续该受管子代理',
-  readonly: '只读提问：通过 codex exec fork --ephemeral 只读查询，不改文件、不污染原上下文',
+  queue: 'Queue with codex queue to wake the session. Use Resume if the CLI has exited.',
+  resume: 'Resume this session with codex exec resume and collect the result in the background.',
+  dispatch_resume: 'Resume this managed subagent in its worktree with dispatch.py.',
+  readonly: 'Ask a read-only question in an ephemeral fork with codex exec fork --ephemeral.',
 };
 
 const ICON_HIDE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3.5 6v6.5A1.5 1.5 0 0 0 5 14h6a1.5 1.5 0 0 0 1.5-1.5V6"/><path d="M6.5 9.5h3"/></svg>`;
@@ -53,6 +55,15 @@ const state = {
   uiPrefs: DEFAULT_UI_PREFS,
   savingPrefs: false,
   prefsRevision: 0,
+  detailRequest: 0,
+  diffs: new Map(),
+  liveEvents: new Map(),
+  taskActions: new Set(),
+  pendingCleanup: null,
+  exportingDiagnostics: false,
+  diagnostics: null,
+  disposed: false,
+  opPollTimers: new Map(),
 
   activeTab: 'tasks',
   detailSubTab: 'history',     // history | ops | git
@@ -87,10 +98,11 @@ const state = {
   lastCatWakeMs: 0,
   openedAtMs: Date.now(),
 
-  modal: null,                 // null | spawn | readonly | binding | rename
+  modal: null,
   toast: null,
   toastTimer: null,
   autoRefreshTimer: null,
+  liveRefreshTimer: null,
   lastPollMs: 12_000,
 };
 
@@ -105,20 +117,58 @@ function esc(v) {
     .replace(/'/g, '&#39;');
 }
 
+function t(english, values) {
+  return translate(state.uiPrefs.locale, english, values);
+}
+
+const statuses = new Map([
+  ['running', 'Running'], ['goal_active', 'Goal in progress'], ['blocked', 'Blocked'],
+  ['limited', 'Quota limited'], ['paused', 'Paused'], ['complete', 'Completed'],
+  ['completed', 'Completed'], ['exec_done', 'Completed'], ['archived', 'Archived'],
+  ['failed', 'Failed'], ['timed_out', 'Timed out'], ['partial', 'Partially completed'],
+  ['cleaned', 'Cleaned'], ['partial_cleaned', 'Partially cleaned'], ['stopped', 'Stopped'],
+  ['cancelled', 'Cancelled'], ['idle', 'Ready'], ['active', 'Active'],
+  ['reviewing', 'Reviewing'], ['parse_error', 'Parse error'], ['unknown', 'Unknown'],
+  ['queued', 'Queued'], ['pending', 'Pending'], ['success', 'Succeeded'],
+]);
+
+function statusLabel(code, fallback = code) {
+  return statuses.has(code) ? t(statuses.get(code)) : fallback;
+}
+
+function ownerLabel(owner) {
+  return owner === 'shared' ? t('Shared') : owner === 'codex' ? 'Codex' : owner === 'antigravity' ? 'Antigravity' : owner;
+}
+
+function timeValue(value) {
+  return typeof value === 'string' && !/^\d+$/.test(value) ? Date.parse(value) : Number(value);
+}
+
+const dateFormats = new Map();
+function localeFormats() {
+  const locale = state.uiPrefs.locale;
+  if (!dateFormats.has(locale)) {
+    dateFormats.set(locale, {
+      relative: new Intl.RelativeTimeFormat(locale, { style: 'short' }),
+      clock: new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }),
+      reset: new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
+    });
+  }
+  return dateFormats.get(locale);
+}
+
 function relTime(ms) {
-  if (!ms) return '';
-  const sec = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
-  if (sec < 60) return '刚刚';
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h`;
-  return `${Math.floor(hr / 24)}d`;
+  const timestamp = timeValue(ms);
+  if (!timestamp || !Number.isFinite(timestamp)) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (sec < 60) return t('Just now');
+  const [unit, seconds] = sec < 3600 ? ['minute', 60] : sec < 86400 ? ['hour', 3600] : ['day', 86400];
+  return localeFormats().relative.format(-Math.floor(sec / seconds), unit);
 }
 
 function clockTime(ms) {
-  if (!ms) return '';
-  return new Date(Number(ms)).toTimeString().slice(0, 5);
+  const timestamp = timeValue(ms);
+  return timestamp && Number.isFinite(timestamp) ? localeFormats().clock.format(timestamp) : '';
 }
 
 function fmtTokens(n) {
@@ -154,17 +204,22 @@ function quotaTone(rem) {
 }
 
 function fmtReset(ms) {
-  if (!ms) return '';
-  const diff = Math.floor((Number(ms) - Date.now()) / 1000);
-  const d = new Date(Number(ms));
-  const clk = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  if (diff <= 0) return clk;
-  const days = Math.floor(diff / 86400);
-  const hrs = Math.floor((diff % 86400) / 3600);
-  const mins = Math.floor((diff % 3600) / 60);
-  if (days > 0) return `${days}d ${hrs}h · ${clk}`;
-  if (hrs > 0) return `${hrs}h ${mins}m · ${clk}`;
-  return `${Math.max(1, mins)}m · ${clk}`;
+  const timestamp = timeValue(ms);
+  if (!timestamp || !Number.isFinite(timestamp)) return '';
+  const date = localeFormats().reset.format(timestamp);
+  const minutes = Math.ceil((timestamp - Date.now()) / 60_000);
+  if (minutes <= 0) return date;
+  const [unit, amount] = minutes < 60 ? ['minute', minutes]
+    : minutes < 1440 ? ['hour', Math.floor(minutes / 60)] : ['day', Math.floor(minutes / 1440)];
+  return `${localeFormats().relative.format(amount, unit)} · ${date}`;
+}
+
+function quotaWindowLabel(window) {
+  const minutes = window.windowMinutes;
+  if (!minutes) return t('Rate limit');
+  if (minutes === 10080) return t('Weekly quota');
+  if (minutes >= 1440) return t('{count}-day quota', { count: Math.round(minutes / 1440) });
+  return t('{count}-hour quota', { count: Math.max(1, Math.round(minutes / 60)) });
 }
 
 function renderMd(text) {
@@ -233,6 +288,7 @@ function oneLineClean(text) {
 }
 
 function showToast(text, kind = 'ok') {
+  if (state.disposed) return;
   state.toast = { text, kind };
   if (state.toastTimer) clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
@@ -245,15 +301,24 @@ function showToast(text, kind = 'ok') {
 // ---------------- Server RPC ----------------
 
 async function callTool(name, args = {}) {
+  if (state.disposed) throw new Error('Console view is closed');
   const res = await app.callServerTool({ name, arguments: args });
   if (res?.isError) {
-    throw new Error(res?.structuredContent?.error || res?.content?.[0]?.text || name);
+    const payload = res.structuredContent;
+    const code = payload?.code || payload?.errorCode || payload?.error?.code;
+    const localizedMessage = typeof payload?.message === 'string' ? payload.message : '';
+    const englishMessage = typeof payload?.error === 'string' ? payload.error
+      : typeof payload?.error?.message === 'string' ? payload.error.message : '';
+    const contentMessage = res.content?.find(part => part?.type === 'text' && typeof part.text === 'string')?.text || '';
+    const error = new Error(localizedMessage || t(englishMessage || contentMessage || code || name));
+    error.code = code;
+    throw error;
   }
   return res?.structuredContent ?? {};
 }
 
 async function refreshSnapshot({ silent = false } = {}) {
-  if (state.loadingSnapshot) return;
+  if (state.disposed || state.loadingSnapshot) return;
   state.loadingSnapshot = true;
   const prefsRevision = state.prefsRevision;
   if (!silent) render();
@@ -268,7 +333,7 @@ async function refreshSnapshot({ silent = false } = {}) {
     state.runtime = data.runtime || {};
     state.codexEnv = data.codexEnv || null;
     if (data.uiPrefs && !state.savingPrefs && prefsRevision === state.prefsRevision) {
-      state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs };
+      state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs, locale: normalizeLocale(data.uiPrefs.locale) };
     }
     if (state.stats.runningCount || state.stats.runningOpsCount || state.stats.goalBlockedCount) {
       state.lastCatWakeMs = Date.now();
@@ -295,6 +360,7 @@ async function refreshSnapshot({ silent = false } = {}) {
       await loadThreadDetail(state.selectedThreadId, { silent: true });
     }
     scheduleAutoRefresh();
+    void refreshLiveEvents();
   } catch (err) {
     if (!silent) showToast(err.message, 'error');
   } finally {
@@ -313,7 +379,10 @@ async function saveUiPrefs(patch, reset = false) {
   try {
     const args = reset ? { action: 'reset' } : { action: 'save', prefs: patch };
     const { uiPrefs } = await callTool('console_ui_prefs', args);
-    state.uiPrefs = uiPrefs;
+    state.uiPrefs = { ...state.uiPrefs, ...uiPrefs, locale: normalizeLocale(uiPrefs?.locale ?? state.uiPrefs.locale) };
+    if (previous.locale !== state.uiPrefs.locale && state.selectedThreadId) {
+      await loadThreadDetail(state.selectedThreadId, { silent: true });
+    }
   } catch (err) {
     state.uiPrefs = previous;
     showToast(err.message, 'error');
@@ -332,7 +401,7 @@ async function refreshQuotaLive({ silent = false } = {}) {
     const res = await callTool('console_refresh_quota', {});
     if (res?.quota) state.quota = res.quota;
     if (!silent && state.quota?.available) {
-      showToast(`额度已同步 · 剩余 ${Math.round(state.quota.bottleneck.remainingPercent)}%`);
+      showToast(t('Quota synced · {percent}% remaining', { percent: Math.round(state.quota.bottleneck.remainingPercent) }));
     }
   } catch (err) {
     if (!silent) showToast(err.message, 'error');
@@ -343,20 +412,24 @@ async function refreshQuotaLive({ silent = false } = {}) {
 }
 
 async function loadThreadDetail(threadId, { silent = false } = {}) {
-  if (!threadId) return;
+  if (state.disposed || !threadId) return;
   if (state.selectedThreadId !== threadId) {
+    state.pendingCleanup = null;
     state.selectedDetail = null;
+    state.selectedThreadId = threadId;
+    render();
   }
-  state.selectedThreadId = threadId;
+  const request = ++state.detailRequest;
   try {
     const detail = await callTool('get_codex_task_detail', { threadId });
-    if (state.selectedThreadId !== threadId) return;
+    if (request !== state.detailRequest || state.selectedThreadId !== threadId) return;
     state.selectedDetail = detail;
   } catch (err) {
-    if (!silent) showToast(err.message, 'error');
+    if (!silent && request === state.detailRequest && state.selectedThreadId === threadId) showToast(err.message, 'error');
   } finally {
     render();
   }
+  if (state.selectedThreadId === threadId) requestVisibleData();
 }
 
 async function updateThreadPref(threadId, patch, toastMsg = '') {
@@ -377,7 +450,7 @@ async function triggerReadonly(threadId, prompt = '', preset = 'diagnose_blocker
   try {
     const res = await callTool('ask_codex_readonly', { threadId, prompt, preset });
     state.detailSubTab = 'ops';
-    showToast(preset === 'diagnose_blocker' ? '已发起只读诊断' : '已发起只读提问');
+    showToast(preset === 'diagnose_blocker' ? t('Read-only diagnosis started') : t('Read-only question started'));
     await loadThreadDetail(threadId, { silent: true });
     if (res?.op?.id) pollOp(res.op.id, threadId);
   } catch (err) {
@@ -389,7 +462,7 @@ async function stopRunningOp(opId) {
   if (!opId) return;
   try {
     const res = await callTool('console_stop_op', { opId });
-    showToast(res?.alreadyFinished ? '该操作已结束' : '已停止运行');
+    showToast(res?.alreadyFinished ? t('The operation has already ended') : t('Stopped'));
     await refreshSnapshot({ silent: true });
     if (state.selectedThreadId) {
       await loadThreadDetail(state.selectedThreadId, { silent: true });
@@ -399,9 +472,21 @@ async function stopRunningOp(opId) {
   }
 }
 
+function waitForOpPoll(ms) {
+  if (state.disposed) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      state.opPollTimers.delete(timer);
+      resolve();
+    }, ms);
+    state.opPollTimers.set(timer, resolve);
+  });
+}
+
 async function pollOp(opId, threadId) {
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 2500));
+  for (let i = 0; i < 60 && !state.disposed; i++) {
+    await waitForOpPoll(2500);
+    if (state.disposed) return;
     try {
       const { op } = await callTool('console_get_op', { opId });
       if (!op || op.status !== 'running') {
@@ -414,6 +499,152 @@ async function pollOp(opId, threadId) {
     } catch {
       return;
     }
+  }
+}
+
+async function loadDiff(threadId, { force = false } = {}) {
+  if (state.disposed || !threadId) return;
+  let diff = state.diffs.get(threadId);
+  if (diff?.loading || (diff?.result && !force)) return;
+  if (!diff) {
+    diff = { result: null, loading: false, error: '', open: new Set(), selected: new Set() };
+    state.diffs.set(threadId, diff);
+  }
+  diff.loading = true;
+  diff.error = '';
+  render();
+  try {
+    const result = await callTool('console_diff', { threadId });
+    const before = new Map(diff.result?.files?.map(file => [file.path, file.patch]) || []);
+    const after = new Map(result.files?.map(file => [file.path, file.patch]) || []);
+    for (const key of diff.selected) {
+      const [path] = JSON.parse(key);
+      if (before.get(path) !== after.get(path) || !after.has(path)) diff.selected.delete(key);
+    }
+    diff.result = result;
+  } catch (err) {
+    diff.error = err.message;
+  } finally {
+    diff.loading = false;
+    render();
+  }
+}
+
+const TASK_ACTION_TOOLS = {
+  stop: 'console_stop',
+  clean: 'console_clean_worktree',
+  review: 'console_review',
+};
+
+async function runTaskAction(action, threadId, confirmUnmerged = false) {
+  const key = taskActionKey(action, threadId);
+  if (state.taskActions.has(key)) return;
+  state.taskActions.add(key);
+  if (confirmUnmerged) state.pendingCleanup = null;
+  render();
+  try {
+    const args = action === 'clean' ? { threadId, confirmUnmerged } : { threadId };
+    const res = await callTool(TASK_ACTION_TOOLS[action], args);
+    if (action === 'clean' && res.requiresConfirmation) {
+      state.pendingCleanup = { threadId, branch: res.branch };
+      return;
+    }
+    if (action === 'review') {
+      state.activeTab = 'tasks';
+      state.detailSubTab = 'ops';
+      await loadThreadDetail(threadId, { silent: true });
+      showToast(t('Code review started'));
+      if (res.op?.id && res.op.status === 'running') void pollOp(res.op.id, threadId);
+    } else {
+      const notice = action === 'stop' ? (res.alreadyFinished ? 'The operation has already ended' : 'Stopped') : 'Worktree cleaned';
+      showToast(t(notice));
+      await refreshSnapshot({ silent: true });
+    }
+  } catch (err) {
+    if (action === 'clean' && !confirmUnmerged && err.code === 'WORKTREE_UNMERGED') {
+      state.pendingCleanup = { threadId };
+    } else {
+      showToast(err.message, 'error');
+    }
+  } finally {
+    state.taskActions.delete(key);
+    render();
+  }
+}
+
+const EVENT_LABELS = new Map([
+  ['thread.started', 'Run started'], ['turn.started', 'Run started'],
+  ['turn.completed', 'Run finished'], ['turn.failed', 'Failed'],
+  ['item.started', 'Item started'], ['item.updated', 'Item updated'], ['item.completed', 'Item completed'],
+  ['error', 'Error'],
+]);
+const MAX_LIVE_EVENTS = 100;
+
+function liveThread() {
+  if (state.activeTab === 'subagents') {
+    const agent = selectedAgent();
+    return agent && { id: agent.threadId || agent.taskId, running: agent.status === 'running' };
+  }
+  if (state.activeTab !== 'tasks' || state.detailSubTab !== 'history') return null;
+  const task = selectedTask();
+  return task?.dispatchTask && { id: task.id, running: task.dispatchTask.status === 'running' };
+}
+
+async function refreshLiveEvents() {
+  if (state.disposed) return;
+  const thread = liveThread();
+  if (!thread) return;
+  let log = state.liveEvents.get(thread.id);
+  if (!thread.running && (!log || log.finished)) return;
+  if (!log) {
+    log = { cursor: undefined, events: [], pending: false, finished: false, error: '' };
+    state.liveEvents.set(thread.id, log);
+  }
+  if (log.pending) return;
+  log.pending = true;
+  try {
+    const args = { threadId: thread.id };
+    if (log.cursor !== undefined) args.cursor = log.cursor;
+    const result = await callTool('console_events', args);
+    if (result.reset) log.events = [];
+    if (result.events?.length) log.events = [...log.events, ...result.events].slice(-MAX_LIVE_EVENTS);
+    if (result.cursor !== undefined) log.cursor = result.cursor;
+    log.finished = !thread.running && !result.hasMore;
+    log.error = '';
+  } catch (err) {
+    log.error = err.message;
+  } finally {
+    log.pending = false;
+    render();
+  }
+}
+
+async function exportDiagnostics() {
+  if (state.exportingDiagnostics) return;
+  state.exportingDiagnostics = true;
+  render();
+  try {
+    const { bundle } = await callTool('console_diagnostics');
+    if (state.disposed) return;
+    if (!bundle) throw new Error(t('Diagnostics export is unavailable'));
+    const filename = 'codex-console-diagnostics.json';
+    const text = JSON.stringify(bundle, null, 2);
+    if (state.capabilities.downloadFile) {
+      const { isError } = await app.downloadFile({
+        contents: [{ type: 'resource', resource: { uri: 'file:///' + filename, mimeType: 'application/json', text } }],
+      });
+      if (!isError) {
+        showToast(t('Exported diagnostics'));
+        return;
+      }
+    }
+    state.diagnostics = { filename, text };
+    state.modal = 'diagnostics';
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.exportingDiagnostics = false;
+    render();
   }
 }
 
@@ -437,11 +668,11 @@ async function sendComposer() {
     state.composerText = '';
     if (state.composerMode === 'readonly') state.detailSubTab = 'ops';
     const op = res?.op;
-    if (op?.status === 'failed') showToast(op.errorText || '发送失败', 'error');
+    if (op?.status === 'failed') showToast(op.errorText || t('Send failed'), 'error');
     else if (op?.status === 'running') {
-      showToast('已发送，后台执行中');
+      showToast(t('Sent. Running in the background.'));
       pollOp(op.id, task.id);
-    } else showToast('已发送给 Codex');
+    } else showToast(t('Sent to Codex'));
     await loadThreadDetail(task.id, { silent: true });
   } catch (err) {
     showToast(err.message, 'error');
@@ -455,7 +686,7 @@ async function sendBack(text) {
   if (!state.capabilities?.message) return;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-    showToast('已发回当前对话');
+    showToast(t('Sent to this chat'));
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -470,12 +701,12 @@ async function openFile(absPath) {
       z.object({ isError: z.boolean().optional() }).passthrough()
     );
   } catch {
-    showToast('无法在当前视图打开文件', 'error');
+    showToast(t('Could not open the file in this view'), 'error');
   }
 }
 
 function copyText(str) {
-  navigator.clipboard?.writeText(str).then(() => showToast('已复制'), () => showToast(str));
+  navigator.clipboard?.writeText(str).then(() => showToast(t('Copied')), () => showToast(str));
 }
 
 // ---------------- Selectors ----------------
@@ -512,14 +743,14 @@ function filteredTasks() {
 }
 
 function getCatState() {
-  if (!state.uiPrefs.catLinkTaskStatus) return { mode: 'strolling', label: '散步中的小猫，点一下或连续点几下' };
+  if (!state.uiPrefs.catLinkTaskStatus) return { mode: 'strolling', label: t('Pixel cat on a stroll. Click to play.') };
   const running = state.stats.runningCount + state.stats.runningOpsCount;
   const blocked = state.stats.goalBlockedCount;
   if (running > 0) {
-    return { mode: 'working', label: 'Codex 工作中，点一下查看任务' };
+    return { mode: 'working', label: t('Codex is working. Click to see tasks.') };
   }
   if (blocked > 0) {
-    return { mode: 'blocked', label: `有 ${blocked} 个任务阻塞 · 点击喵一声并查看` };
+    return { mode: 'blocked', label: t('Blocked tasks ({count}). Click to view.', { count: blocked }) };
   }
 
   // Determine recent activity within 12 minutes -> strolling; >= 12 min idle -> zZz sleeping
@@ -529,9 +760,9 @@ function getCatState() {
 
   if (idleMs < SLEEP_IDLE_MS) {
     const leftMin = Math.max(1, Math.ceil((SLEEP_IDLE_MS - idleMs) / 60_000));
-    return { mode: 'strolling', label: `散步中（约 ${leftMin} 分钟无任务后休眠）· 点击喵一声` };
+    return { mode: 'strolling', label: t('Pixel cat on a stroll. Sleeps after about {minutes} minutes of inactivity.', { minutes: leftMin }) };
   }
-  return { mode: 'sleeping', label: '已休眠 ZZZ · 点击叫醒喵一声' };
+  return { mode: 'sleeping', label: t('Pixel cat is asleep. Click to wake it.') };
 }
 
 // ---------------- Topbar Widgets ----------------
@@ -552,24 +783,24 @@ function renderQuotaWidget() {
           (w) => `
           <div class="quota-row">
             <div class="quota-row-top">
-              <span>${esc(w.label)}</span>
-              <strong>剩余 ${Math.round(w.remainingPercent)}%</strong>
+              <span>${esc(quotaWindowLabel(w))}</span>
+              <strong>${t('{percent}% remaining', { percent: Math.round(w.remainingPercent) })}</strong>
             </div>
             <div class="quota-bar-track">
               <div class="quota-bar-fill ${quotaTone(w.remainingPercent)}" style="width:${Math.max(0, Math.min(100, w.remainingPercent))}%"></div>
             </div>
             <div class="quota-row-sub">
-              <span>已用 ${esc(w.usedPercent)}%</span>
+              <span>${esc(t('{percent}% used', { percent: w.usedPercent }))}</span>
               <span>${esc(fmtReset(w.resetsAtMs))}</span>
             </div>
           </div>`
         )
         .join('')
-    : `<div style="font-size:12px;color:var(--text-2)">暂未读取到 Codex 额度</div>`;
+    : `<div style="font-size:12px;color:var(--text-2)">${t('Codex quota is unavailable')}</div>`;
 
   return `
     <div class="quota-wrap">
-      <button class="quota-btn" id="btnQuotaRing" aria-label="Codex 剩余额度">
+      <button class="quota-btn" id="btnQuotaRing" aria-label="${t('Remaining Codex quota')}">
         <svg class="quota-ring" viewBox="0 0 16 16" aria-hidden="true">
           <circle class="quota-track" cx="8" cy="8" r="${r}"></circle>
           <circle class="quota-arc ${tone}" cx="8" cy="8" r="${r}" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"></circle>
@@ -578,15 +809,15 @@ function renderQuotaWidget() {
       </button>
       <div class="quota-popover" role="tooltip">
         <div class="quota-pop-head">
-          <span class="quota-pop-title">Codex 剩余额度 <span class="plan-tag">${esc(plan)}</span></span>
-          <button class="text-btn violet" id="btnQuotaRefresh">${state.refreshingQuota ? '同步中' : '实时同步'}</button>
+          <span class="quota-pop-title">${t('Remaining Codex quota')} <span class="plan-tag">${esc(plan)}</span></span>
+          <button class="text-btn violet" id="btnQuotaRefresh">${state.refreshingQuota ? t('Syncing') : t('Sync now')}</button>
         </div>
-        <div class="quota-pop-desc">圆环优先显示 5 小时与周额度中的剩余最小值，点击圆环立即刷新</div>
+        <div class="quota-pop-desc">${t('The ring shows the lower of the 5-hour and weekly balances. Click it to refresh.')}</div>
         ${rows}
         <div class="quota-pop-foot">
-          ${q?.resetCreditsAvailable > 0 ? `<span>免费额度重置券：${esc(q.resetCreditsAvailable)} 张可用</span>` : ''}
-          ${q?.credits?.hasCredits ? `<span>额外 Credits：${q.credits.unlimited ? '无限' : esc(q.credits.balance)}</span>` : ''}
-          <span>来源：${q?.source === 'live' ? '官方实时' : '本地缓存'} · ${esc(relTime(q?.updatedAtMs))}</span>
+          ${q?.resetCreditsAvailable > 0 ? `<span>${esc(t('Free quota resets available ({count})', { count: q.resetCreditsAvailable }))}</span>` : ''}
+          ${q?.credits?.hasCredits ? `<span>${esc(t('Extra credits {balance}', { balance: q.credits.unlimited ? t('Unlimited') : q.credits.balance }))}</span>` : ''}
+          <span>${t('Source {source}', { source: q?.source === 'live' ? t('Live') : t('Local cache') })} · ${esc(relTime(q?.updatedAtMs))}</span>
         </div>
       </div>
     </div>
@@ -595,34 +826,34 @@ function renderQuotaWidget() {
 
 // ---------------- Unified Left Rail (Consistent Across All 3 Tabs!) ----------------
 
-function renderTaskRow(t, inHiddenDrawer = false) {
-  const sel = t.id === state.selectedThreadId;
-  const snippet = t.latestReply || t.branch || t.projectName;
-  const subMeta = [t.projectName, t.branch].filter(Boolean).join(' · ');
+function renderTaskRow(task, inHiddenDrawer = false) {
+  const sel = task.id === state.selectedThreadId;
+  const snippet = task.latestReply || task.branch || task.projectName;
+  const subMeta = [task.projectName, task.branch].filter(Boolean).join(' · ');
   return `
-    <div class="task-row ${sel ? 'selected' : ''}" data-select-thread="${esc(t.id)}">
+    <div class="task-row ${sel ? 'selected' : ''}" data-select-thread="${esc(task.id)}">
       <div class="task-row-top">
-        <span class="status-dot ${dotClass(t.status.code)}"></span>
-        <span class="task-row-title" title="${esc(t.title)}">${esc(t.title)}</span>
-        <span class="task-row-time">${esc(relTime(t.updatedAtMs))}</span>
+        <span class="status-dot ${dotClass(task.status.code)}"></span>
+        <span class="task-row-title" title="${esc(task.title)}">${esc(task.title)}</span>
+        <span class="task-row-time">${esc(relTime(task.updatedAtMs))}</span>
       </div>
       ${subMeta ? `<div class="task-row-meta">${esc(subMeta)}</div>` : ''}
       <div class="task-row-sub">
-        <span class="task-row-snippet ${t.status.code === 'blocked' ? 'warn' : ''}">${esc(snippet)}</span>
+        <span class="task-row-snippet ${task.status.code === 'blocked' ? 'warn' : ''}">${esc(snippet)}</span>
         <span class="row-actions">
           ${!inHiddenDrawer ? `
             <button
-              class="row-micro-btn ${t.pinned ? 'pinned' : ''} tip-trigger tip-top-right"
-              data-pin-thread="${esc(t.id)}"
-              data-pinned="${t.pinned ? '1' : '0'}"
-              data-tip="${t.pinned ? '取消置顶' : '置顶到顶部'}"
-            >${t.pinned ? '★' : '☆'}</button>
+              class="row-micro-btn ${task.pinned ? 'pinned' : ''} tip-trigger tip-top-right"
+              data-pin-thread="${esc(task.id)}"
+              data-pinned="${task.pinned ? '1' : '0'}"
+              data-tip="${task.pinned ? t('Unpin') : t('Pin to top')}"
+            >${task.pinned ? '★' : '☆'}</button>
           ` : ''}
           <button
             class="row-micro-btn tip-trigger tip-top-right"
-            data-hide-thread="${esc(t.id)}"
+            data-hide-thread="${esc(task.id)}"
             data-hidden="${inHiddenDrawer ? '1' : '0'}"
-            data-tip="${inHiddenDrawer ? '移出隐藏抽屉' : '隐藏到下方抽屉（不归档原会话）'}"
+            data-tip="${inHiddenDrawer ? t('Restore hidden task') : t('Move to hidden tasks')}"
           >${inHiddenDrawer ? ICON_RESTORE : ICON_HIDE}</button>
         </span>
       </div>
@@ -643,10 +874,10 @@ function renderTasksLeftRail() {
 
   let itemsHtml = '';
   if (!visible.length && !hidden.length) {
-    itemsHtml = `<div class="detail-empty">无匹配任务</div>`;
+    itemsHtml = `<div class="detail-empty">${t('No matching tasks')}</div>`;
   } else {
     if (pinned.length) {
-      itemsHtml += `<div class="list-group-label"><span>已置顶</span><span>${pinned.length}</span></div>`;
+      itemsHtml += `<div class="list-group-label"><span>${t('Pinned')}</span><span>${pinned.length}</span></div>`;
       itemsHtml += pinned.map((t) => renderTaskRow(t, false)).join('');
     }
     if (agy.length) {
@@ -654,7 +885,7 @@ function renderTasksLeftRail() {
       itemsHtml += agy.map((t) => renderTaskRow(t, false)).join('');
     }
     if (desktop.length) {
-      itemsHtml += `<button class="list-group-label toggle tip-trigger tip-top" id="btnToggleDesktop" aria-expanded="${desktopOpen}" data-tip="展开或折叠 GPT 桌面端原有会话"><span>${desktopOpen ? '▾' : '▸'} GPT</span><span>${desktop.length}</span></button>`;
+      itemsHtml += `<button class="list-group-label toggle tip-trigger tip-top" id="btnToggleDesktop" aria-expanded="${desktopOpen}" data-tip="${t('Show or collapse GPT desktop sessions')}"><span>${desktopOpen ? '▾' : '▸'} GPT</span><span>${desktop.length}</span></button>`;
       if (desktopOpen) itemsHtml += desktop.map((t) => renderTaskRow(t, false)).join('');
     }
   }
@@ -663,7 +894,7 @@ function renderTasksLeftRail() {
     ? `
       <div class="hidden-drawer">
         <button class="hidden-drawer-toggle" id="btnToggleHidden">
-          <span>${state.showHiddenDrawer ? '▾' : '▸'} 已隐藏</span>
+          <span>${state.showHiddenDrawer ? '▾' : '▸'} ${t('Hidden')}</span>
           <span>${hidden.length}</span>
         </button>
         ${state.showHiddenDrawer ? `<div class="hidden-drawer-body">${hidden.map((t) => renderTaskRow(t, true)).join('')}</div>` : ''}
@@ -673,7 +904,7 @@ function renderTasksLeftRail() {
   return `
     <aside class="left-rail">
       <div class="search-wrap">
-        <input id="searchInput" class="search-input" type="text" placeholder="搜索任务、项目、分支…" value="${esc(state.searchQuery)}" />
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search tasks, projects, branches…')}" value="${esc(state.searchQuery)}" />
       </div>
       <div class="task-list">${itemsHtml}</div>
       ${hiddenDrawerHtml}
@@ -689,8 +920,8 @@ function renderSubagentsLeftRail() {
   const cur = selectedAgent();
 
   const itemsHtml = !list.length
-    ? `<div class="detail-empty">暂无受管子代理</div>`
-    : `<div class="list-group-label"><span>受管 Worktree</span><span>${list.length}</span></div>` +
+    ? `<div class="detail-empty">${t('No managed subagents')}</div>`
+    : `<div class="list-group-label"><span>${t('Managed worktrees')}</span><span>${list.length}</span></div>` +
       list
         .map((a) => {
           const sel = cur && a.id === cur.id;
@@ -711,8 +942,8 @@ function renderSubagentsLeftRail() {
   return `
     <aside class="left-rail">
       <div class="rail-search-row">
-        <input id="searchInput" class="search-input" type="text" placeholder="搜索子代理…" value="${esc(state.searchQuery)}" />
-        <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnSpawnFromTab" data-tip="新建受管 Codex 子代理">+</button>
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search subagents…')}" value="${esc(state.searchQuery)}" />
+        <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnSpawnFromTab" data-tip="${t('New managed Codex subagent')}">+</button>
       </div>
       <div class="task-list">${itemsHtml}</div>
     </aside>
@@ -727,8 +958,8 @@ function renderCollabLeftRail() {
   const cur = selectedBinding();
 
   const itemsHtml = !list.length
-    ? `<div class="detail-empty">暂无跨会话绑定</div>`
-    : `<div class="list-group-label"><span>Change 绑定</span><span>${list.length}</span></div>` +
+    ? `<div class="detail-empty">${t('No collaboration bindings')}</div>`
+    : `<div class="list-group-label"><span>${t('Change binding')}</span><span>${list.length}</span></div>` +
       list
         .map((b) => {
           const sel = cur && b.id === cur.id;
@@ -737,7 +968,7 @@ function renderCollabLeftRail() {
               <div class="task-row-top">
                 <span class="status-dot ${dotClass(b.status)}"></span>
                 <span class="task-row-title" title="${esc(b.changeKey)}">${esc(b.changeKey)}</span>
-                <span class="plan-tag">${esc(b.ownerRole)}</span>
+                <span class="plan-tag">${esc(ownerLabel(b.ownerRole))}</span>
               </div>
               <div class="task-row-sub">
                 <span class="task-row-snippet">${esc(b.goalTitle)}</span>
@@ -749,8 +980,8 @@ function renderCollabLeftRail() {
   return `
     <aside class="left-rail">
       <div class="rail-search-row">
-        <input id="searchInput" class="search-input" type="text" placeholder="搜索协作绑定…" value="${esc(state.searchQuery)}" />
-        <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnNewBinding" data-tip="新建 Change ↔ Codex 跨会话绑定">+</button>
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search collaboration bindings…')}" value="${esc(state.searchQuery)}" />
+        <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnNewBinding" data-tip="${t('Link a change to a Codex session')}">+</button>
       </div>
       <div class="task-list">${itemsHtml}</div>
     </aside>
@@ -765,20 +996,20 @@ function renderProgressCard(progress, threadId) {
   const hasSteps = steps.length > 0;
   const running = statusCode === 'running' || statusCode === 'goal_active';
   const marks = { done: '✓', in_progress: '●', failed: '✕', pending: '○' };
-  const labels = { done: '已完成', in_progress: '执行中', failed: '失败', pending: '待执行' };
+  const labels = { done: t('Completed'), in_progress: t('In progress'), failed: t('Failed'), pending: t('Pending') };
   return `
     <div class="progress-dock">
-      <section class="progress-card" aria-label="任务进度">
+      <section class="progress-card" aria-label="${t('Task progress')}">
         ${hasSteps ? `<button type="button" class="progress-head" id="btnToggleProgress" aria-expanded="${expanded}">` : '<div class="progress-head static">'}
           <span class="status-dot ${dotClass(statusCode)}" aria-hidden="true"></span>
-          <span class="progress-badge tone-${esc(progress.statusTone)}">${esc(progress.statusLabel)}</span>
+          <span class="progress-badge tone-${esc(progress.statusTone)}">${esc(statusLabel(statusCode, progress.statusLabel))}</span>
           <div class="progress-copy">
             <span class="progress-summary">${esc(summary)}</span>
             ${running && currentAction && currentAction !== summary ? `<div class="progress-live">${esc(currentAction)}</div>` : ''}
           </div>
-          ${hasSteps ? `<span class="progress-count">${esc(progress.completedSteps)}/${esc(progress.totalSteps)} 步</span>
+          ${hasSteps ? `<span class="progress-count">${esc(t('{completed}/{total} steps', { completed: progress.completedSteps, total: progress.totalSteps }))}</span>
             <span class="progress-caret" aria-hidden="true">${expanded ? '▴' : '▾'}</span></button>` : '</div>'}
-        ${hasSteps ? `<progress class="progress-bar" aria-label="已完成步骤" value="${esc(progress.completedSteps)}" max="${esc(steps.length)}"></progress>` : ''}
+        ${hasSteps ? `<progress class="progress-bar" aria-label="${t('Completed steps')}" value="${esc(progress.completedSteps)}" max="${esc(steps.length)}"></progress>` : ''}
         ${hasSteps && expanded ? `<ol class="progress-steps">${steps.map((step, i) => `
           <li class="step-${esc(step.status)}"><span class="step-mark" aria-label="${esc(labels[step.status])}">${esc(marks[step.status])}</span>
             <span>${i + 1}. ${esc(step.title)}</span></li>`).join('')}</ol>` : ''}
@@ -795,7 +1026,7 @@ function renderTraceRow(message, threadId) {
   const firstLine = oneLineClean(message.text.split('\n')[0]).slice(0, 130);
   return `<details class="trace-row" id="row-${esc(key)}" data-trace-row="${esc(key)}" ${state.openTraceRows.has(key) ? 'open' : ''}>
     <summary id="row-head-${esc(key)}">
-      <span class="trace-kind">${esc(TRACE_LABELS.get(message.type))}</span>
+      <span class="trace-kind">${esc(t(TRACE_LABELS.get(message.type)))}</span>
       <span class="trace-line">${esc(firstLine)}</span>
       <span class="trace-time">${esc(clockTime(message.createdAtMs))}</span>
     </summary>
@@ -814,11 +1045,11 @@ function renderTraceGroup(items, threadId, before, after) {
   const counts = new Map();
   for (const item of items) counts.set(item.type, (counts.get(item.type) || 0) + 1);
   const breakdown = [...TRACE_LABELS].filter(([type]) => counts.has(type)).map(([type, label]) =>
-    `<span class="trace-pill">${esc(label)} ${counts.get(type)}</span>`).join('');
+    `<span class="trace-pill">${esc(t(label))} ${counts.get(type)}</span>`).join('');
   return `<details class="trace-group" id="group-${esc(key)}" data-trace-group="${esc(key)}" data-trace-end="${esc(endKey)}" ${isOpen ? 'open' : ''}>
     <summary id="group-head-${esc(key)}">
       <span class="trace-caret" aria-hidden="true"></span>
-      <span class="trace-group-title">过程记录 · ${items.length} 项</span>
+      <span class="trace-group-title">${t('Trace events ({count})', { count: items.length })}</span>
       <span class="trace-breakdown">${breakdown}</span>
       <span class="trace-time">${esc(clockTime(latest.createdAtMs))}</span>
     </summary>
@@ -828,7 +1059,7 @@ function renderTraceGroup(items, threadId, before, after) {
 
 function renderHistory(detail, task) {
   const msgs = detail?.messages || [];
-  if (!msgs.length) return `<div class="detail-empty">暂无记录</div>`;
+  if (!msgs.length) return `<div class="detail-empty">${t('No activity yet')}</div>`;
   const ordered = state.historyNewestFirst ? [...msgs].reverse() : msgs;
   const canSend = Boolean(state.capabilities?.message);
   const latestMessage = msgs.findLast(m => !TRACE_LABELS.has(m.type));
@@ -850,14 +1081,14 @@ function renderHistory(detail, task) {
     }
     const isLatest = m === latestMessage;
     const isUser = m.type === 'userMessage';
-    const role = isUser ? '主控' : m.type === 'plan' ? '计划' : 'Codex';
+    const role = isUser ? t('Orchestrator') : m.type === 'plan' ? t('Plan') : 'Codex';
     entries.push(`
       <article class="msg-card ${isUser ? 'user' : ''} ${isLatest ? 'latest' : ''}" id="message-${esc(historyKey(task.id, m))}">
         <div class="msg-head">
           <span class="msg-role">${isLatest ? '<span class="latest-dot"></span>' : ''}${esc(role)}</span>
           <div style="display:flex;align-items:center;gap:6px">
             <span>${esc(clockTime(m.createdAtMs))}</span>
-            ${canSend && !isUser ? `<button class="text-btn violet" data-send-back="${esc(`【${task.title} (${task.shortId})】\n${m.text}`)}">发回对话</button>` : ''}
+            ${canSend && !isUser ? `<button class="text-btn violet" data-send-back="${esc(`【${task.title} (${task.shortId})】\n${m.text}`)}">${t('Send to Chat')}</button>` : ''}
           </div>
         </div>
         <div class="msg-body">${isUser ? esc(m.text) : renderMd(m.text)}</div>
@@ -870,15 +1101,17 @@ function renderOps(detail, task) {
   const ops = detail?.ops || [];
   const canSend = Boolean(state.capabilities?.message);
   if (!ops.length) {
-    return `<div class="detail-empty"><button class="text-btn violet" id="btnEmptyDiagnose">发起只读卡点诊断</button></div>`;
+    return `<div class="detail-empty"><button class="text-btn violet" id="btnEmptyDiagnose">${t('Diagnose blocker')}</button></div>`;
   }
   const names = {
-    diagnose_blocker: '卡点诊断',
-    readonly_ask: '只读提问',
-    queue_send: '排队唤醒',
-    exec_resume: '同步续跑',
-    dispatch_resume: 'Dispatch 续跑',
-    spawn_worker: '新建子代理',
+    diagnose_blocker: t('Blocker diagnosis'),
+    readonly_ask: t('Read-only question'),
+    queue_send: t('Queue'),
+    exec_resume: t('Resume'),
+    dispatch_resume: t('Dispatch resume'),
+    spawn_worker: t('New subagent'),
+    code_review: t('Code review'),
+    review: t('Code review'),
   };
   return `<div class="feed-inner">${ops
     .map((op) => {
@@ -886,11 +1119,11 @@ function renderOps(detail, task) {
       return `
         <article class="op-card ${esc(op.status)}">
           <div class="msg-head">
-            <span class="msg-role">${esc(names[op.opType] || op.opType)} · ${esc(op.status.toUpperCase())}</span>
+            <span class="msg-role">${esc(names[op.opType] || op.opType)} · ${esc(statusLabel(op.status))}</span>
             <div style="display:flex;align-items:center;gap:6px">
               <span>${esc(clockTime(op.startedAt))}</span>
-              ${op.status === 'running' ? `<button class="text-btn danger" data-stop-op="${esc(op.id)}">停止运行</button>` : ''}
-              ${canSend && op.status !== 'running' ? `<button class="text-btn violet" data-send-back="${esc(chatText)}">发回对话</button>` : ''}
+              ${op.status === 'running' ? `<button class="text-btn danger" data-stop-op="${esc(op.id)}">${t('Stop')}</button>` : ''}
+              ${canSend && op.status !== 'running' ? `<button class="text-btn violet" data-send-back="${esc(chatText)}">${t('Send to Chat')}</button>` : ''}
             </div>
           </div>
           <div class="op-prompt">${esc(op.prompt)}</div>
@@ -901,24 +1134,102 @@ function renderOps(detail, task) {
     .join('')}</div>`;
 }
 
-function renderGit(git) {
-  if (!git) return `<div class="detail-empty">读取中…</div>`;
-  if (!git.isGit) return `<div class="detail-empty">${esc(git.error || '非 Git 目录')}</div>`;
-  if (!git.files?.length) return `<div class="detail-empty">工作区干净</div>`;
-  return `<div class="feed-inner">${git.files
-    .map(
-      (f) => `
+function renderPatchLines(lines) {
+  return lines.map(line => {
+    const tone = /^(?:\+\+\+ |--- |diff --git |index |rename |similarity )/.test(line) ? 'meta'
+      : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'delete' : 'context';
+    return `<span class="diff-line diff-${tone}">${esc(line) || ' '}</span>`;
+  }).join('');
+}
+
+function renderGit(git, task) {
+  const diff = state.diffs.get(task.id);
+  const files = new Map();
+  for (const file of git?.files || []) files.set(file.file, { ...file, path: file.file });
+  for (const file of diff?.result?.files || []) files.set(file.path, { ...files.get(file.path), ...file });
+  const canSend = Boolean(state.capabilities.message);
+  const controls = `
+    <div class="diff-tools">
+      <button type="button" class="text-btn" id="btnRefreshDiff" ${diff?.loading ? 'disabled' : ''}>${t('Refresh diff')}</button>
+      ${canSend ? `<button type="button" class="text-btn violet" id="btnSendReview" ${diff?.selected.size ? '' : 'disabled'}>${t('Send Review to Chat')}</button>` : ''}
+    </div>`;
+  const indicator = diff?.error ? `<div class="op-err" role="alert">${esc(diff.error)}</div>`
+    : diff?.loading ? `<div class="detail-empty">${t('Fetching changes…')}</div>` : '';
+  const emptyText = git && !git.isGit ? t('This directory is outside a Git repository') : t('Working tree is clean');
+  const note = diff?.result?.truncated ? `<p class="settings-warn">${t('Some changes were omitted')}</p>` : '';
+  const rows = [...files.values()].map(file => {
+    const key = diffKey(file.path);
+    const encoded = esc(key);
+    const { header, hunks } = splitPatch(file.patch);
+    const isSelected = diff?.selected.has(key);
+    return `<article class="diff-file">
       <div class="git-row">
-        <span><span class="git-xy">${esc(f.xy)}</span>${esc(f.file)}</span>
-        <button class="text-btn violet" data-open-file="${esc(f.absPath)}">打开</button>
-      </div>`
-    )
-    .join('')}</div>`;
+        <div class="diff-file-title">
+          ${canSend && file.patch ? `<input type="checkbox" id="diff-check-${encoded}" data-review-selection="${encoded}" aria-label="${t('Select file for review')} ${esc(file.path)}" ${isSelected ? 'checked' : ''}>` : ''}
+          <span><span class="git-xy">${esc(file.xy)}</span>${esc(file.path)}</span>
+        </div>
+        ${file.absPath ? `<button class="text-btn violet" data-open-file="${esc(file.absPath)}">${t('Open')}</button>` : ''}
+      </div>
+      ${file.patch ? `
+        <details class="diff-patch" data-diff-file="${encoded}" id="diff-file-${encoded}" ${diff.open.has(key) ? 'open' : ''}>
+          <summary id="diff-head-${encoded}">${t('Show diff')}${file.truncated ? ` · ${t('Patch truncated')}` : ''}</summary>
+          <pre class="diff-code">${renderPatchLines(header)}</pre>
+          ${hunks.map((lines, index) => {
+            const hunk = diffKey(file.path, index);
+            const hunkId = esc(hunk);
+            return `<div class="diff-hunk">
+              ${canSend ? `<label class="diff-pick"><input type="checkbox" id="diff-check-${hunkId}" data-review-selection="${hunkId}" ${isSelected || diff.selected.has(hunk) ? 'checked' : ''} ${isSelected ? 'disabled' : ''}> ${t('Select hunk for review')}</label>` : ''}
+              <pre class="diff-code"><span class="diff-line diff-hunk-head">${esc(lines[0])}</span>${renderPatchLines(lines.slice(1))}</pre>
+            </div>`;
+          }).join('')}
+        </details>` : ''}
+    </article>`;
+  }).join('');
+  return `<div class="feed-inner" data-diff-thread="${esc(task.id)}">${controls}${indicator}${note}${rows || (!indicator ? `<div class="detail-empty">${emptyText}</div>` : '')}</div>`;
+}
+
+function taskActionKey(action, threadId) {
+  return JSON.stringify([action, threadId]);
+}
+
+function renderTaskActions(threadId, status, worktree) {
+  const button = (action, label, tone) => `<button type="button" class="text-btn ${tone}"
+    id="task-action-${action}" data-task-action="${action}" data-task-thread="${esc(threadId)}"
+    ${state.taskActions.has(taskActionKey(action, threadId)) ? 'disabled' : ''}>${t(label)}</button>`;
+  if (status === 'running') return button('stop', 'Stop', 'danger');
+  return worktree && !['cleaned', 'partial_cleaned'].includes(status)
+    ? button('review', 'Run Code Review', 'violet') + button('clean', 'Clean Worktree', '')
+    : '';
+}
+
+function renderCleanupConfirmation(threadId) {
+  if (state.pendingCleanup?.threadId !== threadId) return '';
+  return `<section class="cleanup-confirmation" role="alert" aria-labelledby="cleanupHeading">
+    <strong id="cleanupHeading">${t('Clean unmerged worktree?')}</strong>
+    <p>${t('This worktree contains changes that are not merged. Cleaning can discard those changes.')}</p>
+    <button type="button" class="text-btn danger" id="btnConfirmCleanup" data-task-thread="${esc(threadId)}">${t('Confirm cleanup')}</button>
+    <button type="button" class="text-btn" id="btnCancelCleanup">${t('Cancel')}</button>
+  </section>`;
+}
+
+function renderLiveEvents(threadId, running) {
+  const log = state.liveEvents.get(threadId);
+  if (!running && !log?.events.length) return '';
+  return `<section class="live-logs" aria-label="${t('Live run log')}">
+    <header class="detail-section-title"><span class="status-dot ${running ? 'running' : ''}"></span>${t('Live run log')}</header>
+    ${log?.error ? `<p class="op-err">${t('Log temporarily unavailable')}</p>` : ''}
+    ${log?.events.length ? `<ol>${log.events.map(event => {
+      const item = event.item || {};
+      const text = event.text || event.message || event.error?.message || item.text || item.command || item.aggregated_output || '';
+      const type = EVENT_LABELS.get(event.type);
+      return `<li><strong>${esc(type ? t(type) : event.type || t('Item updated'))}</strong>${text ? `<span>${esc(String(text).slice(0, 3000))}</span>` : ''}</li>`;
+    }).join('')}</ol>` : `<p>${t('Waiting for new events…')}</p>`}
+  </section>`;
 }
 
 function renderTaskDetailPane() {
   const task = selectedTask();
-  if (!task) return `<main class="detail-pane"><div class="detail-empty">选择一个任务</div></main>`;
+  if (!task) return `<main class="detail-pane"><div class="detail-empty">${t('Select a task')}</div></main>`;
   const detail = state.selectedDetail?.task?.id === task.id ? state.selectedDetail : null;
   const git = detail?.git;
   const metaParts = [
@@ -929,68 +1240,72 @@ function renderTaskDetailPane() {
     fmtDuration(task.durationSec),
   ].filter(Boolean);
   const mode = composerModeFor(task);
-  const modeTip = MODE_TIPS[mode] || MODE_TIPS.queue;
+  const cleanup = renderCleanupConfirmation(task.id);
+  const modeTip = t(MODE_TIPS[mode] || MODE_TIPS.queue);
   const runningOp = detail?.ops?.find((o) => o.status === 'running') || null;
 
   return `
     <main class="detail-pane">
       <header class="doc-header">
         <div class="doc-title-row">
-          <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="点击自定义任务别名">${esc(task.title)}</div>
+          <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="${t('Rename this task')}">${esc(task.title)}</div>
           <div class="doc-actions">
-            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="立即中止当前托管后台进程组">停止</button>` : ''}
-            <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="只读卡点诊断：fork read-only 提取进度与阻塞原因，不改文件">诊断</button>
-            <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="向该会话发起自定义只读提问，不污染原上下文">只读</button>
-            <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? '取消置顶' : '置顶此任务'}">${task.pinned ? '★' : '☆'}</button>
-            <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailHide" data-tip="${task.hidden ? '从隐藏抽屉还原' : '隐藏到左下角抽屉'}">${task.hidden ? ICON_RESTORE : ICON_HIDE}</button>
+            ${task.dispatchTask ? renderTaskActions(task.id, task.dispatchTask.status, task.dispatchTask.isolation === 'worktree') : ''}
+            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : ''}
+            <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="${t('Inspect progress and blockers in a read-only fork')}">${t('Diagnostics')}</button>
+            <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="${t('Ask a custom question in a read-only fork')}">${t('Read-only')}</button>
+            <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? t('Unpin') : t('Pin this task')}">${task.pinned ? '★' : '☆'}</button>
+            <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailHide" data-tip="${task.hidden ? t('Restore hidden task') : t('Move to hidden tasks')}">${task.hidden ? ICON_RESTORE : ICON_HIDE}</button>
           </div>
         </div>
         <div class="doc-meta">
-          <span class="meta-mono tip-trigger" id="btnCopyThreadId" data-tip="点击复制完整 Thread ID">${esc(task.shortId)}</span>
+          <span class="meta-mono tip-trigger" id="btnCopyThreadId" data-tip="${t('Copy the full thread ID')}">${esc(task.shortId)}</span>
           ${metaParts.map((p) => `<span class="meta-sep">·</span><span>${esc(p)}</span>`).join('')}
           ${git?.hasBlackboard ? `<span class="meta-sep">·</span><button class="text-btn violet" style="padding:0 4px" data-open-file="${esc(git.blackboardPath)}">BLACKBOARD</button>` : ''}
         </div>
       </header>
+      ${cleanup}
 
       <div class="sub-nav">
         <div class="sub-nav-tabs">
-          <button class="sub-tab-btn ${state.detailSubTab === 'history' ? 'active' : ''}" data-subtab="history">动态</button>
-          <button class="sub-tab-btn ${state.detailSubTab === 'ops' ? 'active' : ''}" data-subtab="ops">诊断${detail?.ops?.length ? ` (${detail.ops.length})` : ''}</button>
-          <button class="sub-tab-btn ${state.detailSubTab === 'git' ? 'active' : ''}" data-subtab="git">变更${git?.files?.length ? ` (${git.files.length})` : ''}</button>
+          <button class="sub-tab-btn ${state.detailSubTab === 'history' ? 'active' : ''}" data-subtab="history">${t('Activity')}</button>
+          <button class="sub-tab-btn ${state.detailSubTab === 'ops' ? 'active' : ''}" data-subtab="ops">${t('Diagnostics')}${detail?.ops?.length ? ` (${detail.ops.length})` : ''}</button>
+          <button class="sub-tab-btn ${state.detailSubTab === 'git' ? 'active' : ''}" data-subtab="git">${t('Changes')}${git?.files?.length ? ` (${git.files.length})` : ''}</button>
         </div>
         ${state.detailSubTab === 'history' ? `<div class="sub-nav-actions">
           <button type="button" class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnToggleTraceMode"
-            data-tip="切换过程记录的分组收拢与逐条平铺，同步到设置" ${state.savingPrefs ? 'disabled' : ''}>过程: ${state.uiPrefs.traceDisplayMode === 'grouped' ? '收拢' : '展开'}</button>
-          <button type="button" class="text-btn tip-trigger tip-bottom-right" id="btnToggleHistoryOrder" data-tip="切换动态时间顺序">${state.historyNewestFirst ? '↓ 最新' : '↑ 正序'}</button>
+            data-tip="${t('Toggle grouped or individual traces and save your preference')}" ${state.savingPrefs ? 'disabled' : ''}>${t('Traces {mode}', { mode: state.uiPrefs.traceDisplayMode === 'grouped' ? t('Grouped') : t('Expanded') })}</button>
+          <button type="button" class="text-btn tip-trigger tip-bottom-right" id="btnToggleHistoryOrder" data-tip="${t('Change activity order')}">${state.historyNewestFirst ? t('↓ Newest') : t('↑ Oldest')}</button>
         </div>` : ''}
       </div>
 
       ${state.detailSubTab === 'history' && state.uiPrefs.progressCardEnabled && detail?.progress ? renderProgressCard(detail.progress, task.id) : ''}
       <div class="detail-scroll">
+        ${state.detailSubTab === 'history' && task.dispatchTask ? renderLiveEvents(task.id, task.dispatchTask.status === 'running') : ''}
         ${state.detailSubTab === 'history' ? renderHistory(detail, task) : ''}
         ${state.detailSubTab === 'ops' ? renderOps(detail, task) : ''}
-        ${state.detailSubTab === 'git' ? renderGit(git) : ''}
+        ${state.detailSubTab === 'git' ? renderGit(git, task) : ''}
       </div>
 
       <div class="composer-zone">
         <div class="composer-card">
-          <textarea id="composerInput" placeholder="给 Codex 发消息…">${esc(state.composerText)}</textarea>
+          <textarea id="composerInput" placeholder="${t('Message Codex…')}">${esc(state.composerText)}</textarea>
           <div class="composer-foot">
             <div class="composer-left">
               <span class="tip-trigger tip-top tip-wrap" data-tip="${esc(modeTip)}">
-                <select class="mode-select" id="composerMode" aria-label="发送模式">
-                  <option value="queue" ${mode === 'queue' ? 'selected' : ''}>排队唤醒</option>
-                  <option value="resume" ${mode === 'resume' ? 'selected' : ''}>同步续跑</option>
-                  ${task.dispatchTask ? `<option value="dispatch_resume" ${mode === 'dispatch_resume' ? 'selected' : ''}>Dispatch 续跑</option>` : ''}
-                  <option value="readonly" ${mode === 'readonly' ? 'selected' : ''}>只读提问</option>
+                <select class="mode-select" id="composerMode" aria-label="${t('Send mode')}">
+                  <option value="queue" ${mode === 'queue' ? 'selected' : ''}>${t('Queue')}</option>
+                  <option value="resume" ${mode === 'resume' ? 'selected' : ''}>${t('Resume')}</option>
+                  ${task.dispatchTask ? `<option value="dispatch_resume" ${mode === 'dispatch_resume' ? 'selected' : ''}>${t('Dispatch resume')}</option>` : ''}
+                  <option value="readonly" ${mode === 'readonly' ? 'selected' : ''}>${t('Read-only question')}</option>
                 </select>
               </span>
-              <label class="dup-toggle tip-trigger tip-top tip-wrap" data-tip="默认拦截 60 秒内相同消息防误发；勾选后允许强制重发">
+              <label class="dup-toggle tip-trigger tip-top tip-wrap" data-tip="${t('Allow an identical message to be sent again within 60 seconds')}">
                 <input id="chkAllowDup" type="checkbox" ${state.allowDuplicate ? 'checked' : ''} />
-                重发
+                ${t('Allow repeat')}
               </label>
             </div>
-            <button class="send-circle tip-trigger tip-top-right" id="btnSendCodex" data-tip="发送给 Codex（Cmd / Ctrl + Enter）" ${state.sendingMessage ? 'disabled' : ''}>↑</button>
+            <button class="send-circle tip-trigger tip-top-right" id="btnSendCodex" data-tip="${t('Send to Codex (Cmd / Ctrl + Enter)')}" ${state.sendingMessage ? 'disabled' : ''}>↑</button>
           </div>
         </div>
       </div>
@@ -1001,11 +1316,13 @@ function renderTaskDetailPane() {
 function renderSubagentDetailPane() {
   const a = selectedAgent();
   if (!a) {
-    return `<main class="detail-pane"><div class="detail-empty"><button class="solid-btn" id="btnSpawnEmpty">+ 新建受管子代理</button></div></main>`;
+    return `<main class="detail-pane"><div class="detail-empty"><button class="solid-btn" id="btnSpawnEmpty">+ ${t('New managed subagent')}</button></div></main>`;
   }
   const canSend = Boolean(state.capabilities?.message);
-  const metaParts = [a.status, a.branch, a.model, a.effort, a.difficulty, fmtTokens(a.tokensUsed)].filter(Boolean);
-  const sendText = `【受管子代理审计｜${a.taskId}】\n状态: ${a.status} · 分支: ${a.branch}\nWorktree: ${a.worktreePath}\n${a.summary || ''}`;
+  const metaParts = [statusLabel(a.status), a.branch, a.model, a.effort, a.difficulty, fmtTokens(a.tokensUsed)].filter(Boolean);
+  const sendText = [t('Managed subagent {taskId}', { taskId: a.taskId }),
+    t('Status {status} · Branch {branch}', { status: statusLabel(a.status), branch: a.branch }),
+    `Worktree: ${a.worktreePath}`, a.summary || ''].join('\n');
 
   return `
     <main class="detail-pane">
@@ -1013,8 +1330,9 @@ function renderSubagentDetailPane() {
         <div class="doc-title-row">
           <div class="doc-title">${esc(a.title)}</div>
           <div class="doc-actions">
-            ${a.threadId ? `<button class="text-btn tip-trigger tip-bottom-right" data-jump-thread="${esc(a.threadId)}" data-tip="跳转到该子代理的实时对话流">打开会话</button>` : ''}
-            ${canSend ? `<button class="text-btn violet tip-trigger tip-bottom-right" data-send-back="${esc(sendText)}" data-tip="把审计摘要发回当前 Antigravity 对话">发回对话</button>` : ''}
+            ${renderTaskActions(a.threadId || a.taskId, a.status, a.worktreeExists && a.isolation === 'worktree')}
+            ${a.threadId ? `<button class="text-btn tip-trigger tip-bottom-right" data-jump-thread="${esc(a.threadId)}" data-tip="${t('Open this subagent’s live conversation')}">${t('Open thread')}</button>` : ''}
+            ${canSend ? `<button class="text-btn violet tip-trigger tip-bottom-right" data-send-back="${esc(sendText)}" data-tip="${t('Send the subagent summary to the current Antigravity chat')}">${t('Send to Chat')}</button>` : ''}
           </div>
         </div>
         <div class="doc-meta">
@@ -1022,33 +1340,35 @@ function renderSubagentDetailPane() {
           ${metaParts.map((p) => `<span class="meta-sep">·</span><span>${esc(p)}</span>`).join('')}
         </div>
       </header>
+      ${renderCleanupConfirmation(a.threadId || a.taskId)}
       <div class="detail-scroll">
+        ${renderLiveEvents(a.threadId || a.taskId, a.status === 'running')}
         <div class="feed-inner">
           <article class="op-card">
             <div class="msg-head">
-              <span class="msg-role">执行摘要</span>
-              <span>${a.verificationPassed ? '自测已通过' : esc(a.status)}</span>
+              <span class="msg-role">${t('Run summary')}</span>
+              <span>${a.verificationPassed ? t('Verification passed') : esc(statusLabel(a.status))}</span>
             </div>
-            <div class="msg-body">${renderMd(a.summary || '暂无摘要')}</div>
-            <div class="clean-row-meta" style="margin-top:10px">${esc(a.worktreePath)}${a.worktreeExists ? '' : '（工作树已清理）'}</div>
+            <div class="msg-body">${renderMd(a.summary || t('No summary yet'))}</div>
+            <div class="clean-row-meta" style="margin-top:10px">${esc(a.worktreePath)}${a.worktreeExists ? '' : t(' (worktree cleaned)')}</div>
           </article>
 
           ${a.changedFiles?.length ? `
-            <div class="detail-section-title">改动文件 (${a.changedFiles.length})</div>
+            <div class="detail-section-title">${t('Changed files')} (${a.changedFiles.length})</div>
             ${a.changedFiles
               .map((f) => {
                 const abs = a.worktreePath ? `${a.worktreePath.replace(/\/$/, '')}/${f}` : '';
                 return `
                   <div class="git-row">
                     <span>${esc(f)}</span>
-                    ${abs && a.worktreeExists ? `<button class="text-btn violet" data-open-file="${esc(abs)}">打开</button>` : ''}
+                    ${abs && a.worktreeExists ? `<button class="text-btn violet" data-open-file="${esc(abs)}">${t('Open')}</button>` : ''}
                   </div>`;
               })
               .join('')}
           ` : ''}
 
           ${a.risks?.length ? `
-            <div class="detail-section-title">待确认 / 风险提示</div>
+            <div class="detail-section-title">${t('Risks and open questions')}</div>
             <article class="msg-card">
               <div class="msg-body"><ul>${a.risks.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
             </article>
@@ -1062,10 +1382,12 @@ function renderSubagentDetailPane() {
 function renderCollabDetailPane() {
   const b = selectedBinding();
   if (!b) {
-    return `<main class="detail-pane"><div class="detail-empty"><button class="solid-btn" id="btnNewBindingEmpty">+ 新建跨会话绑定</button></div></main>`;
+    return `<main class="detail-pane"><div class="detail-empty"><button class="solid-btn" id="btnNewBindingEmpty">+ ${t('New collaboration binding')}</button></div></main>`;
   }
   const canSend = Boolean(state.capabilities?.message);
-  const sendText = `【跨会话协作｜${b.changeKey}】\n目标: ${b.goalTitle}\n负责方: ${b.ownerRole} · 状态: ${b.status}\nCodex Thread: ${b.threadId || '-'}\n备注: ${b.notes || '-'}`;
+  const sendText = [t('Collaboration {changeKey}', { changeKey: b.changeKey }), t('Goal {goal}', { goal: b.goalTitle }),
+    t('Owner {owner} · Status {status}', { owner: ownerLabel(b.ownerRole), status: statusLabel(b.status) }),
+    `${t('Codex thread ID')} ${b.threadId || '-'}`, t('Notes {notes}', { notes: b.notes || '-' })].join('\n');
 
   return `
     <main class="detail-pane">
@@ -1073,14 +1395,14 @@ function renderCollabDetailPane() {
         <div class="doc-title-row">
           <div class="doc-title">${esc(b.changeKey)}</div>
           <div class="doc-actions">
-            ${b.threadId ? `<button class="text-btn tip-trigger tip-bottom-right" data-jump-thread="${esc(b.threadId)}" data-tip="跳转到绑定的 Codex 会话">打开会话</button>` : ''}
-            ${canSend ? `<button class="text-btn violet tip-trigger tip-bottom-right" data-send-back="${esc(sendText)}" data-tip="把绑定信息发回当前 Antigravity 对话">发回对话</button>` : ''}
-            <button class="text-btn tip-trigger tip-bottom-right" data-del-binding="${esc(b.id)}" data-tip="删除此条跨会话绑定">删除</button>
+            ${b.threadId ? `<button class="text-btn tip-trigger tip-bottom-right" data-jump-thread="${esc(b.threadId)}" data-tip="${t('Open the linked Codex session')}">${t('Open thread')}</button>` : ''}
+            ${canSend ? `<button class="text-btn violet tip-trigger tip-bottom-right" data-send-back="${esc(sendText)}" data-tip="${t('Send this binding to the current Antigravity chat')}">${t('Send to Chat')}</button>` : ''}
+            <button class="text-btn tip-trigger tip-bottom-right" data-del-binding="${esc(b.id)}" data-tip="${t('Delete this collaboration binding')}">${t('Delete')}</button>
           </div>
         </div>
         <div class="doc-meta">
-          <span class="plan-tag">${esc(b.ownerRole)}</span>
-          <span class="meta-sep">·</span><span>${esc(b.status)}</span>
+          <span class="plan-tag">${esc(ownerLabel(b.ownerRole))}</span>
+          <span class="meta-sep">·</span><span>${esc(statusLabel(b.status))}</span>
           ${b.branch ? `<span class="meta-sep">·</span><span>${esc(b.branch)}</span>` : ''}
           ${b.threadId ? `<span class="meta-sep">·</span><span class="meta-mono">${esc(b.threadId.slice(0, 8))}</span>` : ''}
         </div>
@@ -1088,12 +1410,12 @@ function renderCollabDetailPane() {
       <div class="detail-scroll">
         <div class="feed-inner">
           <article class="op-card">
-            <div class="msg-head"><span class="msg-role">目标与边界</span></div>
+            <div class="msg-head"><span class="msg-role">${t('Goal and scope')}</span></div>
             <div class="msg-body">${renderMd(b.goalTitle)}</div>
             ${b.notes ? `<div class="op-prompt" style="margin-top:10px;margin-bottom:0">${esc(b.notes)}</div>` : ''}
           </article>
           ${b.messages?.length ? `
-            <div class="detail-section-title">交接记录 (${b.messages.length})</div>
+            <div class="detail-section-title">${t('Handoffs')} (${b.messages.length})</div>
             ${b.messages
               .map(
                 (m) => `
@@ -1114,9 +1436,9 @@ function renderCollabDetailPane() {
 }
 
 function renderSettingsWorkspace() {
-  const { uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode } = state.uiPrefs;
+  const { uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode, locale } = state.uiPrefs;
   const env = state.codexEnv;
-  const modelSource = env && !env.models?.length ? '（默认）' : '';
+  const modelSource = env && !env.models?.length ? t(' (default)') : '';
   const disabled = state.savingPrefs ? 'disabled' : '';
   const option = (attribute, value, label, selected) => `
     <button type="button" class="style-option" ${attribute}="${esc(value)}"
@@ -1125,57 +1447,67 @@ function renderSettingsWorkspace() {
       ${esc(label)}
     </button>`;
   return `
-    <main class="settings-scroll" aria-label="设置">
+    <main class="settings-scroll" aria-label="${t('Settings')}">
       <div class="settings-content">
         <section class="settings-card">
+          <label class="setting-toggle" for="uiLocale">
+            ${t('Language')}
+            <select id="uiLocale" class="mode-select" ${disabled}>
+              <option value="en" lang="en" ${locale === 'en' ? 'selected' : ''}>English</option>
+              <option value="zh-CN" lang="zh-CN" ${locale === 'zh-CN' ? 'selected' : ''}>${translate('zh-CN', 'Chinese (Simplified)')}</option>
+            </select>
+          </label>
+        </section>
+        <section class="settings-card">
           <div class="settings-head">
-            <h2>开箱状态</h2>
-            <button type="button" class="text-btn violet" id="btnDetect" ${state.loadingSnapshot ? 'disabled' : ''}>${state.loadingSnapshot ? '检测中…' : '↻ 重新检测'}</button>
+            <h2>${t('Setup status')}</h2>
+            <button type="button" class="text-btn violet" id="btnDetect" ${state.loadingSnapshot ? 'disabled' : ''}>${state.loadingSnapshot ? t('Checking…') : t('↻ Check again')}</button>
           </div>
           <p class="settings-route">Antigravity (Gemini) ⇄ OpenAI Codex</p>
           <dl class="readiness">
-            <dt>Codex CLI</dt><dd>${!env ? '待检测' : env.available ? '已检测到' : '未检测到'}</dd>
-            <dt>会话数据库</dt><dd>${!env ? '待检测' : state.health?.dbError ? `读取异常` : state.health?.schemaWarning ? 'Schema 不兼容' : state.connected ? '已连接' : '未检测到'}</dd>
-            <dt>旗舰模型</dt><dd>${esc(env?.flagshipModel || '待检测')}${modelSource}</dd>
-            <dt>快速模型</dt><dd>${esc(env?.wideFastModel || '待检测')}${modelSource}</dd>
+            <dt>Codex CLI</dt><dd>${!env ? t('Pending check') : env.available ? t('Detected') : t('Missing')}</dd>
+            <dt>${t('Session database')}</dt><dd>${!env ? t('Pending check') : state.health?.dbError ? t('Read error') : state.health?.schemaWarning ? t('Incompatible schema') : state.connected ? t('Connected') : t('Missing')}</dd>
+            <dt>${t('Flagship model')}</dt><dd>${esc(env?.flagshipModel || t('Pending check'))}${modelSource}</dd>
+            <dt>${t('Fast model')}</dt><dd>${esc(env?.wideFastModel || t('Pending check'))}${modelSource}</dd>
           </dl>
           ${(state.health?.dbError || state.health?.schemaWarning) ? `<p class="settings-warn">${esc(state.health.dbError || state.health.schemaWarning)}</p>` : ''}
-          <p class="settings-hint">${env && !env.models?.length ? '当前使用内置模型，' : ''}默认按任务难度选择模型和推理强度，优先保证输出质量。</p>
+          <p class="settings-hint">${env && !env.models?.length ? t('Using built-in models.') : ''}${t('Model and reasoning effort are chosen based on task difficulty.')}</p>
         </section>
         <section class="settings-card">
-          <h2>界面风格</h2>
+          <h2>${t('Appearance')}</h2>
           <div class="style-options">
-            ${option('data-style-option', 'minimal', '极简清爽（默认）', uiStyle)}
-            ${option('data-style-option', 'glow', '紫光流光卡片', uiStyle)}
+            ${option('data-style-option', 'minimal', t('Minimal (default)'), uiStyle)}
+            ${option('data-style-option', 'glow', t('Glow'), uiStyle)}
           </div>
         </section>
         <section class="settings-card">
-          <h2>动态显示</h2>
+          <h2>${t('Activity display')}</h2>
           <label class="setting-toggle">
-            顶部悬浮进度卡
+            ${t('Show the progress card')}
             <input type="checkbox" role="switch" id="progressCardEnabled" ${progressCardEnabled ? 'checked' : ''} ${disabled}>
           </label>
           <div class="style-options">
-            ${option('data-trace-mode', 'grouped', '过程按段收拢（默认）', traceDisplayMode)}
-            ${option('data-trace-mode', 'expanded', '过程直接平铺', traceDisplayMode)}
+            ${option('data-trace-mode', 'grouped', t('Group traces (default)'), traceDisplayMode)}
+            ${option('data-trace-mode', 'expanded', t('Show individual traces'), traceDisplayMode)}
           </div>
-          <p class="settings-hint">思考、命令、工具调用与文件改动可按段收拢或直接平铺，也能在任务「动态」页顶栏随时切换并点击展开。</p>
+          <p class="settings-hint">${t('Group reasoning, commands, tool calls, and file edits, or show them individually. This setting is also available in Activity.')}</p>
         </section>
         <section class="settings-card">
-          <h2>顶部像素小猫</h2>
+          <h2>${t('Pixel cat')}</h2>
           <label class="setting-toggle">
-            显示顶部像素小猫
+            ${t('Show the pixel cat')}
             <input type="checkbox" role="switch" id="catEnabled" ${catEnabled ? 'checked' : ''} ${disabled}>
           </label>
           <label class="setting-toggle ${catEnabled ? '' : 'muted'}">
-            关联任务运行状态
+            ${t('Link to task status')}
             <input type="checkbox" role="switch" id="catLinkTaskStatus" aria-describedby="catLinkHint"
               ${catLinkTaskStatus ? 'checked' : ''} ${!catEnabled || state.savingPrefs ? 'disabled' : ''}>
           </label>
-          <p class="settings-hint" id="catLinkHint">默认关闭，作为纯互动解压小猫（左右跑动、点击跳起、连点开心或生气颤动）；开启后自动关联任务运行、阻塞与休眠状态。</p>
+          <p class="settings-hint" id="catLinkHint">${t('Link the cat to running and blocked tasks. It sleeps during inactivity.')}</p>
         </section>
         <div class="settings-foot">
-          <button type="button" class="text-btn" id="btnResetPrefs" ${disabled}>恢复默认选项</button>
+          <button type="button" class="text-btn violet" id="btnExportDiagnostics" ${state.exportingDiagnostics ? 'disabled' : ''}>${t(state.exportingDiagnostics ? 'Exporting…' : 'Export Diagnostics')}</button>
+          <button type="button" class="text-btn" id="btnResetPrefs" ${disabled}>${t('Reset preferences')}</button>
         </div>
       </div>
     </main>`;
@@ -1185,35 +1517,49 @@ function renderModal() {
   if (!state.modal) return '';
   const task = selectedTask();
 
+  if (state.modal === 'diagnostics') {
+    return `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diagnosticHeading">
+          <div class="modal-head"><span id="diagnosticHeading">${t('Diagnostics bundle')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <div class="field"><textarea id="diagnosticsJson" aria-label="${t('Diagnostics bundle')}" rows="12" readonly>${esc(state.diagnostics.text)}</textarea></div>
+          <div class="modal-foot">
+            <button type="button" class="text-btn" id="btnCopyDiagnostics">${t('Copy JSON')}</button>
+            <button type="button" class="solid-btn" id="btnDownloadDiagnostics">${t('Download JSON')}</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
   if (state.modal === 'spawn') {
     const cwd = task?.dispatchTask?.repoRoot || task?.cwd || state.runtime.cwd || '';
     return `
       <div class="modal-backdrop" data-close-modal="1">
         <form class="modal" id="spawnForm" role="dialog" aria-modal="true" aria-labelledby="spawnHeading">
-          <div class="modal-head"><span id="spawnHeading">新建 Codex 子代理</span><button type="button" class="icon-btn" aria-label="关闭" data-close-modal="1">✕</button></div>
-          <div class="field"><label for="mSpawnPrompt">任务指令</label><textarea id="mSpawnPrompt" rows="4" required></textarea></div>
-          <div class="field"><label for="mSpawnCwd">工作目录</label><input id="mSpawnCwd" value="${esc(cwd)}" placeholder="仓库绝对路径" required></div>
+          <div class="modal-head"><span id="spawnHeading">${t('New Codex subagent')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <div class="field"><label for="mSpawnPrompt">${t('Task instructions')}</label><textarea id="mSpawnPrompt" rows="4" required></textarea></div>
+          <div class="field"><label for="mSpawnCwd">${t('Working directory')}</label><input id="mSpawnCwd" value="${esc(cwd)}" placeholder="${t('Absolute repository path')}" required></div>
           <details class="spawn-options">
-            <summary>可选 · 已选默认</summary>
+            <summary>${t('Advanced options')}</summary>
             <div class="field-grid-3">
-              <div class="field"><label for="mSpawnQuality">质量</label><select id="mSpawnQuality"><option>smart</option><option>max</option><option>balanced</option></select></div>
-              <div class="field"><label for="mSpawnDiff">难度</label><select id="mSpawnDiff"><option>auto</option><option>low</option><option>medium</option><option>hard</option><option>extreme</option></select></div>
-              <div class="field"><label for="mSpawnIso">隔离</label><select id="mSpawnIso"><option>worktree</option><option>inplace</option></select></div>
+              <div class="field"><label for="mSpawnQuality">${t('Quality')}</label><select id="mSpawnQuality"><option value="smart">${t('Smart')}</option><option value="max">${t('Max')}</option><option value="balanced">${t('Balanced')}</option></select></div>
+              <div class="field"><label for="mSpawnDiff">${t('Difficulty')}</label><select id="mSpawnDiff"><option value="auto">${t('Auto')}</option><option value="low">${t('Low')}</option><option value="medium">${t('Medium')}</option><option value="hard">${t('Hard')}</option><option value="extreme">${t('Extreme')}</option></select></div>
+              <div class="field"><label for="mSpawnIso">${t('Isolation')}</label><select id="mSpawnIso"><option value="worktree">${t('Worktree')}</option><option value="inplace">${t('In place')}</option></select></div>
             </div>
             <div class="field-grid-2">
               <div class="field"><label for="mSpawnTaskId">Task ID</label><input id="mSpawnTaskId"></div>
-              <div class="field"><label for="mSpawnChange">Change 绑定</label><input id="mSpawnChange"></div>
+              <div class="field"><label for="mSpawnChange">${t('Change binding')}</label><input id="mSpawnChange"></div>
             </div>
             <div class="field">
-              <label for="mSpawnApproval">审批策略</label>
+              <label for="mSpawnApproval">${t('Approval policy')}</label>
               <select id="mSpawnApproval">
-                <option value="on-failure" selected>on-failure（默认）</option>
-                <option value="on-request">on-request</option>
-                <option value="never">never</option>
+                <option value="on-failure" selected>${t('On failure (default)')}</option>
+                <option value="on-request">${t('On request')}</option>
+                <option value="never">${t('Never')}</option>
               </select>
             </div>
           </details>
-          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">取消</button><button type="submit" class="solid-btn" id="btnSubmitSpawn">启动</button></div>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitSpawn">${t('Start')}</button></div>
         </form>
       </div>`;
   }
@@ -1222,9 +1568,9 @@ function renderModal() {
     return `
       <div class="modal-backdrop" data-close-modal="1">
         <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>只读提问</span><button class="icon-btn" data-close-modal="1">✕</button></div>
-          <div class="field"><textarea id="mReadonlyPrompt" rows="4" placeholder="只读查询当前上下文（不修改文件、不污染原会话）…"></textarea></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">取消</button><button class="solid-btn" id="btnSubmitReadonly">提问</button></div>
+          <div class="modal-head"><span>${t('Read-only question')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <div class="field"><textarea id="mReadonlyPrompt" rows="4" placeholder="${t('Ask a question about this context in a read-only fork…')}"></textarea></div>
+          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitReadonly">${t('Ask')}</button></div>
         </div>
       </div>`;
   }
@@ -1233,16 +1579,16 @@ function renderModal() {
     return `
       <div class="modal-backdrop" data-close-modal="1">
         <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>新建跨会话绑定</span><button class="icon-btn" data-close-modal="1">✕</button></div>
-          <div class="field"><label>Change 标识</label><input id="mBindKey" placeholder="change-01" /></div>
-          <div class="field"><label>目标</label><input id="mBindGoal" placeholder="验收目标" /></div>
+          <div class="modal-head"><span>${t('New collaboration binding')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <div class="field"><label>${t('Change key')}</label><input id="mBindKey" placeholder="change-01" /></div>
+          <div class="field"><label>${t('Goal')}</label><input id="mBindGoal" placeholder="${t('Acceptance criteria')}" /></div>
           <div class="field-grid-2">
-            <div class="field"><label>负责方</label><select id="mBindOwner"><option value="codex">codex</option><option value="antigravity">antigravity</option><option value="shared">shared</option></select></div>
-            <div class="field"><label>状态</label><select id="mBindStatus"><option value="active">active</option><option value="blocked">blocked</option><option value="reviewing">reviewing</option><option value="completed">completed</option></select></div>
+            <div class="field"><label>${t('Owner')}</label><select id="mBindOwner"><option value="codex">Codex</option><option value="antigravity">Antigravity</option><option value="shared">${t('Shared')}</option></select></div>
+            <div class="field"><label>${t('Status')}</label><select id="mBindStatus"><option value="active">${statusLabel('active')}</option><option value="blocked">${statusLabel('blocked')}</option><option value="reviewing">${statusLabel('reviewing')}</option><option value="completed">${statusLabel('completed')}</option></select></div>
           </div>
-          <div class="field"><label>Codex 会话 ID</label><input id="mBindThread" value="${esc(task?.id || '')}" /></div>
-          <div class="field"><label>备注</label><textarea id="mBindNotes" rows="2"></textarea></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">取消</button><button class="solid-btn" id="btnSubmitBinding">保存</button></div>
+          <div class="field"><label>${t('Codex thread ID')}</label><input id="mBindThread" value="${esc(task?.id || '')}" /></div>
+          <div class="field"><label>${t('Notes')}</label><textarea id="mBindNotes" rows="2"></textarea></div>
+          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitBinding">${t('Save')}</button></div>
         </div>
       </div>`;
   }
@@ -1251,9 +1597,9 @@ function renderModal() {
     return `
       <div class="modal-backdrop" data-close-modal="1">
         <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>重命名任务</span><button class="icon-btn" data-close-modal="1">✕</button></div>
+          <div class="modal-head"><span>${t('Rename task')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
           <div class="field"><input id="mRenameInput" value="${esc(task?.customTitle || task?.title || '')}" /></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">取消</button><button class="solid-btn" id="btnSubmitRename">保存</button></div>
+          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitRename">${t('Save')}</button></div>
         </div>
       </div>`;
   }
@@ -1263,7 +1609,8 @@ function renderModal() {
 // ---------------- Main Render & Event Binding ----------------
 
 function updateCat() {
-  const slot = document.getElementById('catSlot');
+  if (state.disposed) return;
+  const slot = document?.getElementById('catSlot');
   if (!slot) return;
   if (!state.uiPrefs.catEnabled) {
     slot.replaceChildren();
@@ -1278,15 +1625,15 @@ function updateCat() {
   }
 
   const { mode, label } = getCatState();
-  const key = state.catReaction ? `${state.catReaction}-${state.catAnimSeq}` : mode;
+  const key = `${state.uiPrefs.locale}:${state.catReaction ? `${state.catReaction}-${state.catAnimSeq}` : mode}`;
   if (slot.dataset.key !== key) {
     slot.innerHTML = renderPixelCat({
-      mode, label, reaction: state.catReaction,
+      mode, label, locale: state.uiPrefs.locale, reaction: state.catReaction,
       freezeLeft: state.catFreezeLeft, freezeFlip: state.catFreezeFlip,
     });
     slot.dataset.key = key;
     if (!state.catReaction && state.catPaceMode === mode) {
-      for (const animation of slot.getAnimations({ subtree: true })) {
+      for (const animation of (slot.getAnimations?.({ subtree: true }) || [])) {
         animation.currentTime = state.catPaceTime;
       }
       state.catPaceMode = null;
@@ -1305,9 +1652,9 @@ function reactToCatClick(event) {
     const facing = runway.querySelector('.cat-facing');
     state.catFreezeLeft = parseFloat(getComputedStyle(walker).left);
     const transform = getComputedStyle(facing).transform;
-    state.catFreezeFlip = transform !== 'none' && new DOMMatrixReadOnly(transform).a < 0 ? -1 : 1;
+    state.catFreezeFlip = transform && transform !== 'none' && new DOMMatrixReadOnly(transform).a < 0 ? -1 : 1;
     state.catPaceMode = getCatState().mode;
-    state.catPaceTime = walker.getAnimations()[0]?.currentTime || 0;
+    state.catPaceTime = walker.getAnimations?.()[0]?.currentTime || 0;
   }
   if (!state.catClickStreak || now - state.lastCatClickMs > 2200) {
     state.catClickStreak = 0;
@@ -1360,15 +1707,81 @@ function historyAnchor(feed) {
   return anchor && { id: anchor.id, offset: anchor.getBoundingClientRect().top - top };
 }
 
+const regionMarkup = new WeakMap();
+const sectionalRegions = new Set([
+  'left-rail', 'detail-pane', 'detail-scroll', 'composer-zone', 'composer-card', 'search-wrap', 'rail-search-row',
+]);
+
+function setRegionHtml(region, html) {
+  if (regionMarkup.get(region) === html) return false;
+  regionMarkup.set(region, html);
+  region.innerHTML = html;
+  return true;
+}
+
+function sectionKey(node) {
+  return node.id || node.classList[0] || node.localName;
+}
+
+function patchSections(region, next) {
+  const existing = new Map(Array.from(region.children, node => [sectionKey(node), node]));
+  let reference = region.firstElementChild;
+  for (const incoming of Array.from(next.children)) {
+    const key = sectionKey(incoming);
+    const previous = existing.get(key);
+    existing.delete(key);
+    let node = previous;
+    if (!previous) {
+      node = incoming;
+    } else if (incoming.outerHTML !== previous.outerHTML) {
+      if (sectionalRegions.has(key)) {
+        patchSections(previous, incoming);
+      } else if (key === 'composerInput' || key === 'searchInput') {
+        previous.placeholder = incoming.placeholder;
+        if (previous.value !== incoming.value) previous.value = incoming.value;
+      } else {
+        node = incoming;
+        previous.replaceWith(incoming);
+        if (reference === previous) reference = incoming;
+      }
+    }
+    if (node !== reference) region.insertBefore(node, reference);
+    reference = node.nextElementSibling;
+  }
+  for (const node of existing.values()) node.remove();
+}
+
+function updateWorkspace(workspace, html) {
+  if (regionMarkup.get(workspace) === html) return false;
+  regionMarkup.set(workspace, html);
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  patchSections(workspace, template.content);
+  return true;
+}
+
+function captureDiffOpen(root) {
+  const panel = root.querySelector('[data-diff-thread]');
+  const diff = state.diffs.get(panel?.dataset.diffThread);
+  if (!diff) return;
+  panel.querySelectorAll('[data-diff-file]').forEach(el => {
+    if (el.open) diff.open.add(el.dataset.diffFile);
+    else diff.open.delete(el.dataset.diffFile);
+  });
+}
+
+let renderListeners;
+
 function render() {
-  const root = document.getElementById('root');
+  if (state.disposed) return;
+  const root = document?.getElementById('root');
   if (!root) return;
   if (!root.querySelector('.app-shell')) {
     root.innerHTML = `
       <div class="app-frame">
         <div class="app-shell">
           <header class="topbar">
-            <nav class="nav-seg" aria-label="工作区"></nav>
+            <nav class="nav-seg" aria-label="${t('Workspace')}"></nav>
             <div class="topbar-right"><span id="catSlot"></span><div class="topbar-tools"></div></div>
           </header>
           <div id="healthBannerSlot"></div>
@@ -1387,41 +1800,50 @@ function render() {
   const feed = root.querySelector('[data-history-order]');
   // A poll can replace the workspace before the browser delivers its queued toggle event.
   feed?.querySelectorAll('details').forEach(rememberTrace);
-  const anchor = historyAnchor(feed);
+  captureDiffOpen(root);
+  const workspace = root.querySelector('.workspace');
+  const view = state.activeTab;
+  const detailScope = view === 'tasks' ? JSON.stringify([state.selectedThreadId, state.detailSubTab])
+    : view === 'subagents' ? selectedAgent()?.id || '' : view === 'collab' ? selectedBinding()?.id || '' : '';
+  const sameView = workspace.dataset.view === view;
+  const sameDetail = sameView && workspace.dataset.detailScope === detailScope;
+  const anchor = sameDetail ? historyAnchor(feed) : null;
+  workspace.dataset.view = view;
+  workspace.dataset.detailScope = detailScope;
 
+  document.documentElement.lang = state.uiPrefs.locale;
   document.documentElement.dataset.uiStyle = state.uiPrefs.uiStyle;
   root.querySelector('.app-shell').dataset.uiStyle = state.uiPrefs.uiStyle;
 
   const tabs = [
-    ['tasks', '任务', state.stats.visibleThreads],
-    ['subagents', '子代理', state.stats.managedCount],
-    ['collab', '协作', state.stats.collabCount],
-    ['settings', '设置'],
+    ['tasks', t('Tasks'), state.stats.visibleThreads],
+    ['subagents', t('Subagents'), state.stats.managedCount],
+    ['collab', t('Collaboration'), state.stats.collabCount],
+    ['settings', t('Settings')],
   ];
-  root.querySelector('.nav-seg').innerHTML = tabs.map(([id, label, count]) => `
-    <button class="nav-btn ${state.activeTab === id ? 'active' : ''}" data-tab="${id}"
+  const nav = root.querySelector('.nav-seg');
+  nav.setAttribute('aria-label', t('Workspace'));
+  const navChanged = setRegionHtml(nav, tabs.map(([id, label, count]) => `
+    <button class="nav-btn ${state.activeTab === id ? 'active' : ''}" id="tab-${id}" data-tab="${id}"
       ${state.activeTab === id ? 'aria-current="page"' : ''}>${label}${count != null ? `<span class="nav-num">${esc(count)}</span>` : ''}</button>
-  `).join('');
+  `).join(''));
   updateCat();
-  root.querySelector('.topbar-tools').innerHTML = `
+  const toolsChanged = setRegionHtml(root.querySelector('.topbar-tools'), `
     ${renderQuotaWidget()}
-    <button class="icon-btn tip-trigger tip-bottom-right" id="btnRefresh" aria-label="刷新" data-tip="刷新任务与额度">${state.loadingSnapshot ? '·' : '↻'}</button>
-    <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnOpenSpawn" aria-label="新建 Codex 子代理" data-tip="新建 Codex 子代理">+</button>`;
+    <button class="icon-btn tip-trigger tip-bottom-right" id="btnRefresh" aria-label="${t('Refresh')}" data-tip="${t('Refresh tasks and quota')}">${state.loadingSnapshot ? '·' : '↻'}</button>
+    <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnOpenSpawn" aria-label="${t('New Codex subagent')}" data-tip="${t('New Codex subagent')}">+</button>`);
 
   const healthMsg = state.health?.dbError || state.health?.schemaWarning || '';
-  const bannerSlot = document.getElementById('healthBannerSlot');
-  if (bannerSlot) {
-    bannerSlot.innerHTML = healthMsg
-      ? `<div class="schema-banner" role="alert"><span class="schema-banner-text">⚠ Codex 数据库异常：${esc(healthMsg)}</span><button type="button" class="text-btn" id="btnRetryHealth">重试</button></div>`
-      : '';
-  }
+  const bannerChanged = setRegionHtml(document.getElementById('healthBannerSlot'), healthMsg
+      ? `<div class="schema-banner" role="alert"><span class="schema-banner-text">⚠ ${t('Codex database error')} · ${esc(healthMsg)}</span><button type="button" class="text-btn" id="btnRetryHealth">${t('Retry')}</button></div>`
+      : '');
 
   let workspaceHtml;
   if (state.activeTab === 'settings') workspaceHtml = renderSettingsWorkspace();
   else if (state.activeTab === 'collab') workspaceHtml = renderCollabLeftRail() + renderCollabDetailPane();
   else if (state.activeTab === 'subagents') workspaceHtml = renderSubagentsLeftRail() + renderSubagentDetailPane();
   else workspaceHtml = renderTasksLeftRail() + renderTaskDetailPane();
-  root.querySelector('.workspace').innerHTML = workspaceHtml;
+  const workspaceChanged = updateWorkspace(workspace, workspaceHtml);
 
   const modalSlot = document.getElementById('modalSlot');
   if (modalSlot.dataset.modal !== (state.modal || '')) {
@@ -1429,19 +1851,19 @@ function render() {
     modalSlot.innerHTML = renderModal();
     if (state.modal) bindModalEvents();
   }
-  document.getElementById('toastSlot').innerHTML = state.toast
-    ? `<div class="toast ${esc(state.toast.kind)}">${esc(state.toast.text)}</div>` : '';
-  bindEvents();
+  setRegionHtml(document.getElementById('toastSlot'), state.toast
+    ? `<div class="toast ${esc(state.toast.kind)}">${esc(state.toast.text)}</div>` : '');
+  if (navChanged || toolsChanged || bannerChanged || workspaceChanged) bindEvents();
   scrollSelectors.forEach((selector, i) => {
     const el = root.querySelector(selector);
-    if (el) el.scrollTop = scrollPositions[i];
+    if (el) el.scrollTop = (sameDetail || (sameView && ['.task-list', '.hidden-drawer-body'].includes(selector))) ? scrollPositions[i] : 0;
   });
   const anchored = anchor && document.getElementById(anchor.id);
   if (anchored?.getClientRects().length) {
     const scroll = anchored.closest('.detail-scroll');
     scroll.scrollTop += anchored.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.offset;
   }
-  if (activeId && !activeEl.isConnected) {
+  if (activeId && document.activeElement !== activeEl) {
     const el = document.getElementById(activeId);
     el?.focus({ preventScroll: true });
     if (el && typeof selStart === 'number') el.setSelectionRange(selStart, selEnd);
@@ -1449,190 +1871,228 @@ function render() {
 }
 
 function bindEvents() {
-  document.getElementById('btnRefresh')?.addEventListener('click', () => {
+  renderListeners?.abort();
+  renderListeners = new AbortController();
+  const listen = (node, event, handler, capture = false) =>
+    node?.addEventListener(event, handler, { capture, signal: renderListeners.signal });
+  listen(document.getElementById('btnRefresh'), 'click', () => {
     refreshSnapshot();
     refreshQuotaLive({ silent: true });
   });
-  document.getElementById('btnQuotaRing')?.addEventListener('click', () => refreshQuotaLive());
-  document.getElementById('btnQuotaRefresh')?.addEventListener('click', () => refreshQuotaLive());
-  document.getElementById('btnDetect')?.addEventListener('click', () => refreshSnapshot());
-  document.getElementById('btnRetryHealth')?.addEventListener('click', () => refreshSnapshot());
+  listen(document.getElementById('btnQuotaRing'), 'click', () => refreshQuotaLive());
+  listen(document.getElementById('btnQuotaRefresh'), 'click', () => refreshQuotaLive());
+  listen(document.getElementById('btnDetect'), 'click', () => refreshSnapshot());
+  listen(document.getElementById('btnRetryHealth'), 'click', () => refreshSnapshot());
   document.querySelectorAll('[data-stop-op]').forEach((el) =>
-    el.addEventListener('click', () => stopRunningOp(el.dataset.stopOp))
+    listen(el, 'click', () => stopRunningOp(el.dataset.stopOp))
   );
   document.querySelectorAll('[data-style-option]').forEach((el) =>
-    el.addEventListener('click', () => saveUiPrefs({ uiStyle: el.dataset.styleOption }))
+    listen(el, 'click', () => saveUiPrefs({ uiStyle: el.dataset.styleOption }))
   );
   document.querySelectorAll('[data-trace-mode]').forEach(el =>
-    el.addEventListener('click', () => saveUiPrefs({ traceDisplayMode: el.dataset.traceMode }))
+    listen(el, 'click', () => saveUiPrefs({ traceDisplayMode: el.dataset.traceMode }))
   );
-  document.getElementById('progressCardEnabled')?.addEventListener('change', e =>
+  listen(document.getElementById('progressCardEnabled'), 'change', e =>
     saveUiPrefs({ progressCardEnabled: e.target.checked })
   );
-  document.getElementById('catEnabled')?.addEventListener('change', (e) =>
+  listen(document.getElementById('catEnabled'), 'change', (e) =>
     saveUiPrefs({ catEnabled: e.target.checked })
   );
-  document.getElementById('catLinkTaskStatus')?.addEventListener('change', (e) =>
+  listen(document.getElementById('catLinkTaskStatus'), 'change', (e) =>
     saveUiPrefs({ catLinkTaskStatus: e.target.checked })
   );
-  document.getElementById('btnResetPrefs')?.addEventListener('click', () => saveUiPrefs({}, true));
+  listen(document.getElementById('btnResetPrefs'), 'click', () => saveUiPrefs({}, true));
+  listen(document.getElementById('uiLocale'), 'change', event => saveUiPrefs({ locale: event.target.value }));
+  listen(document.getElementById('btnExportDiagnostics'), 'click', exportDiagnostics);
+  listen(document.getElementById('btnRefreshDiff'), 'click', () => loadDiff(state.selectedThreadId, { force: true }));
+  listen(document.getElementById('btnSendReview'), 'click', () => {
+    const task = selectedTask();
+    const diff = state.diffs.get(task?.id);
+    const patch = selectedPatch(diff?.result?.files || [], diff?.selected || new Set());
+    if (patch) sendBack(t('Review selections for {task}', { task: task.title }) + '\n\n' + patch);
+  });
+  document.querySelectorAll('[data-review-selection]').forEach(el =>
+    listen(el, 'change', () => {
+      const diff = state.diffs.get(state.selectedThreadId);
+      const key = el.dataset.reviewSelection;
+      if (el.checked) diff.selected.add(key);
+      else diff.selected.delete(key);
+      render();
+    })
+  );
+  document.querySelectorAll('[data-task-action]').forEach(el =>
+    listen(el, 'click', () => runTaskAction(el.dataset.taskAction, el.dataset.taskThread))
+  );
+  listen(document.getElementById('btnConfirmCleanup'), 'click', event =>
+    runTaskAction('clean', event.currentTarget.dataset.taskThread, true)
+  );
+  listen(document.getElementById('btnCancelCleanup'), 'click', () => {
+    state.pendingCleanup = null;
+    render();
+  });
+
 
   const openSpawn = () => {
     state.modal = 'spawn';
     render();
   };
-  document.getElementById('btnOpenSpawn')?.addEventListener('click', openSpawn);
-  document.getElementById('btnSpawnFromTab')?.addEventListener('click', openSpawn);
-  document.getElementById('btnSpawnEmpty')?.addEventListener('click', openSpawn);
+  listen(document.getElementById('btnOpenSpawn'), 'click', openSpawn);
+  listen(document.getElementById('btnSpawnFromTab'), 'click', openSpawn);
+  listen(document.getElementById('btnSpawnEmpty'), 'click', openSpawn);
 
   const openBinding = () => {
     state.modal = 'binding';
     render();
   };
-  document.getElementById('btnNewBinding')?.addEventListener('click', openBinding);
-  document.getElementById('btnNewBindingEmpty')?.addEventListener('click', openBinding);
+  listen(document.getElementById('btnNewBinding'), 'click', openBinding);
+  listen(document.getElementById('btnNewBindingEmpty'), 'click', openBinding);
 
   document.querySelectorAll('[data-tab]').forEach((el) =>
-    el.addEventListener('click', () => {
+    listen(el, 'click', () => {
       state.activeTab = el.dataset.tab;
+      state.pendingCleanup = null;
       render();
+      requestVisibleData();
     })
   );
   document.querySelectorAll('[data-subtab]').forEach((el) =>
-    el.addEventListener('click', () => {
+    listen(el, 'click', () => {
       state.detailSubTab = el.dataset.subtab;
       render();
+      requestVisibleData();
     })
   );
 
-  document.getElementById('searchInput')?.addEventListener('input', (e) => {
+  listen(document.getElementById('searchInput'), 'input', (e) => {
     state.searchQuery = e.target.value;
     render();
   });
-  document.getElementById('btnToggleDesktop')?.addEventListener('click', (event) => {
+  listen(document.getElementById('btnToggleDesktop'), 'click', (event) => {
     state.showDesktopTasks = event.currentTarget.getAttribute('aria-expanded') !== 'true';
     render();
   });
-  document.getElementById('btnToggleHidden')?.addEventListener('click', () => {
+  listen(document.getElementById('btnToggleHidden'), 'click', () => {
     state.showHiddenDrawer = !state.showHiddenDrawer;
     render();
   });
-  document.getElementById('btnToggleHistoryOrder')?.addEventListener('click', () => {
+  listen(document.getElementById('btnToggleHistoryOrder'), 'click', () => {
     state.historyNewestFirst = !state.historyNewestFirst;
     render();
     const sc = document.querySelector('.detail-scroll');
     if (sc) sc.scrollTop = 0;
   });
-  document.getElementById('btnToggleTraceMode')?.addEventListener('click', () => {
+  listen(document.getElementById('btnToggleTraceMode'), 'click', () => {
     saveUiPrefs({ traceDisplayMode: state.uiPrefs.traceDisplayMode === 'grouped' ? 'expanded' : 'grouped' });
   });
-  document.getElementById('btnToggleProgress')?.addEventListener('click', e => {
+  listen(document.getElementById('btnToggleProgress'), 'click', e => {
     state.progressExpandedByThread.set(state.selectedThreadId, e.currentTarget.getAttribute('aria-expanded') !== 'true');
     render();
   });
-  document.querySelector('[data-history-order]')?.addEventListener('toggle', e => {
+  listen(document.querySelector('[data-history-order]'), 'toggle', e => {
     if (e.target.isConnected) rememberTrace(e.target);
   }, true);
 
   document.querySelectorAll('[data-select-thread]').forEach((el) =>
-    el.addEventListener('click', () => loadThreadDetail(el.dataset.selectThread))
+    listen(el, 'click', () => loadThreadDetail(el.dataset.selectThread))
   );
   document.querySelectorAll('[data-select-agent]').forEach((el) =>
-    el.addEventListener('click', () => {
+    listen(el, 'click', () => {
       state.selectedAgentId = el.dataset.selectAgent;
+      state.pendingCleanup = null;
       render();
+      requestVisibleData();
     })
   );
   document.querySelectorAll('[data-select-binding]').forEach((el) =>
-    el.addEventListener('click', () => {
+    listen(el, 'click', () => {
       state.selectedBindingId = el.dataset.selectBinding;
       render();
     })
   );
 
   document.querySelectorAll('[data-pin-thread]').forEach((el) =>
-    el.addEventListener('click', (e) => {
+    listen(el, 'click', (e) => {
       e.stopPropagation();
       const pinned = el.dataset.pinned === '1';
-      updateThreadPref(el.dataset.pinThread, { pinned: !pinned }, !pinned ? '已置顶' : '已取消置顶');
+      updateThreadPref(el.dataset.pinThread, { pinned: !pinned }, !pinned ? t('Pinned') : t('Unpinned'));
     })
   );
   document.querySelectorAll('[data-hide-thread]').forEach((el) =>
-    el.addEventListener('click', (e) => {
+    listen(el, 'click', (e) => {
       e.stopPropagation();
       const isHidden = el.dataset.hidden === '1';
       updateThreadPref(
         el.dataset.hideThread,
         { hidden: !isHidden },
-        isHidden ? '已从隐藏抽屉还原' : '已收纳到左下角「已隐藏」抽屉'
+        isHidden ? t('Restored from hidden tasks') : t('Moved to hidden tasks')
       );
     })
   );
 
   const task = selectedTask();
-  document.getElementById('btnDetailPin')?.addEventListener('click', () => {
-    if (task) updateThreadPref(task.id, { pinned: !task.pinned }, !task.pinned ? '已置顶' : '已取消置顶');
+  listen(document.getElementById('btnDetailPin'), 'click', () => {
+    if (task) updateThreadPref(task.id, { pinned: !task.pinned }, !task.pinned ? t('Pinned') : t('Unpinned'));
   });
-  document.getElementById('btnDetailHide')?.addEventListener('click', () => {
+  listen(document.getElementById('btnDetailHide'), 'click', () => {
     if (task) {
       updateThreadPref(
         task.id,
         { hidden: !task.hidden },
-        task.hidden ? '已从隐藏抽屉还原' : '已收纳到左下角「已隐藏」抽屉'
+        task.hidden ? t('Restored from hidden tasks') : t('Moved to hidden tasks')
       );
     }
   });
-  document.getElementById('btnCopyThreadId')?.addEventListener('click', () => task && copyText(task.id));
-  document.getElementById('btnRenameTask')?.addEventListener('click', () => {
+  listen(document.getElementById('btnCopyThreadId'), 'click', () => task && copyText(task.id));
+  listen(document.getElementById('btnRenameTask'), 'click', () => {
     state.modal = 'rename';
     render();
   });
-  document.getElementById('btnOpenReadonlyModal')?.addEventListener('click', () => {
+  listen(document.getElementById('btnOpenReadonlyModal'), 'click', () => {
     state.modal = 'readonly';
     render();
   });
   const doDiag = () => task && triggerReadonly(task.id, '', 'diagnose_blocker');
-  document.getElementById('btnDiagnoseBlocker')?.addEventListener('click', doDiag);
-  document.getElementById('btnEmptyDiagnose')?.addEventListener('click', doDiag);
+  listen(document.getElementById('btnDiagnoseBlocker'), 'click', doDiag);
+  listen(document.getElementById('btnEmptyDiagnose'), 'click', doDiag);
 
   const inp = document.getElementById('composerInput');
-  inp?.addEventListener('input', (e) => {
+  listen(inp, 'input', (e) => {
     state.composerText = e.target.value;
   });
-  inp?.addEventListener('keydown', (e) => {
+  listen(inp, 'keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       sendComposer();
     }
   });
-  document.getElementById('composerMode')?.addEventListener('change', (e) => {
+  listen(document.getElementById('composerMode'), 'change', (e) => {
     state.composerMode = e.target.value;
     render(); // refresh dynamic hover tooltip for the newly chosen mode
   });
-  document.getElementById('chkAllowDup')?.addEventListener('change', (e) => {
+  listen(document.getElementById('chkAllowDup'), 'change', (e) => {
     state.allowDuplicate = e.target.checked;
   });
-  document.getElementById('btnSendCodex')?.addEventListener('click', sendComposer);
+  listen(document.getElementById('btnSendCodex'), 'click', sendComposer);
 
   document.querySelectorAll('[data-send-back]').forEach((el) =>
-    el.addEventListener('click', () => sendBack(el.dataset.sendBack))
+    listen(el, 'click', () => sendBack(el.dataset.sendBack))
   );
   document.querySelectorAll('[data-open-file]').forEach((el) =>
-    el.addEventListener('click', () => openFile(el.dataset.openFile))
+    listen(el, 'click', () => openFile(el.dataset.openFile))
   );
   document.querySelectorAll('[data-jump-thread]').forEach((el) =>
-    el.addEventListener('click', () => {
+    listen(el, 'click', () => {
       state.activeTab = 'tasks';
       loadThreadDetail(el.dataset.jumpThread);
     })
   );
   document.querySelectorAll('[data-del-binding]').forEach((el) =>
-    el.addEventListener('click', async () => {
+    listen(el, 'click', async () => {
       try {
         await callTool('manage_collab_binding', { action: 'delete', id: el.dataset.delBinding });
         if (state.selectedBindingId === el.dataset.delBinding) state.selectedBindingId = null;
         await refreshSnapshot({ silent: true });
-        showToast('已删除绑定');
+        showToast(t('Binding deleted'));
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -1646,10 +2106,23 @@ function bindModalEvents() {
   document.querySelectorAll('[data-close-modal]').forEach((el) =>
     el.addEventListener('click', (e) => {
       if (el.classList.contains('modal-backdrop') && e.target !== el) return;
+      if (state.modal === 'diagnostics') state.diagnostics = null;
       state.modal = null;
       render();
     })
   );
+  document.getElementById('btnCopyDiagnostics')?.addEventListener('click', () => copyText(state.diagnostics.text));
+  document.getElementById('btnDownloadDiagnostics')?.addEventListener('click', () => {
+    const { filename, text } = state.diagnostics;
+    const anchor = document.createElement('a');
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
 
   document.getElementById('spawnForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1669,7 +2142,7 @@ function bindModalEvents() {
       });
       state.modal = null;
       state.activeTab = 'subagents';
-      showToast('已启动子代理');
+      showToast(t('Subagent started'));
       await refreshSnapshot({ silent: true });
       if (res?.op?.id) pollOp(res.op.id, null);
     } catch (err) {
@@ -1689,7 +2162,7 @@ function bindModalEvents() {
 
   document.getElementById('btnSubmitBinding')?.addEventListener('click', async () => {
     const changeKey = document.getElementById('mBindKey')?.value?.trim();
-    if (!changeKey) return showToast('请填写 Change 标识', 'error');
+    if (!changeKey) return showToast(t('Enter a change key'), 'error');
     try {
       const res = await callTool('manage_collab_binding', {
         action: 'upsert',
@@ -1705,7 +2178,7 @@ function bindModalEvents() {
       if (res?.binding?.id) state.selectedBindingId = res.binding.id;
       state.modal = null;
       await refreshSnapshot({ silent: true });
-      showToast('已保存绑定');
+      showToast(t('Binding saved'));
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1713,7 +2186,7 @@ function bindModalEvents() {
 
   document.getElementById('btnSubmitRename')?.addEventListener('click', async () => {
     if (!task) return;
-    await updateThreadPref(task.id, { customTitle: document.getElementById('mRenameInput')?.value ?? '' }, '已重命名');
+    await updateThreadPref(task.id, { customTitle: document.getElementById('mRenameInput')?.value ?? '' }, t('Renamed'));
     state.modal = null;
     render();
   });
@@ -1721,7 +2194,17 @@ function bindModalEvents() {
 
 // ---------------- Host Lifecycle ----------------
 
+function requestVisibleData() {
+  if (state.disposed) return;
+  if (state.activeTab === 'tasks' && state.detailSubTab === 'git') {
+    const diff = state.diffs.get(state.selectedThreadId);
+    if (!diff) void loadDiff(state.selectedThreadId);
+  }
+  void refreshLiveEvents();
+}
+
 function scheduleAutoRefresh() {
+  if (state.disposed) return;
   const active = selectedTask();
   const hot =
     state.stats.runningCount > 0 ||
@@ -1738,6 +2221,21 @@ function scheduleAutoRefresh() {
 
 app.ontoolinput = () => {};
 
+app.onteardown = () => {
+  state.disposed = true;
+  clearInterval(state.autoRefreshTimer);
+  clearInterval(state.liveRefreshTimer);
+  clearTimeout(state.catReactionTimer);
+  clearTimeout(state.toastTimer);
+  for (const [timer, resolve] of state.opPollTimers) {
+    clearTimeout(timer);
+    resolve();
+  }
+  state.opPollTimers.clear();
+  renderListeners?.abort();
+  return {};
+};
+
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (sc) {
@@ -1751,6 +2249,7 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
+  if (state.disposed) return;
   if (ctx?.theme) {
     applyDocumentTheme(ctx.theme);
     document.documentElement.setAttribute('data-theme', ctx.theme);
@@ -1760,6 +2259,7 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot() {
   await app.connect();
+  if (state.disposed) return;
   window.matchMedia('(max-width: 640px)').addEventListener('change', render);
   state.capabilities = app.getHostCapabilities() || {};
   const ctx = app.getHostContext();
@@ -1770,10 +2270,13 @@ async function boot() {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   render();
   await refreshSnapshot();
+  if (state.disposed) return;
   scheduleAutoRefresh();
+  state.liveRefreshTimer = setInterval(refreshLiveEvents, 1000);
 }
 
 boot().catch((err) => {
-  const root = document.getElementById('root');
-  if (root) root.innerHTML = `<div class="boot-loading">${esc(err.message)}</div>`;
+  if (state.disposed) return;
+  const root = document?.getElementById('root');
+  if (root) root.innerHTML = `<div class="boot-loading">${esc(t('Could not connect to the host'))} · ${esc(err.message)}</div>`;
 });
