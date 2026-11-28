@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CuStore } from '../plugins/codex-console/server/cu-store.mjs';
 import { recoverCuRepair } from '../plugins/codex-console/server/cu-dispatch.mjs';
+import { samePath } from '../plugins/codex-console/server/path-utils.mjs';
 import { resolvePythonBin } from '../plugins/codex-console/server/runner.mjs';
 
 const exec = promisify(execFile);
@@ -354,7 +355,7 @@ raise SystemExit(dispatch.main())
       assert.equal(runs.length, 3);
       assert.equal(new Set(runs.map(run => run.token)).size, runs.length);
       for (const run of runs.slice(1)) {
-        assert.equal(run.worktree, first.worktree);
+        assert.ok(samePath(run.worktree, first.worktree), `Expected ${run.worktree} to match ${first.worktree}`);
         assert.ok(run.args.includes('sandbox_mode="workspace-write"'), JSON.stringify(run.args));
         assert.ok(run.args.includes('sandbox_workspace_write.network_access=false'));
         assert.ok(run.args.includes('approval_policy="never"'));
