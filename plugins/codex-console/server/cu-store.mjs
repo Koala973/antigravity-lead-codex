@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redactSensitiveText } from './console-db.mjs';
+import { realPath, samePath, sameResolvedPath } from './path-utils.mjs';
 import { CuError } from './cu-contract.mjs';
 
 const MAX_REPAIR_ROUNDS = 2;
@@ -114,7 +115,7 @@ function prepareEvidence(items, row, steps, lastStep, now) {
 
 export class CuStore {
   constructor(dataDir, resolveTask, now = Date.now) {
-    this.dataDir = fs.realpathSync(dataDir);
+    this.dataDir = realPath(dataDir);
     this.resolveTask = resolveTask;
     this.now = now;
     this.owner = randomUUID();
@@ -238,7 +239,7 @@ export class CuStore {
       throw new CuError('target_changed', 'The authorized verification target changed.');
     }
     if (task.headSha !== row.head_sha) throw new CuError('head_changed', 'The worktree HEAD changed.');
-    if (task.cwd !== row.worktree_path || task.gitDir !== row.git_dir ||
+    if (!samePath(task.cwd, row.worktree_path) || !samePath(task.gitDir, row.git_dir) ||
         (row.thread_id && task.threadId !== row.thread_id)) {
       throw new CuError('task_changed', 'The task worktree or Codex session changed.');
     }
@@ -458,7 +459,7 @@ export class CuStore {
     if (!items.length) return;
     const directory = path.join(this.dataDir, 'cu-evidence', row.id);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (path.relative(directory, fs.realpathSync(directory)) !== '') {
+    if (!sameResolvedPath(directory, realPath(directory))) {
       throw new CuError('invalid_evidence_dir', 'The evidence directory must be within the private console state.');
     }
     const insert = this.db.prepare(`

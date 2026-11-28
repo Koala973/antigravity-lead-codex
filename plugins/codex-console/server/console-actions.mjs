@@ -8,10 +8,10 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { buildExecEnv, openWorkspaceFile, redactWorkspaceText } from './runner.mjs';
 import { safeGitArgs } from './git-args.mjs';
+import { pathHasSymlink, pathWithin, realPath, samePath } from './path-utils.mjs';
 import { consoleError, msg } from '../shared/server-messages.mjs';
 
 const exec = promisify(execFile);
-const samePath = (a, b) => !path.relative(a, b);
 const pathError = () => consoleError('unsafe_path', 'The path is outside the registered workspace or is unsafe.');
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
@@ -30,10 +30,9 @@ async function git(cwd, args, allowed = [0], maxBuffer = 4 * 1024 * 1024) {
 }
 
 function directory(raw) {
-  if (!raw || !path.isAbsolute(raw) || !fs.statSync(raw, { throwIfNoEntry: false })?.isDirectory()) throw pathError();
-  const real = fs.realpathSync(raw);
-  if (!samePath(real, raw)) throw pathError();
-  return real;
+  if (!raw || !path.isAbsolute(raw) || !fs.statSync(raw, { throwIfNoEntry: false })?.isDirectory() || pathHasSymlink(raw)) throw pathError();
+  // Authorize the physical location, not an OS-specific alias such as an 8.3 name.
+  return realPath(raw);
 }
 
 function taskContext(store, threadId) {
@@ -59,10 +58,7 @@ function worktreeLocation(stateDir, record) {
 function workspace({ task, record, stateDir }) {
   if (record?.worktree_path && !samePath(worktreeLocation(stateDir, record), record.worktree_path)) throw pathError();
   const cwd = directory(record?.worktree_path || record?.workdir || task.cwd);
-  if (record && !record.worktree_path && record.repo_root) {
-    const rel = path.relative(directory(record.repo_root), cwd);
-    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw pathError();
-  }
+  if (record && !record.worktree_path && record.repo_root && !pathWithin(directory(record.repo_root), cwd)) throw pathError();
   return cwd;
 }
 
@@ -215,7 +211,7 @@ function readEvents(store, record, cursor) {
   const file = path.join(dir, 'events.jsonl');
   const handle = openWorkspaceFile(dir, 'events.jsonl');
   if (!handle) {
-    if (fs.lstatSync(file, { throwIfNoEntry: false }) || (fs.existsSync(dir) && !samePath(dir, fs.realpathSync(dir)))) throw pathError();
+    if (fs.lstatSync(file, { throwIfNoEntry: false }) || (fs.existsSync(dir) && pathHasSymlink(dir))) throw pathError();
     return { cursor: null, events: [], reset: Boolean(cursor), hasMore: false };
   }
   try {

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { registerConsoleActions } from '../plugins/codex-console/server/console-actions.mjs';
 import { safeGitArgs } from '../plugins/codex-console/server/git-args.mjs';
+import { realPath, samePath } from '../plugins/codex-console/server/path-utils.mjs';
 
 const plugin = fileURLToPath(new URL('../plugins/codex-console/', import.meta.url));
 const require = createRequire(path.join(plugin, 'package.json'));
@@ -41,6 +42,32 @@ test('host Git arguments disable external helpers before inspecting a workspace'
   for (const command of ['diff', 'show']) {
     assert.deepEqual(safeGitArgs([command, '--stat']),
       ['-c', 'core.fsmonitor=false', command, '--no-ext-diff', '--no-textconv', '--stat']);
+  }
+});
+
+test('path comparisons resolve aliases, 8.3 names and Windows case without merging siblings', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave3-paths-'));
+  try {
+    const target = path.join(tmp, 'target');
+    const sibling = path.join(tmp, 'target-other');
+    fs.mkdirSync(target);
+    fs.mkdirSync(sibling);
+    const alias = path.join(tmp, 'alias');
+    fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.ok(samePath(alias, target));
+    assert.ok(samePath(alias, realPath(target)));
+    assert.ok(!samePath(alias, sibling));
+    if (process.platform === 'win32') {
+      const short = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:WAVE3_TARGET).ShortPath'], {
+        encoding: 'utf8', windowsHide: true, env: { ...process.env, WAVE3_TARGET: target },
+      }).trim();
+      assert.ok(samePath(short, target));
+      assert.ok(samePath(target, target.toUpperCase()));
+      assert.ok(samePath(target, target.toLowerCase()));
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -172,7 +199,7 @@ test('managed actions over MCP stdio', async t => {
       const report = JSON.parse(op.outputText);
       assert.equal(report.sandbox, 'read-only');
       assert.equal(report.approval_policy, 'never');
-      assert.equal(report.workdir, wt);
+      assert.ok(samePath(report.workdir, wt), `${report.workdir} should resolve to ${wt}`);
       assert.ok(report.command.includes('sandbox_mode="read-only"'));
     });
     await t.test('stop targets only the registered process for the exact ID', async () => {

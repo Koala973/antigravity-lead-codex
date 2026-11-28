@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildExecEnv, resolvePythonBin } from './runner.mjs';
+import { realPath, samePath, sameResolvedPath } from './path-utils.mjs';
 import { CuError, id, runId, sha, target } from './cu-contract.mjs';
 import { safeGitArgs } from './git-args.mjs';
 
@@ -15,14 +16,6 @@ export const workerEntry = fileURLToPath(new URL('./cu-worker.mjs', import.meta.
 
 function resolveHome(value) {
   return path.resolve(value.replace(/^~[\\/]/, os.homedir() + path.sep));
-}
-
-function realPath(value) {
-  return fs.realpathSync(value);
-}
-
-function samePath(a, b) {
-  return path.relative(a, b) === '';
 }
 
 function cleanEnv(settings) {
@@ -109,10 +102,11 @@ function dispatchScript(env) {
 function repairReport(work, env) {
   const { task_id: taskId, repair_run_id: repairId, thread_id: sessionId, worktree_path: cwd, head_sha: head } = work;
   if (!id.safeParse(taskId).success || !runId.safeParse(repairId).success) return null;
-  const directory = path.join(stateDirectory(env), 'runs', taskId, 'cu-' + repairId);
   try {
+    const directory = realPath(path.join(stateDirectory(env), 'runs', taskId, 'cu-' + repairId));
     const resultFile = path.join(directory, 'result.json');
-    if (!samePath(realPath(resultFile), resultFile)) return null;
+    // The state directory may be an OS alias, but the result itself may not be a symlink.
+    if (!sameResolvedPath(resultFile, realPath(resultFile))) return null;
     const result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
     const { status, verification_passed: verified } = result.report;
     if (result.task_id !== taskId || result.cu_run_id !== repairId || result.session_id !== sessionId ||

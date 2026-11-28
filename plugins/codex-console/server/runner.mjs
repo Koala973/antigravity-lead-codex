@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { resolveCodexBin, validateBinaryOverride } from './engine-config.mjs';
 import { redactSensitiveText } from './console-db.mjs';
+import { pathHasSymlink, realPath, sameResolvedPath } from './path-utils.mjs';
 import { safeGitArgs } from './git-args.mjs';
 import { consoleError, DIAGNOSE_BLOCKER_PROMPT, msg } from '../shared/server-messages.mjs';
 export { DIAGNOSE_BLOCKER_PROMPT } from '../shared/server-messages.mjs';
@@ -298,18 +299,27 @@ export function redactWorkspaceText(text) {
 
 // Verify the opened inode as well as the path before reading any workspace bytes.
 export function openWorkspaceFile(root, relative) {
-  const file = path.resolve(root, relative);
-  const rel = path.relative(root, file);
+  let canonicalRoot;
+  try {
+    if (pathHasSymlink(root)) return null;
+    canonicalRoot = realPath(root);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  const file = path.resolve(canonicalRoot, relative);
+  const rel = path.relative(canonicalRoot, file);
   if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
   let fd;
   try {
-    if (path.relative(file, fs.realpathSync(file))) return null;
+    // The root is canonical, so any remaining symlink component changes this lexical comparison.
+    if (!sameResolvedPath(file, realPath(file))) return null;
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
     fd = fs.openSync(file, flags);
     const stat = fs.fstatSync(fd, { bigint: true });
     const current = fs.lstatSync(file, { bigint: true });
     if (stat.isFile() && stat.nlink === 1n && stat.ino === current.ino && stat.dev === current.dev &&
-        !path.relative(file, fs.realpathSync(file))) {
+        sameResolvedPath(file, realPath(file))) {
       const handle = { fd, stat };
       fd = undefined;
       return handle;

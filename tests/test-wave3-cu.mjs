@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CuStore } from '../plugins/codex-console/server/cu-store.mjs';
+import { recoverCuRepair } from '../plugins/codex-console/server/cu-dispatch.mjs';
 import { resolvePythonBin } from '../plugins/codex-console/server/runner.mjs';
 
 const exec = promisify(execFile);
@@ -150,6 +151,39 @@ async function fixtureWorker(configPath, args) {
 if (process.argv[2] === '--fixture-worker') {
   await fixtureWorker(process.argv[3], process.argv.slice(4));
 } else {
+  test('CU repair recovery resolves state and worktree filesystem aliases', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-alias-'));
+    try {
+      const state = path.join(tmp, 'state');
+      const worktree = path.join(tmp, 'worktree');
+      const stateAlias = path.join(tmp, 'state-alias');
+      const worktreeAlias = path.join(tmp, 'worktree-alias');
+      const taskId = 'demo';
+      const repairId = 'a'.repeat(32);
+      const head = 'b'.repeat(40);
+      const sessionId = 'fixture-session';
+      const run = path.join(state, 'runs', taskId, 'cu-' + repairId);
+      fs.mkdirSync(run, { recursive: true });
+      fs.mkdirSync(worktree);
+      fs.symlinkSync(state, stateAlias, process.platform === 'win32' ? 'junction' : 'dir');
+      fs.symlinkSync(worktree, worktreeAlias, process.platform === 'win32' ? 'junction' : 'dir');
+      fs.writeFileSync(path.join(state, 'state.json'), JSON.stringify({ tasks: {
+        [taskId]: { status: 'blocked', cu_run_id: 'another-run' },
+      } }));
+      fs.writeFileSync(path.join(run, 'result.json'), JSON.stringify({
+        task_id: taskId, cu_run_id: repairId, session_id: sessionId, workdir: worktreeAlias,
+        expected_head: head, sandbox: 'workspace-write', network: false, approval_policy: 'never',
+        exit_code: 0, report: { status: 'blocked', verification_passed: true },
+      }));
+      assert.equal(recoverCuRepair({
+        task_id: taskId, repair_run_id: repairId, thread_id: sessionId,
+        worktree_path: fs.realpathSync.native(worktree), head_sha: head, repair_until: 2_000,
+      }, { AGY_DISPATCH_STATE_DIR: stateAlias }, 1_000), 'blocked');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('managed worker credential, tool isolation, operator confirmation and scoped repair rounds converge',
     { timeout: 25_000 }, async t => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-wave3-'));
