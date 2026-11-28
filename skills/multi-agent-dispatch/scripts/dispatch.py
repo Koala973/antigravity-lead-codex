@@ -12,18 +12,24 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = SKILL_DIR / "resources" / "report_schema.json"
@@ -54,6 +60,59 @@ VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 MODEL_ID = re.compile(r"[A-Za-z0-9._/:@-]{1,160}")
 VALID_SANDBOXES = ("read-only", "workspace-write")
 VALID_ISOLATIONS = ("auto", "worktree", "inplace")
+VALID_APPROVAL_POLICIES = ("on-request", "on-failure", "never")
+DEFAULT_APPROVAL_POLICY = "on-failure"
+
+DEFAULT_MAX_TASKS = 200
+DEFAULT_RETENTION_DAYS = 30
+
+EXEC_ENV_WHITELIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "COLORTERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "TZ",
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        # Windows essentials
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "OS",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+        "USERNAME",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+    }
+)
 
 EXTREME_KEYWORDS = (
     "architecture redesign",
@@ -133,19 +192,82 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _chmod_safe(path: Path, mode: int) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_safe(path.parent, 0o700)
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    _chmod_safe(tmp_path, 0o600)
+    tmp_path.replace(path)
+    _chmod_safe(path, 0o600)
+
+
 def ensure_state_dirs() -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+    for directory in (STATE_DIR, RUNS_DIR, WORKTREES_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(directory, 0o700)
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_fh: Any, timeout_sec: float = 15.0) -> Iterator[None]:
+    if os.name != "nt":
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        return
+
+    # Windows exclusive lock on byte 0 using msvcrt.locking with retry
+    lock_fh.seek(0, os.SEEK_END)
+    if lock_fh.tell() == 0:
+        lock_fh.write("0")
+        lock_fh.flush()
+    deadline = time.monotonic() + timeout_sec
+    locked = False
+    while True:
+        try:
+            lock_fh.seek(0)
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+            locked = True
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring Windows state lock: {LOCK_FILE}")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextlib.contextmanager
 def locked_state() -> Iterator[dict[str, Any]]:
-    """Load state.json under an exclusive flock and persist any mutations on exit."""
+    """Load state.json under a cross-platform exclusive lock and persist mutations on exit."""
     ensure_state_dirs()
     with open(LOCK_FILE, "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
+        _chmod_safe(LOCK_FILE, 0o600)
+        with _exclusive_file_lock(lock_fh):
             data = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
             if not isinstance(data, dict) or not isinstance(data.get("tasks", {}), dict):
                 raise ValueError(f"Invalid dispatch state: {STATE_FILE}")
@@ -154,25 +276,101 @@ def locked_state() -> Iterator[dict[str, Any]]:
             snapshot = json.dumps(data, sort_keys=True)
             yield data
             if json.dumps(data, sort_keys=True) != snapshot or not STATE_FILE.exists():
-                tmp_path = STATE_FILE.with_suffix(".json.tmp")
-                tmp_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                tmp_path.replace(STATE_FILE)
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                _write_private_text(STATE_FILE, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _is_runnable_file(candidate: str) -> bool:
+    if not candidate or "\x00" in candidate or "\n" in candidate or "\r" in candidate:
+        return False
+    if not os.path.isfile(candidate):
+        return False
+    if os.name == "nt":
+        return os.path.splitext(os.path.realpath(candidate))[1].lower() == ".exe"
+    return os.access(candidate, os.X_OK)
+
+
+def _windows_extra_bin_dirs() -> tuple[str, ...]:
+    if os.name != "nt":
+        return ()
+    dirs: list[str] = []
+    for env_key, rel in (
+        ("APPDATA", "npm"),
+        ("LOCALAPPDATA", os.path.join("Volta", "bin")),
+        ("LOCALAPPDATA", os.path.join("Programs", "nodejs")),
+        ("ProgramFiles", "nodejs"),
+        ("ProgramFiles", os.path.join("Git", "cmd")),
+        ("ProgramFiles", os.path.join("Git", "bin")),
+    ):
+        base = os.environ.get(env_key)
+        if base:
+            dirs.append(os.path.join(base, rel))
+    return tuple(dirs)
+
+
+def _candidate_names_for(name: str) -> list[str]:
+    if os.name != "nt":
+        return [name]
+    _, ext = os.path.splitext(name)
+    if ext:
+        return [name]
+    return [f"{name}.exe"]
+
+
+def _validate_binary_override(override: str | None, env_name: str) -> str | None:
+    if not override:
+        return None
+    if "\x00" in override or "\n" in override or "\r" in override:
+        raise ValueError(f"Invalid {env_name} override: contains control characters.")
+    expanded = os.path.expanduser(override.strip())
+    resolved = shutil.which(expanded) if not os.path.isabs(expanded) and os.sep not in expanded else expanded
+    if not resolved:
+        for cand in _candidate_names_for(expanded):
+            if _is_runnable_file(cand):
+                resolved = cand
+                break
+    if not resolved or not _is_runnable_file(resolved):
+        raise ValueError(f"Invalid {env_name} override: executable not found at {override!r}")
+    return os.path.realpath(resolved)
 
 
 def find_binary(name: str, fallbacks: tuple[str, ...] = ()) -> str | None:
-    resolved = shutil.which(os.path.expanduser(name))
-    if resolved:
+    expanded_name = os.path.expanduser(name)
+    resolved = shutil.which(_candidate_names_for(expanded_name)[0])
+    if resolved and _is_runnable_file(resolved):
         return resolved
+    for cand_name in _candidate_names_for(expanded_name):
+        if _is_runnable_file(cand_name):
+            return os.path.realpath(cand_name)
     for candidate in fallbacks:
         expanded = os.path.expanduser(candidate)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-            return expanded
+        for cand_name in _candidate_names_for(expanded):
+            if _is_runnable_file(cand_name):
+                return cand_name
     return None
+
+
+def build_exec_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted environment for child processes, stripping host secrets."""
+    allow = set(EXEC_ENV_WHITELIST)
+    extra_allow = os.environ.get("AGY_ALLOWED_ENV_VARS", "")
+    for item in extra_allow.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            allow.add(cleaned.upper() if os.name == "nt" else cleaned)
+
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        lookup = key.upper() if os.name == "nt" else key
+        if lookup in allow or key in allow:
+            env[key] = val
+
+    if os.name == "nt":
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
 def parse_codex_semver(version_text: str | None) -> tuple[int, int, int, int, int]:
@@ -193,10 +391,11 @@ def parse_codex_semver(version_text: str | None) -> tuple[int, int, int, int, in
 
 def list_codex_candidates() -> list[dict[str, Any]]:
     """Inspect all available Codex CLI binaries and sort newest-first."""
+    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
     raw_candidates = [
         shutil.which(os.path.expanduser(os.environ.get("CODEX_BIN") or "codex")),
         shutil.which("codex"),
-        *(os.path.join(directory, "codex") for directory in BIN_DIRS),
+        *(os.path.join(directory, "codex") for directory in extra_dirs),
         BUNDLED_CODEX_BIN,
     ]
     seen_real: set[str] = set()
@@ -205,20 +404,21 @@ def list_codex_candidates() -> list[dict[str, Any]]:
         if not path:
             continue
         expanded = os.path.expanduser(path)
-        if not (os.path.isfile(expanded) and os.access(expanded, os.X_OK)):
-            continue
-        real = os.path.realpath(expanded)
-        if real in seen_real:
-            continue
-        seen_real.add(real)
-        ver = probe_version([expanded, "--version"])
-        candidates.append(
-            {
-                "bin": expanded,
-                "version": ver,
-                "_rank": parse_codex_semver(ver),
-            }
-        )
+        for cand_path in _candidate_names_for(expanded):
+            if not _is_runnable_file(cand_path):
+                continue
+            real = os.path.normcase(os.path.realpath(cand_path))
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            ver = probe_version([cand_path, "--version"])
+            candidates.append(
+                {
+                    "bin": cand_path,
+                    "version": ver,
+                    "_rank": parse_codex_semver(ver),
+                }
+            )
     candidates.sort(key=lambda item: item["_rank"], reverse=True)
     for item in candidates:
         item.pop("_rank", None)
@@ -226,24 +426,41 @@ def list_codex_candidates() -> list[dict[str, Any]]:
 
 
 def get_codex_bin() -> str | None:
-    override = os.environ.get("CODEX_BIN")
-    fallbacks = tuple(os.path.join(directory, "codex") for directory in BIN_DIRS)
-    return (override and find_binary(override)) or find_binary("codex", (*fallbacks, BUNDLED_CODEX_BIN))
+    override = _validate_binary_override(os.environ.get("CODEX_BIN"), "CODEX_BIN")
+    if override:
+        return override
+    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    fallbacks = tuple(os.path.join(directory, "codex") for directory in extra_dirs)
+    return find_binary("codex", (*fallbacks, BUNDLED_CODEX_BIN))
 
 
 def get_node_bin() -> str | None:
-    override = os.environ.get("NODE_BIN")
-    fallbacks = tuple(os.path.join(directory, "node") for directory in BIN_DIRS)
-    return (override and find_binary(override)) or find_binary("node", fallbacks)
+    override = _validate_binary_override(os.environ.get("NODE_BIN"), "NODE_BIN")
+    if override:
+        return override
+    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    fallbacks = tuple(os.path.join(directory, "node") for directory in extra_dirs)
+    return find_binary("node", fallbacks)
 
 
 def get_git_bin() -> str | None:
-    return find_binary("git", ("/usr/bin/git", "/opt/homebrew/bin/git"))
+    fallbacks = ("/usr/bin/git", "/opt/homebrew/bin/git") + tuple(
+        os.path.join(d, "git") for d in _windows_extra_bin_dirs()
+    )
+    return find_binary("git", fallbacks)
 
 
 def probe_version(cmd: list[str]) -> str | None:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=build_exec_env(),
+            timeout=10,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -489,33 +706,62 @@ def resolve_model_and_effort(
     }
 
 
+def validate_approval_policy(value: str) -> str:
+    if value not in VALID_APPROVAL_POLICIES:
+        raise ValueError(
+            f"Invalid approval policy: expected one of {', '.join(VALID_APPROVAL_POLICIES)}"
+        )
+    return value
+
+
+def enforce_network_policy(sandbox: str, network: bool, network_approved: bool) -> None:
+    if not network:
+        return
+    if sandbox != "workspace-write":
+        raise ValueError("--network requires --sandbox workspace-write.")
+    if not network_approved:
+        raise ValueError(
+            "--network requires explicit user approval (--network-approved)."
+        )
+
+
+def run_git(cmd: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=build_exec_env(),
+        timeout=timeout,
+    )
+
+
 def inspect_git(workdir: Path) -> dict[str, Any]:
     git_bin = get_git_bin()
     if not git_bin:
         return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
 
-    top = subprocess.run(
-        [git_bin, "-C", str(workdir), "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        top = run_git([git_bin, "-C", str(workdir), "rev-parse", "--show-toplevel"], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
     if top.returncode != 0:
         return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
 
     repo_root = Path(top.stdout.strip()).resolve()
-    head = subprocess.run(
-        [git_bin, "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    head_sha = head.stdout.strip() if head.returncode == 0 else None
+    try:
+        head = run_git([git_bin, "-C", str(repo_root), "rev-parse", "--verify", "HEAD"], timeout=15)
+        head_sha = head.stdout.strip() if head.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        head_sha = None
 
-    branch_proc = subprocess.run(
-        [git_bin, "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    try:
+        branch_proc = run_git([git_bin, "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"], timeout=15)
+        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        branch = None
+
     return {
         "is_git_repo": True,
         "repo_root": str(repo_root),
@@ -529,7 +775,7 @@ def resolve_isolation(
     sandbox: str,
     git_info: dict[str, Any],
 ) -> tuple[str, str]:
-    """Determine effective isolation ('worktree' vs 'inplace') with safe fallbacks."""
+    """Determine effective isolation ('worktree' vs 'inplace') without unsafe silent fallbacks."""
     is_git = git_info["is_git_repo"]
     has_head = bool(git_info["head_sha"])
 
@@ -546,7 +792,10 @@ def resolve_isolation(
     if sandbox == "read-only":
         return "inplace", "auto isolation uses inplace for read-only sandbox"
     if not is_git or not has_head:
-        return "inplace", "auto isolation fell back to inplace (non-Git or repo without HEAD commit)"
+        raise ValueError(
+            "Cannot isolate workspace-write task with --isolation auto: target directory is not a "
+            "Git repository with a HEAD commit. Pass --isolation inplace explicitly to modify this directory directly."
+        )
     return "worktree", "auto isolation selected isolated Git worktree for workspace-write"
 
 
@@ -561,12 +810,15 @@ def create_worktree(repo_root: str, task_id: str, base_sha: str) -> tuple[Path, 
         raise RuntimeError("git executable not found")
     wt_path = worktree_path_for(repo_root, task_id)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_safe(wt_path.parent, 0o700)
     branch_name = f"agy-worker/{task_id}"
-    proc = subprocess.run(
-        [git_bin, "-C", repo_root, "worktree", "add", "-b", branch_name, str(wt_path), base_sha],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = run_git(
+            [git_bin, "-C", repo_root, "worktree", "add", "-b", branch_name, str(wt_path), base_sha],
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"git worktree add timed out after {exc.timeout}s") from exc
     if proc.returncode != 0:
         raise RuntimeError(
             f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}"
@@ -585,14 +837,22 @@ def remove_worktree(
     git_bin = get_git_bin()
     if not git_bin:
         raise RuntimeError("git executable not found")
-    details: dict[str, Any] = {"worktree_removed": False, "branch_deleted": False, "messages": []}
+    details: dict[str, Any] = {
+        "worktree_removed": False,
+        "branch_deleted": False,
+        "branch_delete_requested": bool(delete_branch and branch_name),
+        "messages": [],
+    }
 
     if worktree_path and Path(worktree_path).exists():
         cmd = [git_bin, "-C", repo_root, "worktree", "remove"]
         if force:
             cmd.append("--force")
         cmd.append(worktree_path)
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = run_git(cmd, timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"git worktree remove timed out after {exc.timeout}s") from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"git worktree remove failed: {(proc.stderr or proc.stdout).strip()}"
@@ -600,16 +860,17 @@ def remove_worktree(
         details["worktree_removed"] = True
         details["messages"].append(f"Removed worktree {worktree_path}")
     else:
-        subprocess.run([git_bin, "-C", repo_root, "worktree", "prune"], capture_output=True, text=True)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            run_git([git_bin, "-C", repo_root, "worktree", "prune"], timeout=20)
         details["messages"].append("Worktree directory already absent; ran git worktree prune")
 
     if delete_branch and branch_name:
         flag = "-D" if force else "-d"
-        proc = subprocess.run(
-            [git_bin, "-C", repo_root, "branch", flag, branch_name],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            proc = run_git([git_bin, "-C", repo_root, "branch", flag, branch_name], timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            details["messages"].append(f"Branch {branch_name} delete timed out after {exc.timeout}s")
+            return details
         if proc.returncode != 0:
             details["messages"].append(
                 f"Branch {branch_name} not deleted: {(proc.stderr or proc.stdout).strip()}"
@@ -635,38 +896,41 @@ def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
     if not git_bin or not workdir.exists():
         return {"is_git": False}
 
-    check = subprocess.run(
-        [git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        check = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree"], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"is_git": False}
     if check.returncode != 0:
         return {"is_git": False}
 
-    status_proc = subprocess.run(
-        [git_bin, "-C", str(workdir), "status", "--short"],
-        capture_output=True,
-        text=True,
-    )
-    head_proc = subprocess.run(
-        [git_bin, "-C", str(workdir), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    current_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    try:
+        status_proc = run_git([git_bin, "-C", str(workdir), "status", "--short"], timeout=20)
+        status_out = status_proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        status_out = ""
+
+    try:
+        head_proc = run_git([git_bin, "-C", str(workdir), "rev-parse", "HEAD"], timeout=15)
+        current_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        current_sha = None
 
     diff_cmd = [git_bin, "-C", str(workdir), "diff", "--stat"]
     if base_sha:
         diff_cmd.append(base_sha)
-    diff_proc = subprocess.run(diff_cmd, capture_output=True, text=True)
+    try:
+        diff_proc = run_git(diff_cmd, timeout=20)
+        diff_out = diff_proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        diff_out = ""
 
     return {
         "is_git": True,
         "head_sha": current_sha,
         "base_sha": base_sha,
         "has_new_commits": bool(base_sha and current_sha and current_sha != base_sha),
-        "status_short": cap_lines(status_proc.stdout, 40),
-        "diff_stat": cap_lines(diff_proc.stdout, 40),
+        "status_short": cap_lines(status_out, 40),
+        "diff_stat": cap_lines(diff_out, 40),
     }
 
 
@@ -804,8 +1068,10 @@ def parse_report_file(
         "summary": tail[:1500] if tail else f"Worker exited with code {exit_code} without structured report.",
         "files_modified": [],
         "commands_run": [],
-        "verification_passed": exit_code == 0,
-        "risks_or_followups": [] if exit_code == 0 else ["Structured JSON report missing; inspect logs."],
+        "verification_passed": False,
+        "risks_or_followups": [
+            "Structured JSON report missing; verification status is unconfirmed — inspect events.jsonl and logs."
+        ],
         "notes_for_orchestrator": "",
     }
 
@@ -823,6 +1089,7 @@ def build_codex_exec_cmd(
     effort: str | None,
     sandbox: str,
     network: bool = False,
+    approval_policy: str = DEFAULT_APPROVAL_POLICY,
     report_path: Path,
     is_git_repo: bool,
 ) -> list[str]:
@@ -830,6 +1097,7 @@ def build_codex_exec_cmd(
         raise ValueError(f"Unsupported sandbox: {sandbox}")
     if network and sandbox != "workspace-write":
         raise ValueError("--network requires --sandbox workspace-write.")
+    policy = validate_approval_policy(approval_policy)
     cmd = [
         codex_bin,
         "exec",
@@ -843,12 +1111,12 @@ def build_codex_exec_cmd(
     cmd.extend([
         "-s",
         sandbox,
+        "-c",
+        f"sandbox_workspace_write.network_access={'true' if network else 'false'}",
     ])
-    if network:
-        cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
     cmd.extend([
         "-c",
-        'approval_policy="never"',
+        f'approval_policy="{policy}"',
         "--json",
         "--output-schema",
         str(SCHEMA_PATH),
@@ -869,6 +1137,7 @@ def build_codex_resume_cmd(
     effort: str | None,
     sandbox: str,
     network: bool = False,
+    approval_policy: str = DEFAULT_APPROVAL_POLICY,
     report_path: Path,
     is_git_repo: bool,
 ) -> list[str]:
@@ -876,6 +1145,7 @@ def build_codex_resume_cmd(
         raise ValueError(f"Unsupported sandbox: {sandbox}")
     if network and sandbox != "workspace-write":
         raise ValueError("--network requires --sandbox workspace-write.")
+    policy = validate_approval_policy(approval_policy)
     cmd = [
         codex_bin,
         "exec",
@@ -888,12 +1158,12 @@ def build_codex_resume_cmd(
     cmd.extend([
         "-c",
         f'sandbox_mode="{sandbox}"',
+        "-c",
+        f"sandbox_workspace_write.network_access={'true' if network else 'false'}",
     ])
-    if network:
-        cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
     cmd.extend([
         "-c",
-        'approval_policy="never"',
+        f'approval_policy="{policy}"',
         "--json",
         "--output-schema",
         str(SCHEMA_PATH),
@@ -906,6 +1176,47 @@ def build_codex_resume_cmd(
     return cmd
 
 
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate the entire process group/tree even if the group leader has already exited."""
+    pid = proc.pid
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+        with contextlib.suppress(OSError):
+            proc.kill()
+        return
+
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not _pgid_alive(pid):
+            break
+        time.sleep(0.05)
+    if _pgid_alive(pid):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=2)
+
+
 def run_subprocess_with_timeout(
     cmd: list[str],
     *,
@@ -914,21 +1225,112 @@ def run_subprocess_with_timeout(
     timeout: int,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, bool]:
+    effective_env = build_exec_env() if env is None else env
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": effective_env,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            input=stdin_text,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return proc.returncode, proc.stdout, proc.stderr, False
+        out, err = proc.communicate(input=stdin_text, timeout=timeout)
+        if os.name != "nt" and _pgid_alive(proc.pid):
+            _terminate_process_tree(proc)
+        return proc.returncode, out or "", err or "", False
     except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-        err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
-        return 124, out, f"{err}\n[dispatcher] Timed out after {timeout}s".strip(), True
+        _terminate_process_tree(proc)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            rem_out, rem_err = "", ""
+        raw_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+        raw_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+        out = (raw_out + (rem_out or "")).strip()
+        err = f"{raw_err}{rem_err or ''}\n[dispatcher] Timed out after {timeout}s (process tree terminated)".strip()
+        return 124, out, err, True
+
+
+def prune_state_and_runs(
+    state: dict[str, Any],
+    *,
+    max_tasks: int | None = None,
+    retention_days: int | None = None,
+) -> dict[str, Any]:
+    """Prune oldest terminal/cleaned task records whose worktrees no longer exist."""
+    max_keep = max(
+        1,
+        max_tasks
+        if max_tasks is not None
+        else int(os.environ.get("AGY_DISPATCH_MAX_TASKS", str(DEFAULT_MAX_TASKS))),
+    )
+    days = max(
+        0,
+        retention_days
+        if retention_days is not None
+        else int(os.environ.get("AGY_DISPATCH_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS))),
+    )
+    tasks = state.get("tasks", {})
+    if not isinstance(tasks, dict):
+        return {"pruned_tasks": 0, "pruned_run_dirs": 0}
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
+    prunable_statuses = {"completed", "failed", "timed_out", "cleaned", "partial_cleaned", "cancelled", "stopped"}
+
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
+    for tid, rec in tasks.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") not in prunable_statuses:
+            continue
+        wt = rec.get("worktree_path")
+        if wt and Path(wt).exists():
+            continue
+        ts = str(rec.get("updated_at") or rec.get("created_at") or "")
+        candidates.append((ts, tid, rec))
+
+    candidates.sort(key=lambda item: item[0])  # oldest first
+    to_remove: list[tuple[str, dict[str, Any]]] = []
+    remaining = len(tasks)
+
+    for ts, tid, rec in candidates:
+        expired = False
+        if cutoff is not None and ts:
+            try:
+                parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                expired = parsed < cutoff
+            except ValueError:
+                expired = False
+        if expired or remaining > max_keep:
+            to_remove.append((tid, rec))
+            remaining -= 1
+
+    pruned_dirs = 0
+    for tid, rec in to_remove:
+        tasks.pop(tid, None)
+        run_dir_raw = rec.get("run_dir")
+        if isinstance(run_dir_raw, str) and run_dir_raw:
+            run_path = Path(run_dir_raw)
+            try:
+                resolved_runs = RUNS_DIR.resolve()
+                resolved_target = run_path.resolve()
+                if resolved_target.parent == resolved_runs and resolved_target.is_dir():
+                    shutil.rmtree(resolved_target, ignore_errors=True)
+                    pruned_dirs += 1
+            except OSError:
+                pass
+    return {"pruned_tasks": len(to_remove), "pruned_run_dirs": pruned_dirs}
 
 
 def execute_single_task(
@@ -944,20 +1346,26 @@ def execute_single_task(
     prefer_wide: bool,
     sandbox: str,
     network: bool = False,
+    network_approved: bool = False,
+    approval_policy: str = DEFAULT_APPROVAL_POLICY,
     isolation: str,
     timeout: int,
     files_hint: list[str] | None,
     task_id: str | None,
+    result_file: str | None = None,
     dry_run: bool,
 ) -> dict[str, Any]:
     if not cwd.exists() or not cwd.is_dir():
         raise ValueError(f"Target cwd does not exist or is not a directory: {cwd}")
     if sandbox not in VALID_SANDBOXES:
         raise ValueError(f"Unsupported sandbox: {sandbox}")
-    if network and sandbox != "workspace-write":
-        raise ValueError("--network requires --sandbox workspace-write.")
+    enforce_network_policy(sandbox, network, network_approved)
+    policy = validate_approval_policy(approval_policy)
 
     backend = normalize_backend(backend)
+    selected_model(model)
+    if effort is not None:
+        validate_effort(effort)
     if task_id and (Path(task_id).name != task_id or task_id in (".", "..")):
         raise ValueError("Task ID must be a single path component.")
     if isolation not in VALID_ISOLATIONS:
@@ -990,7 +1398,9 @@ def execute_single_task(
     worktree_path = None
     branch_name = None
     if not dry_run:
+        ensure_state_dirs()
         run_dir.mkdir(parents=True, exist_ok=False)
+        _chmod_safe(run_dir, 0o700)
     if eff_isolation == "worktree":
         if dry_run:
             workdir = worktree_path_for(git_info["repo_root"], tid)
@@ -998,7 +1408,8 @@ def execute_single_task(
             try:
                 workdir, branch_name = create_worktree(git_info["repo_root"], tid, git_info["head_sha"])
             except (OSError, RuntimeError):
-                run_dir.rmdir()
+                with contextlib.suppress(OSError):
+                    run_dir.rmdir()
                 raise
         worktree_path = str(workdir)
 
@@ -1009,6 +1420,7 @@ def execute_single_task(
         effort=effort_used,
         sandbox=sandbox,
         network=network,
+        approval_policy=policy,
         report_path=report_path,
         is_git_repo=git_info["is_git_repo"],
     )
@@ -1016,31 +1428,12 @@ def execute_single_task(
         return {
             "dry_run": True, "task_id": tid, "backend": backend, "routing": routing,
             "isolation": eff_isolation, "isolation_reason": isolation_reason, "sandbox": sandbox,
-            "network": network, "git": git_info, "preview_workdir": str(workdir), "command": cmd,
+            "network": network, "approval_policy": policy, "git": git_info,
+            "preview_workdir": str(workdir), "command": cmd,
         }
 
-    (run_dir / "prompt.txt").write_text(worker_prompt, encoding="utf-8")
-    rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-        cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout
-    )
-    (run_dir / "events.jsonl").write_text(stdout_text, encoding="utf-8")
-    (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
-    parsed_events = parse_codex_events(stdout_text)
-    report = parse_report_file(
-        report_path,
-        parsed_events["last_agent_text"],
-        stderr_text,
-        rc,
-        event_errors=parsed_events["errors"],
-    )
-    session_id = parsed_events["session_id"]
-    usage = parsed_events["usage"]
-
-    git_truth = collect_git_truth(workdir, git_info["head_sha"])
-    now = utc_now()
-    final_status = "timed_out" if timed_out else report.get("status", "completed" if rc == 0 else "failed")
-
-    task_record = {
+    started_at = utc_now()
+    running_record = {
         "task_id": tid,
         "backend": backend,
         "model": model_used,
@@ -1056,40 +1449,98 @@ def execute_single_task(
         "isolation": eff_isolation,
         "sandbox": sandbox,
         "network": network,
-        "session_id": session_id,
-        "status": final_status,
-        "exit_code": rc,
-        "created_at": now,
-        "updated_at": now,
+        "approval_policy": policy,
+        "session_id": None,
+        "status": "running",
+        "exit_code": None,
+        "created_at": started_at,
+        "updated_at": started_at,
         "run_dir": str(run_dir),
     }
-
-    result = {
-        "task_id": tid,
-        "backend": backend,
-        "model_used": model_used,
-        "effort_used": effort_used,
-        "routing": routing,
-        "isolation": eff_isolation,
-        "isolation_reason": isolation_reason,
-        "sandbox": sandbox,
-        "network": network,
-        "workdir": str(workdir),
-        "branch": branch_name,
-        "session_id": session_id,
-        "exit_code": rc,
-        "timed_out": timed_out,
-        "usage": usage,
-        "report": report,
-        "git_truth": git_truth,
-        "run_dir": str(run_dir),
-    }
-    (run_dir / "result.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    # Record running task state BEFORE launching child process so crashes remain visible & cleanable.
     with locked_state() as state:
-        state["tasks"][tid] = task_record
-    return result
+        state["tasks"][tid] = running_record
+
+    stage = "write_prompt"
+    try:
+        _write_private_text(run_dir / "prompt.txt", worker_prompt)
+        stage = "subprocess"
+        rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+            cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout
+        )
+        stage = "persist_logs"
+        _write_private_text(run_dir / "events.jsonl", stdout_text)
+        _write_private_text(run_dir / "stderr.log", stderr_text)
+        stage = "parse_report"
+        parsed_events = parse_codex_events(stdout_text)
+        report = parse_report_file(
+            report_path,
+            parsed_events["last_agent_text"],
+            stderr_text,
+            rc,
+            event_errors=parsed_events["errors"],
+        )
+        session_id = parsed_events["session_id"]
+        usage = parsed_events["usage"]
+
+        stage = "collect_git_truth"
+        git_truth = collect_git_truth(workdir, git_info["head_sha"])
+        now = utc_now()
+        final_status = "timed_out" if timed_out else report.get("status", "completed" if rc == 0 else "failed")
+
+        task_record = {
+            **running_record,
+            "session_id": session_id,
+            "status": final_status,
+            "exit_code": rc,
+            "updated_at": now,
+        }
+
+        result = {
+            "task_id": tid,
+            "backend": backend,
+            "model_used": model_used,
+            "effort_used": effort_used,
+            "routing": routing,
+            "isolation": eff_isolation,
+            "isolation_reason": isolation_reason,
+            "sandbox": sandbox,
+            "network": network,
+            "approval_policy": policy,
+            "workdir": str(workdir),
+            "branch": branch_name,
+            "session_id": session_id,
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "usage": usage,
+            "report": report,
+            "git_truth": git_truth,
+            "run_dir": str(run_dir),
+        }
+        stage = "write_result"
+        serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        _write_private_text(run_dir / "result.json", serialized)
+        if result_file:
+            _write_private_text(Path(result_file).resolve(), serialized)
+        stage = "finalize_state"
+        with locked_state() as state:
+            state["tasks"][tid] = task_record
+            prune_state_and_runs(state)
+        return result
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(tid)
+                if rec and rec.get("status") == "running":
+                    rec.update(
+                        status="failed",
+                        exit_code=rec.get("exit_code") if rec.get("exit_code") is not None else -1,
+                        failed_stage=stage,
+                        error=str(exc),
+                        cleanable=True,
+                        updated_at=utc_now(),
+                    )
+        raise
 
 
 def cmd_health(_args: argparse.Namespace) -> int:
@@ -1146,10 +1597,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         prefer_wide=args.prefer_wide,
         sandbox=args.sandbox,
         network=args.network,
+        network_approved=args.network_approved,
+        approval_policy=args.approval_policy,
         isolation=args.isolation,
         timeout=args.timeout,
         files_hint=args.files,
         task_id=args.task_id,
+        result_file=args.result_file,
         dry_run=args.dry_run,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1164,6 +1618,27 @@ def cmd_batch(args: argparse.Namespace) -> int:
     if not isinstance(items, list) or not items:
         raise ValueError("Manifest must be a non-empty JSON list or an object with a 'tasks' list.")
 
+    # Pre-validate every manifest item's network & approval policy BEFORE starting any worker.
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Manifest item #{idx} must be a JSON object.")
+        item_sandbox = item.get("sandbox", "workspace-write")
+        if item_sandbox not in VALID_SANDBOXES:
+            raise ValueError(f"Unsupported sandbox: {item_sandbox}")
+        item_network = item.get("network", args.network)
+        if not isinstance(item_network, bool):
+            raise ValueError("Manifest network must be true or false.")
+        item_network_approved = item.get("network_approved", args.network_approved)
+        if not isinstance(item_network_approved, bool):
+            raise ValueError("Manifest network_approved must be true or false.")
+        enforce_network_policy(item_sandbox, item_network, item_network_approved)
+        validate_approval_policy(item.get("approval_policy", args.approval_policy))
+        normalize_backend(item.get("backend", args.backend))
+        if item.get("model") is not None:
+            selected_model(item.get("model"))
+        if item.get("effort") is not None:
+            validate_effort(item.get("effort"))
+
     default_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
 
     def _run_item(idx: int, item: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1177,8 +1652,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         if item_alt is None and "no_alternate" in item:
             item_alt = not bool(item["no_alternate"])
         item_network = item.get("network", args.network)
-        if not isinstance(item_network, bool):
-            raise ValueError("Manifest network must be true or false.")
+        item_network_approved = item.get("network_approved", args.network_approved)
+        item_policy = item.get("approval_policy", args.approval_policy)
         res = execute_single_task(
             prompt=item["prompt"],
             cwd=item_cwd,
@@ -1191,6 +1666,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
             prefer_wide=bool(item.get("prefer_wide", False)),
             sandbox=item_sandbox,
             network=item_network,
+            network_approved=item_network_approved,
+            approval_policy=item_policy,
             isolation=item_iso,
             timeout=int(item.get("timeout", args.timeout)),
             files_hint=item.get("files"),
@@ -1251,11 +1728,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
         raise ValueError(f"Workdir does not exist: {workdir}")
 
     sandbox = args.sandbox or original.get("sandbox", "workspace-write")
-    network = args.network
-    if network is None:
-        network = sandbox == "workspace-write" and original.get("network", False)
-    if network and sandbox != "workspace-write":
-        raise ValueError("--network requires --sandbox workspace-write.")
+    # Never silently inherit original["network"]=True on resume; network must be explicitly requested + approved.
+    network = bool(args.network) if args.network is not None else False
+    enforce_network_policy(sandbox, network, bool(args.network_approved))
+    policy = validate_approval_policy(
+        args.approval_policy or original.get("approval_policy") or DEFAULT_APPROVAL_POLICY
+    )
     base_sha = original.get("base_sha")
     git_info = inspect_git(workdir)
     codex_bin = get_codex_bin()
@@ -1286,6 +1764,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         effort=effort_used,
         sandbox=sandbox,
         network=network,
+        approval_policy=policy,
         report_path=report_path,
         is_git_repo=git_info["is_git_repo"],
     )
@@ -1300,6 +1779,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     "workdir": str(workdir),
                     "sandbox": sandbox,
                     "network": network,
+                    "approval_policy": policy,
                     "routing": routing,
                     "command": cmd,
                 },
@@ -1309,56 +1789,126 @@ def cmd_resume(args: argparse.Namespace) -> int:
         )
         return 0
 
+    ensure_state_dirs()
     run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "prompt.txt").write_text(worker_prompt, encoding="utf-8")
+    _chmod_safe(run_dir, 0o700)
+    _write_private_text(run_dir / "prompt.txt", worker_prompt)
 
-    rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-        cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout
-    )
-    (run_dir / "events.jsonl").write_text(stdout_text, encoding="utf-8")
-    (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
-    parsed_events = parse_codex_events(stdout_text)
-    report = parse_report_file(
-        report_path,
-        parsed_events["last_agent_text"],
-        stderr_text,
-        rc,
-        event_errors=parsed_events["errors"],
-    )
-    new_session_id = parsed_events["session_id"] or session_id
-    usage = parsed_events["usage"]
+    started_at = utc_now()
+    with locked_state() as state:
+        rec = state["tasks"].get(resume_tid)
+        if rec:
+            rec.update(
+                model=model_used,
+                effort=effort_used,
+                approval_policy=policy,
+                status="running",
+                updated_at=started_at,
+            )
+        else:
+            state["tasks"][resume_tid] = {
+                "task_id": resume_tid,
+                "backend": backend,
+                "model": model_used,
+                "effort": effort_used,
+                "difficulty": routing["effective_difficulty"],
+                "repo_root": git_info["repo_root"],
+                "is_git_repo": git_info["is_git_repo"],
+                "base_sha": base_sha or git_info["head_sha"],
+                "original_cwd": str(workdir),
+                "workdir": str(workdir),
+                "worktree_path": None,
+                "branch": git_info["branch"],
+                "isolation": "inplace",
+                "sandbox": sandbox,
+                "network": network,
+                "approval_policy": policy,
+                "session_id": session_id,
+                "status": "running",
+                "exit_code": None,
+                "created_at": started_at,
+                "updated_at": started_at,
+                "run_dir": str(run_dir.parent),
+            }
 
-    git_truth = collect_git_truth(workdir, base_sha)
-    result = {
-        "task_id": resume_tid,
-        "turn_id": turn_id,
-        "backend": backend,
-        "model_used": model_used,
-        "effort_used": effort_used,
-        "routing": routing,
-        "sandbox": sandbox,
-        "network": network,
-        "workdir": str(workdir),
-        "session_id": new_session_id,
-        "exit_code": rc,
-        "timed_out": timed_out,
-        "usage": usage,
-        "report": report,
-        "git_truth": git_truth,
-        "run_dir": str(run_dir),
-    }
-    (run_dir / "result.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    if task_record:
+    stage = "subprocess"
+    try:
+        rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+            cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout
+        )
+        stage = "persist_logs"
+        _write_private_text(run_dir / "events.jsonl", stdout_text)
+        _write_private_text(run_dir / "stderr.log", stderr_text)
+        stage = "parse_report"
+        parsed_events = parse_codex_events(stdout_text)
+        report = parse_report_file(
+            report_path,
+            parsed_events["last_agent_text"],
+            stderr_text,
+            rc,
+            event_errors=parsed_events["errors"],
+        )
+        new_session_id = parsed_events["session_id"] or session_id
+        usage = parsed_events["usage"]
+
+        stage = "collect_git_truth"
+        git_truth = collect_git_truth(workdir, base_sha)
+        result = {
+            "task_id": resume_tid,
+            "turn_id": turn_id,
+            "backend": backend,
+            "model_used": model_used,
+            "effort_used": effort_used,
+            "routing": routing,
+            "sandbox": sandbox,
+            "network": network,
+            "approval_policy": policy,
+            "workdir": str(workdir),
+            "session_id": new_session_id,
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "usage": usage,
+            "report": report,
+            "git_truth": git_truth,
+            "run_dir": str(run_dir),
+        }
+        stage = "write_result"
+        serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        _write_private_text(run_dir / "result.json", serialized)
+        if args.result_file:
+            _write_private_text(Path(args.result_file).resolve(), serialized)
+
+        # Unconditionally persist effective sandbox, network, approval_policy, and session_id.
+        stage = "finalize_state"
         with locked_state() as state:
             record = state["tasks"].get(resume_tid)
             if record:
-                record.update(model=model_used, effort=effort_used, session_id=new_session_id,
-                              status="timed_out" if timed_out else report["status"],
-                              exit_code=rc, updated_at=utc_now())
-                if args.task_id:
-                    record.update(sandbox=sandbox, network=network)
+                record.update(
+                    model=model_used,
+                    effort=effort_used,
+                    session_id=new_session_id,
+                    sandbox=sandbox,
+                    network=network,
+                    approval_policy=policy,
+                    status="timed_out" if timed_out else report["status"],
+                    exit_code=rc,
+                    updated_at=utc_now(),
+                )
+            prune_state_and_runs(state)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(resume_tid)
+                if rec and rec.get("status") == "running":
+                    rec.update(
+                        status="failed",
+                        exit_code=-1,
+                        failed_stage=stage,
+                        error=str(exc),
+                        cleanable=True,
+                        updated_at=utc_now(),
+                    )
+        raise
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if rc == 0 else 1
 
@@ -1402,6 +1952,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     run_dir = RUNS_DIR / review_id
     review_out = run_dir / "review_output.txt"
 
+    policy = validate_approval_policy(args.approval_policy)
     cmd = [
         codex_bin or "codex",
         "exec",
@@ -1415,7 +1966,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         "-c",
         'sandbox_mode="read-only"',
         "-c",
-        'approval_policy="never"',
+        f'approval_policy="{policy}"',
         "--json",
         "-o",
         str(review_out),
@@ -1438,6 +1989,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                     "dry_run": True,
                     "review_id": review_id,
                     "sandbox": "read-only",
+                    "approval_policy": policy,
                     "backend": backend,
                     "review_model": review_model,
                     "review_effort": review_effort,
@@ -1450,54 +2002,90 @@ def cmd_review(args: argparse.Namespace) -> int:
         )
         return 0
 
+    ensure_state_dirs()
     run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "prompt.txt").write_text(stdin_prompt, encoding="utf-8")
-    rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-        cmd, cwd=workdir, stdin_text=stdin_prompt, timeout=args.timeout
-    )
-    (run_dir / "events.jsonl").write_text(stdout_text, encoding="utf-8")
-    (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
-
-    parsed_events = parse_codex_events(stdout_text)
-    review_text = (
-        review_out.read_text(encoding="utf-8", errors="replace").strip()
-        if review_out.exists()
-        else (parsed_events["last_agent_text"] or "\n".join(stderr_text.splitlines()[-20:]))
-    )
-    usage = parsed_events["usage"]
-    session_id = parsed_events["session_id"]
-
-    payload = {
-        "review_id": review_id,
-        "task_id": args.task_id,
-        "backend": backend,
-        "review_model": review_model,
-        "review_effort": review_effort,
-        "workdir": str(workdir),
-        "session_id": session_id,
-        "exit_code": rc,
-        "timed_out": timed_out,
-        "usage": usage,
-        "review_summary": review_text[:3000],
-        "git_truth": git_truth,
+    _chmod_safe(run_dir, 0o700)
+    _write_private_text(run_dir / "prompt.txt", stdin_prompt)
+    started_at = utc_now()
+    review_record = {
+        "task_id": review_id, "backend": backend, "model": review_model, "effort": review_effort,
+        "difficulty": "hard", "repo_root": str(workdir) if git_truth.get("is_git") else None,
+        "is_git_repo": bool(git_truth.get("is_git")), "base_sha": base_sha, "original_cwd": str(workdir),
+        "workdir": str(workdir), "worktree_path": None, "branch": None, "isolation": "inplace",
+        "sandbox": "read-only", "network": False, "approval_policy": policy, "session_id": None,
+        "status": "running", "exit_code": None, "created_at": started_at, "updated_at": started_at,
         "run_dir": str(run_dir),
     }
-    now = utc_now()
-    status = "timed_out" if timed_out else ("completed" if rc == 0 else "failed")
-    payload["sandbox"] = "read-only"
-    payload["report"] = {"status": status, "summary": review_text[:2000], "files_modified": [],
-                         "commands_run": [], "verification_passed": rc == 0, "risks_or_followups": [],
-                         "notes_for_orchestrator": ""}
-    (run_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     with locked_state() as state:
-        state["tasks"][review_id] = {
-            "task_id": review_id, "backend": backend, "model": review_model, "effort": review_effort,
-            "difficulty": "hard", "repo_root": str(workdir) if git_truth.get("is_git") else None,
-            "is_git_repo": bool(git_truth.get("is_git")), "base_sha": base_sha, "original_cwd": str(workdir),
-            "workdir": str(workdir), "worktree_path": None, "branch": None, "isolation": "inplace",
-            "sandbox": "read-only", "network": False, "session_id": session_id, "status": status,
-            "exit_code": rc, "created_at": now, "updated_at": now, "run_dir": str(run_dir),
+        state["tasks"][review_id] = review_record
+
+    stage = "subprocess"
+    try:
+        rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
+            cmd, cwd=workdir, stdin_text=stdin_prompt, timeout=args.timeout
+        )
+        stage = "persist_logs"
+        _write_private_text(run_dir / "events.jsonl", stdout_text)
+        _write_private_text(run_dir / "stderr.log", stderr_text)
+
+        stage = "parse_report"
+        parsed_events = parse_codex_events(stdout_text)
+        review_text = (
+            review_out.read_text(encoding="utf-8", errors="replace").strip()
+            if review_out.exists()
+            else (parsed_events["last_agent_text"] or "\n".join(stderr_text.splitlines()[-20:]))
+        )
+        usage = parsed_events["usage"]
+        session_id = parsed_events["session_id"]
+
+        payload = {
+            "review_id": review_id,
+            "task_id": args.task_id,
+            "backend": backend,
+            "approval_policy": policy,
+            "review_model": review_model,
+            "review_effort": review_effort,
+            "workdir": str(workdir),
+            "session_id": session_id,
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "usage": usage,
+            "review_summary": review_text[:3000],
+            "git_truth": git_truth,
+            "run_dir": str(run_dir),
         }
+        now = utc_now()
+        status = "timed_out" if timed_out else ("completed" if rc == 0 else "failed")
+        payload["sandbox"] = "read-only"
+        payload["report"] = {"status": status, "summary": review_text[:2000], "files_modified": [],
+                             "commands_run": [], "verification_passed": rc == 0 and bool(review_text),
+                             "risks_or_followups": [], "notes_for_orchestrator": ""}
+        stage = "write_result"
+        _write_private_text(run_dir / "result.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        stage = "finalize_state"
+        with locked_state() as state:
+            state["tasks"][review_id] = {
+                **review_record,
+                "session_id": session_id,
+                "status": status,
+                "exit_code": rc,
+                "updated_at": now,
+            }
+            prune_state_and_runs(state)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(review_id)
+                if rec and rec.get("status") == "running":
+                    rec.update(
+                        status="failed",
+                        exit_code=-1,
+                        failed_stage=stage,
+                        error=str(exc),
+                        cleanable=True,
+                        updated_at=utc_now(),
+                    )
+        raise
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if rc == 0 else 1
 
@@ -1560,12 +2148,28 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         delete_branch=args.delete_branch,
         force=args.force,
     )
+    next_status = (
+        "partial_cleaned"
+        if details.get("branch_delete_requested") and not details.get("branch_deleted")
+        else "cleaned"
+    )
     with locked_state() as state:
         if args.task_id in state["tasks"]:
-            state["tasks"][args.task_id]["status"] = "cleaned"
+            state["tasks"][args.task_id]["status"] = next_status
             state["tasks"][args.task_id]["updated_at"] = utc_now()
 
-    print(json.dumps({"task_id": args.task_id, **details}, ensure_ascii=False, indent=2))
+    print(json.dumps({"task_id": args.task_id, "status": next_status, **details}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    with locked_state() as state:
+        stats = prune_state_and_runs(
+            state,
+            max_tasks=args.max_tasks,
+            retention_days=args.retention_days,
+        )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1592,11 +2196,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--alternate", dest="alternate", action="store_true", default=None, help="Enable alternation across flagship/wide_fast on medium.")
     p_run.add_argument("--no-alternate", dest="alternate", action="store_false", help="Disable alternation on medium.")
     p_run.add_argument("--sandbox", choices=VALID_SANDBOXES, default="workspace-write")
-    p_run.add_argument("--network", action="store_true", help="Enable sandbox_workspace_write.network_access=true while preserving filesystem sandbox outside workdir.")
+    p_run.add_argument("--network", action="store_true", help="Enable sandbox_workspace_write.network_access=true (requires --network-approved).")
+    p_run.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
+    p_run.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY, help="Codex CLI approval_policy override (default: on-failure).")
     p_run.add_argument("--isolation", choices=VALID_ISOLATIONS, default="auto")
     p_run.add_argument("--timeout", type=int, default=600)
     p_run.add_argument("--files", nargs="*", default=None, help="Optional target file hints.")
     p_run.add_argument("--task-id", default=None)
+    p_run.add_argument("--result-file", default=None, help="Optional file path to also write the full structured JSON result.")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_batch = sub.add_parser("batch", help="Dispatch parallel independent tasks from a JSON manifest.")
@@ -1604,7 +2211,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--manifest", required=True, help="Path to JSON list or {tasks:[...]} file.")
     p_batch.add_argument("--cwd", default=None, help="Default cwd when task item omits cwd.")
     p_batch.add_argument("--quality", choices=VALID_QUALITIES, default="smart")
-    p_batch.add_argument("--network", action="store_true", help="Default network_access=true for batch tasks (overridable per item).")
+    p_batch.add_argument("--network", action="store_true", help="Default network_access=true for batch tasks (requires --network-approved).")
+    p_batch.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever batch tasks request network access.")
+    p_batch.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY)
     p_batch.add_argument("--max-concurrency", type=int, default=3)
     p_batch.add_argument("--timeout", type=int, default=600)
     p_batch.add_argument("--dry-run", action="store_true")
@@ -1623,9 +2232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--alternate", dest="alternate", action="store_true", default=None)
     p_res.add_argument("--no-alternate", dest="alternate", action="store_false")
     p_res.add_argument("--sandbox", choices=VALID_SANDBOXES, default=None)
-    p_res.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access on resume.")
+    p_res.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access on resume (requires --network-approved).")
     p_res.add_argument("--no-network", dest="network", action="store_false", help="Disable workspace-write network access on resume.")
+    p_res.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
+    p_res.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=None)
     p_res.add_argument("--timeout", type=int, default=600)
+    p_res.add_argument("--result-file", default=None)
     p_res.add_argument("--dry-run", action="store_true")
 
     p_rev = sub.add_parser("review", help="Run non-interactive read-only Codex code review.")
@@ -1635,6 +2247,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--quality", choices=VALID_QUALITIES, default="smart")
     p_rev.add_argument("--model", type=validate_model, default=None)
     p_rev.add_argument("--effort", choices=VALID_EFFORTS, default=None)
+    p_rev.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY)
     p_rev.add_argument("--base", default=None, help="Base Git branch or SHA.")
     p_rev.add_argument("--uncommitted", action="store_true")
     p_rev.add_argument("--prompt", default=None)
@@ -1648,6 +2261,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cln.add_argument("--task-id", required=True)
     p_cln.add_argument("--delete-branch", action="store_true")
     p_cln.add_argument("--force", action="store_true")
+
+    p_prn = sub.add_parser("prune", help="Prune old terminal/cleaned task records and run logs.")
+    p_prn.add_argument("--max-tasks", type=int, default=None)
+    p_prn.add_argument("--retention-days", type=int, default=None)
 
     return parser
 
@@ -1663,6 +2280,7 @@ def main() -> int:
         "review": cmd_review,
         "status": cmd_status,
         "cleanup": cmd_cleanup,
+        "prune": cmd_prune,
     }
     try:
         return handlers[args.subcommand](args)

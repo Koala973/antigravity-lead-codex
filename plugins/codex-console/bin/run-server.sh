@@ -20,7 +20,6 @@ find_node22() {
     "$HOME/.asdf/shims/node"
   )
 
-  # Check nvm / fnm installed v22+ versions (newest first)
   if [[ -d "$HOME/.nvm/versions/node" ]]; then
     while IFS= read -r p; do
       candidates+=("$p")
@@ -36,17 +35,26 @@ find_node22() {
   for bin in "${candidates[@]}"; do
     [[ -n "$bin" && -x "$bin" ]] || continue
     if "$bin" --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1; then
-      printf '%s\n' "$bin"
+      printf '%s\t%s\n' "$bin" ""
+      return 0
+    fi
+    if "$bin" --no-warnings --experimental-sqlite -e "require('node:sqlite')" >/dev/null 2>&1; then
+      printf '%s\t%s\n' "$bin" "--experimental-sqlite"
       return 0
     fi
   done
   return 1
 }
 
-NODE_BIN="$(find_node22 || true)"
-if [[ -z "$NODE_BIN" ]]; then
+FOUND="$(find_node22 || true)"
+if [[ -z "$FOUND" ]]; then
   echo "[codex-console] Error: Node.js >= 22.5 with built-in node:sqlite is required. Install Node 22+ or set CODEX_CONSOLE_NODE_BIN." >&2
   exit 1
 fi
 
+NODE_BIN="${FOUND%%$'\t'*}"
+SQLITE_FLAG="${FOUND#*$'\t'}"
+if [[ -n "$SQLITE_FLAG" ]]; then
+  exec "$NODE_BIN" --no-warnings "$SQLITE_FLAG" "$PLUGIN_ROOT/server/index.mjs" "$@"
+fi
 exec "$NODE_BIN" --no-warnings "$PLUGIN_ROOT/server/index.mjs" "$@"

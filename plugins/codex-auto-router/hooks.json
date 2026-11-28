@@ -1,13 +1,13 @@
 {
   "allow-multi-agent-dispatch": {
-    "enabled": false,
+    "enabled": true,
     "PreToolUse": [
       {
         "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/allow_dispatch.py",
+            "command": "node \"${PLUGIN_ROOT}/hooks/run_hook.mjs\"",
             "timeout": 5
           }
         ]

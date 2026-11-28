@@ -12,7 +12,7 @@
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.0-7c3aed.svg" alt="Release v2.0.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"/></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20(WSL2)-lightgrey.svg" alt="Platform"/>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="Platform"/>
   <img src="https://img.shields.io/badge/node-%3E%3D22.5-339933.svg" alt="Node 22.5+"/>
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB.svg" alt="Python 3.10+"/>
 </p>
@@ -104,9 +104,9 @@ flowchart LR
 
 | 组件 | 最低要求 | 说明 |
 | :--- | :--- | :--- |
-| **操作系统** | macOS / Linux（含 WSL2） | 已在 macOS 与 Ubuntu CI 实测；原生 Windows 列入 Roadmap |
+| **操作系统** | macOS / Linux（含 WSL2）/ Windows | Windows 安装和体检使用 PowerShell，不需要 Bash |
 | **Google Antigravity** | 支持 MCP Apps 插件版本 | 用于挂载侧栏 `Codex Console` 与脑手规则 |
-| **Node.js** | `>= 22.5` | 使用内置 `node:sqlite`，零原生 C++ 编译依赖；`bin/run-server.sh` 自动探测 nvm/fnm/Volta/Homebrew |
+| **Node.js** | `>= 22.5` | MCP 通过 `node` 运行 `bin/boot.mjs`；Node 22.5–22.12 自动添加 SQLite 实验标志 |
 | **Codex CLI** | 推荐 `>= 0.170` | 需支持 `codex exec fork --ephemeral` 与 `codex queue` |
 | **Python + Git** | Python `>= 3.10` + Git | 仅 `multi-agent-dispatch` Worktree 调度需要（纯标准库，零 pip 依赖）；`--console-only` 模式可不装 |
 
@@ -115,6 +115,8 @@ flowchart LR
 ## 安装
 
 ### 方式一：一键在线安装脚本（推荐）
+
+原生 Windows：在仓库根目录运行 `.\scripts\install.ps1 --all`（仅安装控制台改用 `--console-only`），然后运行 `.\scripts\doctor.ps1`。若调度器找不到 Codex，将 `CODEX_BIN` 指向原生 `codex.exe`，不要指向 npm 的 `.cmd` 包装脚本。
 
 在终端中执行（默认安装全家桶：`codex-console` + `codex-auto-router` + `multi-agent-dispatch`）：
 
@@ -184,7 +186,7 @@ antigravity-lead-codex/
 │   └── ISSUE_TEMPLATE/                # Bug Report / Feature Request 与 PR 模板
 ├── plugins/
 │   ├── codex-console/                 # Antigravity 侧栏 MCP App 控制台插件
-│   │   ├── bin/run-server.sh          # 跨环境 Node 22+ 自动探测启动器（无硬编码路径）
+│   │   ├── bin/boot.mjs               # 跨平台 MCP 启动入口
 │   │   ├── server/                    # MCP Server、只读 Codex 聚合层、Console SQLite、命令执行器
 │   │   ├── ui/                        # 控制台前端源码（@modelcontextprotocol/ext-apps）
 │   │   ├── dist/app.html              # Vite 单文件构建产物（零外部请求，完全符合 CSP）

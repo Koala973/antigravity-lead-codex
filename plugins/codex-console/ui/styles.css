@@ -1638,6 +1638,33 @@ details.trace-row summary:hover { background: var(--bg-hover); }
 
 .toast.error { background: var(--red); color: #fff; }
 
+.text-btn.danger { color: var(--red); }
+.text-btn.danger:hover { background: rgba(220, 38, 38, 0.1); }
+.schema-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  background: rgba(217, 119, 6, 0.12);
+  border-bottom: 1px solid rgba(217, 119, 6, 0.35);
+  color: var(--amber);
+  font-size: var(--fs-sm);
+  flex-shrink: 0;
+}
+.schema-banner-text { overflow-wrap: anywhere; }
+.settings-warn {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.1);
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  color: var(--amber);
+  font-size: var(--fs-sm);
+}
+.op-card.stopped, .op-card.interrupted { border-color: rgba(217, 119, 6, 0.35); }
+.op-card.timed_out { border-color: rgba(220, 38, 38, 0.4); }
+
 /* Settings use the same surfaces and spacing as the task pane. */
 .settings-scroll { flex: 1; min-width: 0; overflow-y: auto; }
 .settings-content {

@@ -12,6 +12,8 @@ const DEFAULT_CLIENT_VERSION = JSON.parse(
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CACHE_TTL_MS = 60_000;
+const ROLLOUT_CACHE_TTL_MS = 15_000;
+const rolloutCache = new Map();
 
 function formatWindowMeta(windowMins) {
   const mins = Number(windowMins || 0);
@@ -57,10 +59,8 @@ function normalizeRateLimitsPayload(rl, extra = {}) {
   if (s) windows.push(s);
   if (!windows.length) return null;
 
-  // Sort shortest window first (e.g. 5h before 7d) for display inside popover
   windows.sort((a, b) => (a.windowMinutes || 999999) - (b.windowMinutes || 999999));
 
-  // Bottleneck = minimum remaining percent across available windows (5h vs weekly)
   const bottleneck = windows.reduce(
     (min, cur) => (cur.remainingPercent < min.remainingPercent ? cur : min),
     windows[0]
@@ -142,8 +142,34 @@ function readTailLines(filePath, maxBytes = 128 * 1024) {
   }
 }
 
-export function readQuotaFromRollouts(codexHome = CODEX_HOME) {
+export function clearRolloutQuotaCache() {
+  rolloutCache.clear();
+}
+
+export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = false } = {}) {
   const sessionsDir = path.join(codexHome, 'sessions');
+  const now = Date.now();
+  let dirMtimeMs = 0;
+  try {
+    dirMtimeMs = fs.statSync(sessionsDir).mtimeMs;
+  } catch {
+    dirMtimeMs = 0;
+  }
+
+  const cached = rolloutCache.get(sessionsDir);
+  if (!bypassCache && cached && now - cached.cachedAtMs < ROLLOUT_CACHE_TTL_MS && cached.dirMtimeMs === dirMtimeMs) {
+    // Also verify the source rollout file itself has not changed
+    if (!cached.sourceFile) return cached.value;
+    try {
+      const st = fs.statSync(cached.sourceFile);
+      if (st.mtimeMs === cached.sourceMtimeMs && st.size === cached.sourceSize) {
+        return cached.value;
+      }
+    } catch {
+      // source file removed; rescan
+    }
+  }
+
   const rollouts = collectRecentRollouts(sessionsDir, 10);
   for (const file of rollouts) {
     const lines = readTailLines(file.path);
@@ -159,13 +185,25 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME) {
           source: 'rollout',
           updatedAtMs: Number.isNaN(tsMs) ? file.mtimeMs : tsMs,
         });
-        if (normalized) return normalized;
+        if (normalized) {
+          let sourceSize = 0;
+          try { sourceSize = fs.statSync(file.path).size; } catch { /* ignore */ }
+          rolloutCache.set(sessionsDir, {
+            cachedAtMs: now,
+            dirMtimeMs,
+            sourceFile: file.path,
+            sourceMtimeMs: file.mtimeMs,
+            sourceSize,
+            value: normalized,
+          });
+          return normalized;
+        }
       } catch {
         // ignore malformed line
       }
     }
   }
-  return {
+  const empty = {
     available: false,
     source: 'none',
     planType: null,
@@ -173,8 +211,17 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME) {
     windows: [],
     credits: null,
     resetCreditsAvailable: 0,
-    updatedAtMs: Date.now(),
+    updatedAtMs: now,
   };
+  rolloutCache.set(sessionsDir, {
+    cachedAtMs: now,
+    dirMtimeMs,
+    sourceFile: null,
+    sourceMtimeMs: 0,
+    sourceSize: 0,
+    value: empty,
+  });
+  return empty;
 }
 
 export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientVersion = DEFAULT_CLIENT_VERSION) {
@@ -195,9 +242,15 @@ export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientV
 
     let child;
     try {
-      child = spawn(codexBin, ['app-server', '--stdio'], {
+      const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(codexBin);
+      if (isWinBatch) return resolve(null);
+      const nodeEntry = process.platform === 'win32' && /\.mjs$/i.test(codexBin);
+      const spawnBin = nodeEntry ? process.execPath : codexBin;
+      const spawnArgs = [...(nodeEntry ? [codexBin] : []), 'app-server', '--stdio'];
+      child = spawn(spawnBin, spawnArgs, {
         env,
         stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
       });
     } catch {
       return resolve(null);
@@ -273,10 +326,6 @@ export class QuotaTracker {
     this.inFlight = null;
   }
 
-  /**
-   * Non-blocking snapshot for fast UI polling: returns live cache if fresh,
-   * otherwise returns rollout fallback immediately and refreshes live in background.
-   */
   getFastQuota() {
     const now = Date.now();
     if (this.cachedLive && now - this.cachedLive.updatedAtMs < CACHE_TTL_MS) {
@@ -298,7 +347,7 @@ export class QuotaTracker {
           this.cachedLive = res;
           return res;
         }
-        return this.cachedLive || readQuotaFromRollouts(this.codexHome);
+        return this.cachedLive || readQuotaFromRollouts(this.codexHome, { bypassCache: true });
       })
       .finally(() => {
         this.inFlight = null;

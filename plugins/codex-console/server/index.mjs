@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { ConsoleDB } from './console-db.mjs';
+import { ConsoleDB, redactSensitiveText } from './console-db.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { CodexRunner, DIAGNOSE_BLOCKER_PROMPT, buildExecEnv } from './runner.mjs';
 import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
@@ -96,19 +96,16 @@ function guarded(handler) {
     try {
       return await handler(args);
     } catch (err) {
-      return fail(err.message || String(err));
+      return fail(redactSensitiveText(err.message || String(err)));
     }
   };
 }
 
 function resolveTask(threadId) {
-  const { tasks } = store.getSnapshot({ limit: 250, threadId });
-  const exact = tasks.find(t => t.id === threadId);
-  if (exact) return exact;
-  const matches = tasks.filter(t => t.id.startsWith(threadId));
-  if (matches.length === 1) return matches[0];
-  if (matches.length > 1) throw new Error('多个 Codex 会话使用此前缀，请提供完整会话 ID');
-  throw new Error(`未找到 Codex 会话 ${threadId}`);
+  const res = store.resolveThread(threadId);
+  if (res.ambiguous) throw new Error('多个 Codex 会话使用此前缀，请提供完整会话 ID');
+  if (!res.task) throw new Error(`未找到 Codex 会话 ${threadId}`);
+  return res.task;
 }
 
 function ensureSession(task) {
@@ -298,10 +295,12 @@ server.registerTool(
       message: z.string().min(1).describe('要发送的消息或执行指令'),
       mode: z.enum(['queue', 'resume', 'dispatch_resume', 'readonly']).optional().describe('默认 queue'),
       allowDuplicate: z.boolean().optional().describe('是否允许 60 秒内重复投递同一条消息'),
+      network: z.boolean().optional().describe('仅 dispatch_resume 可用：是否开启联网（须同步传 networkApproved: true）'),
+      networkApproved: z.boolean().optional().describe('联网操作显式确认开关'),
     },
     _meta: BOTH_META,
   },
-  guarded(async ({ threadId, message, mode = 'queue', allowDuplicate = false }) => {
+  guarded(async ({ threadId, message, mode = 'queue', allowDuplicate = false, network = false, networkApproved = false }) => {
     const match = resolveTask(threadId);
     ensureSession(match);
 
@@ -312,6 +311,8 @@ server.registerTool(
       cwd: match.cwd,
       allowDuplicate,
       taskId: match.dispatchTask?.taskId || null,
+      network,
+      networkApproved,
     });
     return ok(
       `消息操作已提交（模式: ${mode}，状态: ${op.status}，操作ID: ${op.id}）${op.errorText ? `\n说明: ${op.errorText}` : ''}`,
@@ -334,7 +335,9 @@ server.registerTool(
       difficulty: z.enum(['auto', 'low', 'medium', 'hard', 'extreme']).optional(),
       quality: z.enum(['smart', 'max', 'balanced']).optional(),
       isolation: z.enum(['worktree', 'inplace', 'auto']).optional(),
-      network: z.boolean().optional().describe('是否开启 workspace-write 联网权限（--network，仅在用户确认联网/外部CLI任务后设为 true）'),
+      network: z.boolean().optional().describe('是否开启 workspace-write 联网权限（--network，仅在用户确认后设为 true 并同步传 networkApproved: true）'),
+      networkApproved: z.boolean().optional().describe('联网任务显式二次确认标志，与 network: true 配对使用'),
+      approvalPolicy: z.enum(['on-request', 'on-failure', 'never']).optional().describe('Codex CLI 审批策略，默认 on-failure'),
       changeKey: z.string().optional().describe('可选 OpenSpec Change / Goal 标识，用于跨会话绑定'),
       goalTitle: z.string().optional().describe('可选 Goal 标题'),
     },
@@ -343,8 +346,31 @@ server.registerTool(
   guarded(async (args) => {
     const op = runner.spawnWorker(args);
     return ok(
-      `已启动受管 Codex 子代理任务（操作ID: ${op.id}，目录: ${args.cwd}，策略: ${args.quality || 'smart'}/${args.difficulty || 'auto'}/${args.isolation || 'worktree'}${args.network ? '/network' : ''}）。`,
+      `已启动受管 Codex 子代理任务（操作ID: ${op.id}，目录: ${args.cwd}，策略: ${args.quality || 'smart'}/${args.difficulty || 'auto'}/${args.isolation || 'worktree'}/${args.approvalPolicy || 'on-failure'}${args.network ? '/network' : ''}）。`,
       { op }
+    );
+  })
+);
+
+// 6b. Model + App: stop a running managed console operation
+server.registerTool(
+  'console_stop_op',
+  {
+    title: '停止后台操作',
+    description: '终止正在运行的只读诊断、同步续跑或受管子代理进程组，并将其状态标记为 stopped。',
+    inputSchema: {
+      opId: z.string().min(3).describe('要停止的后台操作 ID'),
+      reason: z.string().optional().describe('可选中止说明'),
+    },
+    _meta: BOTH_META,
+  },
+  guarded(async ({ opId, reason }) => {
+    const res = runner.stopOp(opId, reason || '已手动中止');
+    return ok(
+      res.alreadyFinished
+        ? `操作 ${opId} 已处于终态（${res.op.status}），无需停止。`
+        : `已停止后台操作 ${opId}。`,
+      res
     );
   })
 );
@@ -364,7 +390,7 @@ server.registerTool(
       threadId: z.string().optional().describe('绑定的 Codex thread_id'),
       taskId: z.string().optional().describe('绑定的 dispatch task_id'),
       ownerRole: z.enum(['codex', 'antigravity', 'shared']).optional().describe('责任归属'),
-      status: z.enum(['active', 'blocked', 'reviewing', 'completed', 'archived']).optional(),
+      status: z.enum(['active', 'blocked', 'reviewing', 'completed', 'archived', 'unknown', 'parse_error']).optional(),
       repoPath: z.string().optional(),
       branch: z.string().optional(),
       notes: z.string().optional(),
@@ -527,6 +553,29 @@ server.registerTool(
     return ok('git inspect ok', { git });
   })
 );
+
+let shuttingDown = false;
+function gracefulShutdown(signalName) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    runner.shutdownAll(`MCP 服务收到 ${signalName} 信号，托管子进程已终止`);
+  } finally {
+    consoleDb.close();
+  }
+}
+
+process.on('SIGINT', () => {
+  gracefulShutdown('SIGINT');
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  gracefulShutdown('SIGTERM');
+  process.exit(0);
+});
+process.on('exit', () => {
+  gracefulShutdown('exit');
+});
 
 async function main() {
   const transport = new StdioServerTransport();
