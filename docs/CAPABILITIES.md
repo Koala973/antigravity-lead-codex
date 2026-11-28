@@ -1,88 +1,130 @@
-# Codex CLI ("Hand") Capabilities, Extension Guide & Confirmation Gates
+# Capabilities and Safety Contract
 
-`Antigravity-Lead-Codex` treats **Google Antigravity** as the **Brain** (planning, alignment, audits, guardrails) and **OpenAI Codex CLI (`codex exec`)** as the **Hand** (autonomous execution).
+Antigravity-Lead-Codex gives Google Antigravity a visual console for local Codex CLI/Desktop threads and managed `codex exec` worktrees. The Core console works alone; `multi-agent-dispatch`, `codex-auto-router`, and CU Bridge add managed execution, routing policy, and local UI verification.
 
-A common misconception is that `codex exec` can only edit code files. In practice, modern Codex CLI (`>= 0.170`) is a general-purpose local agent runtime that natively supports **MCP servers, official plugins/connectors, local skills, built-in web search, image generation, and fine-grained sandbox policies**.
+## 1. Core and optional capabilities
 
----
+### Core: `plugins/codex-console`
 
-## 1. Empirical Capability Matrix (`codex exec`)
+- Aggregate Codex CLI, Desktop, subagent, goal, queue, and managed-dispatch state without writing to Codex databases.
+- Show locale-aware progress, recent messages, reasoning, commands, tool calls, web-search items, file changes, and subagent relationships.
+- Display the tighter remaining quota window, with live `codex app-server` refresh and a local rollout-cache fallback when live quota is unavailable.
+- Pin, hide, or rename threads locally; persist settings and collaboration bindings in `console.sqlite`.
+- Inspect registered Git workspaces, expand redacted inline diffs, select review material, and use **Send Review to Chat** when the host exposes `app.sendMessage()`.
+- Start ephemeral read-only questions/diagnoses; send through `codex queue --resume`, `codex exec resume`, or `dispatch.py resume`; stop owned background operations.
+- For managed tasks, read `events.jsonl` incrementally with a cursor, start read-only review, stop task processes, clean eligible worktrees, and export a redacted diagnostics bundle.
+- Open registered workspace files through Antigravity's file-view bridge.
 
-| Capability Layer | Works in Default `dispatch.py` (`workspace-write`, offline)? | Works with `dispatch.py --network`? | How to Enable / Notes |
-| :--- | :--- | :--- | :--- |
-| **Multi-file coding, refactoring, tests, local scripts** | Yes (isolated Git worktree) | Yes | Out of the box (`--quality smart`). |
-| **Local Office & PDF processing** (`DOCX`, `XLSX`, `PPTX`, `PDF`) | Yes | Yes | Built-in Codex runtime plugins (`documents`, `spreadsheets`, `presentations`, `pdf`) & local `~/.codex/skills/`. |
-| **Web search (`web__run`) & image generation (`image_gen`)** | Yes | Yes | Exposed natively inside `codex exec` (requires active ChatGPT/OpenAI account). |
-| **Outbound HTTPS, `npm`/`pip`, `gh`, SaaS & Keychain-backed CLIs** | No (blocked by default offline sandbox) | **Yes** (`sandbox_workspace_write.network_access=true`) | Pass `--network`. **Filesystem isolation outside the workdir remains enforced** (writes outside workdir are still denied—never requires `danger-full-access`). |
-| **Headless browser automation & E2E testing** | **Yes** (via standard MCP) | **Yes** | Register standard MCP in Codex: `codex mcp add chrome-devtools -- npx -y chrome-devtools-mcp@latest --headless --isolated` (or `@playwright/mcp`). Standard MCP servers run outside the shell sandbox. |
-| **Cloud SaaS connectors** (GitHub, Figma, Gmail, Linear, Slack, Drive, etc.) | Depends on account OAuth | Yes | Install via `codex plugin list` / `codex plugin add <name>` or mount custom stdio/HTTP MCP servers via `codex mcp add`. |
-| **Live already-logged-in Chrome window** | No (conflict / interactive consent) | Only via dedicated CDP port | OpenAI's bundled `cua_repl` requires the Codex Desktop Electron IPC pipe and fails in headless `codex exec` (`The browser access host is unavailable`). Use Antigravity's Chrome MCP, Codex Desktop, or launch Chrome with `--remote-debugging-port=9222` and mount `chrome-devtools-mcp --browserUrl http://127.0.0.1:9222`. |
-| **macOS Desktop GUI control (`computer-use` / `cua_repl`)** | No | No | Requires interactive **Codex Desktop** app IPC; do not route through headless `dispatch.py`. |
+### Optional add-ons
 
----
+| Add-on | Capabilities added |
+| --- | --- |
+| `skills/multi-agent-dispatch` | Codex-only `run`, `batch`, `resume`, `review`, `status`, `health`, `cleanup`, `prune`, and `cu-recover`; worktree/inplace isolation; smart/max/balanced model routing; structured JSON reports; bounded execution and retention. |
+| `plugins/codex-auto-router` | Four collaboration approval gates and an enabled fail-safe `PreToolUse` hook for dispatcher and worker-branch commands. |
+| CU Bridge | Host/Worker-separated local browser/desktop verification bound to a managed worktree and exact Git `HEAD`, sensitive-step handoff, typed evidence provenance, and at most two authorized repair rounds. |
 
-## 2. Making the "Hand" More Versatile (Extension Recipes)
+## 2. Complete MCP tool inventory
 
-### A. Give Codex CLI Headless Browser Control (Chrome DevTools / Playwright MCP)
+Visibility below reflects the registered `_meta.ui.visibility` values. **Model + App** means `['model', 'app']`; **App** means `['app']`. The CU Host tools have no explicit visibility override but are registered only on the Console MCP server. CU Worker tools belong to a different stdio MCP server and are not registered on that Console server.
 
-```bash
-# 1. Headless isolated Chrome (recommended for E2E verification, scraping, DOM audits)
-codex mcp add chrome-devtools -- npx -y chrome-devtools-mcp@latest --headless --isolated
+### Console MCP server: orchestration and UI entry point
 
-# 2. Optional: Playwright MCP
-codex mcp add playwright -- npx -y @playwright/mcp@latest
+| Tool | Visibility | Purpose and principal inputs |
+| --- | --- | --- |
+| `open_codex_console` | UI entry point; no explicit visibility override | Open `aux_pane`/`global` UI and return a snapshot summary. Optional `tab` (`tasks`, `subagents`, `collab`, `settings`), `threadId`, `query`. |
+| `list_codex_tasks` | Model + App | Search/filter tasks with `query`, `project`, `status`, `onlyExec`, `includeSubagents`, and `limit` (1–200). |
+| `get_codex_task_detail` | Model + App | Read one thread's goal, history, queue, operations, bindings, progress, and Git inspection using `threadId`. |
+| `ask_codex_readonly` | Model + App | Start an ephemeral read-only question or blocker diagnosis using `threadId`, optional `prompt`, and `preset` (`diagnose_blocker` or `custom`). |
+| `send_codex_message` | Model + App | Send `message` to `threadId` in `queue`, `resume`, `dispatch_resume`, or `readonly` mode. Supports `allowDuplicate`; network on dispatch resume requires `network` plus `networkApproved`. |
+| `spawn_codex_worker` | Model + App | Start `dispatch.py run` with `cwd`, `prompt`, optional `model`, `taskId`, `difficulty`, `quality`, `isolation`, `changeKey`, and `goalTitle`. `network` requires `networkApproved`; `approvalPolicy` accepts `on-request`, `on-failure`, or `never`. |
+| `console_stop_op` | Model + App | Stop the process group owned by background `opId`, with optional `reason`. |
+| `manage_collab_binding` | Model + App | `list`, `upsert`, `delete`, or `log_message` for Change/Goal-to-thread/task bindings. Inputs include `id`, `changeKey`, `goalTitle`, `threadId`, `taskId`, `ownerRole`, `status`, `repoPath`, `branch`, `notes`, `messageContent`, and `author` as required by the action. |
+| `console_ui_prefs` | Model + App | `get`, `save`, or `reset` preferences: `locale`, `uiStyle`, `catEnabled`, `catLinkTaskStatus`, `progressCardEnabled`, and `traceDisplayMode`. |
 
-# 3. Verify registration
-codex mcp list
-```
+### Console MCP server: app-only polling and local state
 
-> **Tip (Sharing a logged-in Chrome browser)**: Avoid `--autoConnect` simultaneously in both Antigravity and headless `codex exec`—Chrome prompts for interactive approval and single-client conflicts can stall headless workers. If you want Codex to inspect a live Chrome profile, launch a dedicated debug Chrome instance (`--remote-debugging-port=9222`) and mount `--browserUrl http://127.0.0.1:9222`.
+| Tool | Visibility | Purpose and principal inputs |
+| --- | --- | --- |
+| `console_snapshot` | App | Return tasks, managed agents, bindings, recent operations, health, quota, preferences, Codex environment, and runtime state. Optional `limit` is 10–250. |
+| `console_refresh_quota` | App | Refresh live Codex quota windows and reset metadata. |
+| `console_toggle_pin` | App | Update `threadId` with optional `pinned`, `hidden`, and `customTitle`. |
+| `console_get_op` | App | Poll one background operation by `opId`. |
+| `console_git_inspect` | App | Inspect a registered workspace by full `threadId` or matching `cwd`; include redacted inline patches. Optional `maxFiles` is 1–200 and `maxPatchBytes` is 1–131072. |
 
-### B. Add Official Plugins & SaaS Connectors
+### Console MCP server: six managed action tools
 
-```bash
-# Browse available local + remote curated plugins
-codex plugin list
+All six are **App-only** and operate on a full registered thread/task ID unless noted.
 
-# Install a plugin (e.g., GitHub, Linear, Slack, Google Drive, Figma, Gmail)
-codex plugin add <plugin-name>
-```
+| Tool | Purpose |
+| --- | --- |
+| `console_diff` | Return bounded, redacted per-file patches for the registered managed workspace; accepts `threadId`, optional `maxFiles`, and `maxPatchBytes`. |
+| `console_stop` | Stop Console-owned operations matching the selected `threadId`/linked dispatch task. It does not claim ownership of an unrelated process. |
+| `console_clean_worktree` | Remove an eligible managed worktree and its `agy-worker/<task-id>` branch after path, branch, active-operation, dirty/ignored-file, and merge checks. `confirmUnmerged: true` is required for an unmerged branch. |
+| `console_review` | Start `dispatch.py review --approval-policy never` for the registered workspace and return its background operation. |
+| `console_events` | Read a cursor-delimited page from the managed run's `events.jsonl`; accepts `threadId` and optional `cursor` (`offset`, `stamp`, `skipping`), and returns reset/has-more metadata. |
+| `console_diagnostics` | Return a redacted JSON diagnostics bundle containing platform/Node/Codex versions, schema health flags, recent failure summaries, UI preferences, and concurrency configuration. No arguments. |
 
-### C. Add Any Custom CLI or Local Skill
+### CU Bridge Host tools (Console MCP server only)
 
-- **CLI tools**: Any local CLI (cloud CLIs, database CLIs, SaaS CLIs) works inside `dispatch.py run --network` while still preventing filesystem writes outside the target workspace.
-- **Custom MCP servers**: Mount any stdio or Streamable HTTP MCP server with:
-  ```bash
-  codex mcp add <name> -- <command> [args...]
-  # or remote HTTP MCP:
-  codex mcp add <name> --url https://your-mcp-endpoint.example.com/mcp
-  ```
-- **Reusable Skills**: Place skill folders containing `SKILL.md` in `~/.codex/skills/`.
+| Tool | Purpose |
+| --- | --- |
+| `cu_claim_pending` | Host-only `claim`, `start`, `renew`, or `resume_waiting`. Claim uses `leaseSeconds`; start/renew additionally bind `requestId`, `headSha`, and `leaseToken`; resume requires `requestId`, `headSha`, `confirmationReceipt`, and `leaseSeconds`. |
+| `cu_submit_evidence` | Submit a leased `waiting_user`, `passed`, or `failed` result bound to `requestId`, `headSha`, and `leaseToken`. Pass/fail submissions require current-phase evidence; passing requires every assertion to be true, failure requires `failedStep` and `summary`, and a wait requires `step` plus a supported `reason`. |
 
----
+### CU Bridge Worker tools (separate `cu-worker` stdio MCP server)
 
-## 3. Scenario Routing & Four Mandatory Confirmation Gates
+| Tool | Purpose |
+| --- | --- |
+| `cu_request_verify` | Request verification for the worker's authorized task using `headSha`, `targetType` (`browser` or `desktop`), optional `baseUrl`/`appId`, 1–20 `steps`, 1–20 `assertions`, and `idempotencyKey`. |
+| `cu_get_status` | Read only the assigned task's request by `requestId`; a pending worker may finish as `blocked_waiting_cu`. |
+| `cu_cancel_request` | Cancel the assigned task's outstanding request by `requestId`. |
 
-To prevent Antigravity (Brain) from either **silently taking over work you asked Codex to do** or **blindly dispatching unsupported/risky external mutations**, `plugins/codex-auto-router/rules/AGENTS.md` enforces four hard stop points:
+Workers cannot claim requests, submit evidence, mint credentials, or confirm manual handoffs. Host tools cannot be reached through the Worker proxy.
 
-| Gate | Trigger | Required Behavior |
-| :--- | :--- | :--- |
-| **Gate 1 — Dispatch Plan Confirmation** | Any coding/script task dispatched to Codex | Present a concise 3–6 line plan (`cwd`, `isolation`, offline vs `--network`, `--difficulty`, `--quality`, acceptance criteria) and wait for confirmation (waived **only** for safe offline Tier 1 tasks when the user explicitly writes `"run directly"` / `"直接执行"`). |
-| **Gate 2 — Network & External Write Gate** | Passing `--network`, or writing/mutating any live cloud/SaaS system (wikis, remote Git/PRs, email, chat, production APIs/DBs) | **Always require explicit confirmation**—even if direct execution was requested. `allow_dispatch.py` also returns `force_ask` whenever `--network` is present. For bulk external changes, require a read-only dry-run checklist first. |
-| **Gate 3 — Explicit Dispatch Blocker Gate** | User explicitly says `"delegate to Codex"` / `"派 Codex"` / `"指派 Codex"` | Antigravity must run **at most 3 quick read-only checks**. Never silently absorb the job for minutes. If blocked (missing MCP/plugin, live Chrome conflict, Desktop GUI), stop immediately and present **Option A (Antigravity handles)** vs **Option B (enable in Codex / use Codex Desktop)**. |
-| **Gate 4 — Human Merge & Remote Push Gate** | Merging `agy-worker/*` branches or pushing to remote GitHub | Always require explicit user approval (`allow_dispatch.py` enforces `force_ask` on worker branch merges). |
+## 3. Approval and execution policy
 
----
+The normative collaboration rules are `plugins/codex-auto-router/rules/AGENTS.md`; `plugins/codex-auto-router/hooks.json` enables the hook through `node "${PLUGIN_ROOT}/hooks/run_hook.mjs"`. `skills/multi-agent-dispatch/scripts/dispatch.py` and the Console runner enforce the critical checks again at execution time.
 
-## 4. Short Prompt Cheat Sheet (Inside Antigravity)
+| Gate | Required behavior |
+| --- | --- |
+| **1. Dispatch plan** | Before delegation, state `cwd`, isolation, network, difficulty, quality, and acceptance criteria in 3–6 lines. Wait unless the user explicitly requests direct execution of an offline Tier 1 task. |
+| **2. Network and external writes** | Explicit approval is required for network access, package installation, and writes to remote Git, documents, messages, databases, or production services. “Run directly” does not waive this gate. Use `--network --network-approved`, or `network: true` with `networkApproved: true`, only after approval. |
+| **3. Explicit delegation** | When asked to delegate to Codex, perform at most three lightweight read-only checks. Report an unavailable route and offer host takeover or Codex integration repair; do not silently substitute another executor. |
+| **4. Merge and push** | Obtain explicit approval before merging/cherry-picking an `agy-worker/*` branch or pushing remotely. |
 
-- **Standard local coding dispatch (plan first, then execute)**:
-  > `写黑板，派 Codex 做 <任务>` / `Write BLACKBOARD and delegate <task> to Codex`
-- **Direct local Tier 1 execution (skip Gate 1 plan wait)**:
-  > `派 Codex 做 <本地编码任务>，直接执行` / `Delegate <local coding task> to Codex, run directly`
-- **Networked CLI / API / MCP task (triggers Gate 2 confirmation)**:
-  > `派 Codex 开 --network 做 <外部 CLI / API / 无头浏览器任务>`
-- **Maximum frontier quality (`--quality max`)**:
-  > `派 Codex 用 max 档做 <复杂重构/架构任务>`
-- **Keep in Antigravity (do not dispatch)**:
-  > `你自己写，别派 Codex` / `Handle this directly, do not dispatch to Codex`
+Additional invariants:
+
+- `dispatch.py run`, every `batch` manifest item, and `resume` enforce network approval. Resume defaults to offline even if the original task used the network.
+- Network requires `workspace-write`; filesystem isolation is not relaxed to `danger-full-access` by the dispatcher.
+- Writable `--isolation auto` fails outside a Git repository with a `HEAD`. It never silently changes to inplace modification; the user must explicitly select `--isolation inplace`.
+- The approval policy is controlled and recorded: `on-request`, `on-failure` (default), or an explicit `never`.
+- Child environments are built from minimal allowlists. Unrelated host credentials are not inherited; additional environment names require `AGY_ALLOWED_ENV_VARS`.
+- Console and dispatcher Git invocations disable `core.fsmonitor`; diff paths also disable external diff and textconv handlers. Workspace readers enforce physical path boundaries and redact sensitive content.
+- Operations have finite default timeouts and process-group/tree cleanup. The Console defaults to four concurrent managed operations; `console_stop_op` and `console_stop` expose explicit cancellation.
+
+The hook auto-allows only an unchained offline dispatcher invocation through the current Python interpreter and configured script. Network flags/manifests and worker-branch merges force confirmation; unsafe syntax, unknown commands, forbidden sandbox flags, and malformed input defer to standard approval.
+
+## 4. Localization, review, observability, and diagnostics
+
+- **English-first, hot-switchable Chinese:** `shared/i18n.mjs` defines `en` as the default and provides the built-in `zh-CN` catalog. `console_ui_prefs` persists `locale` in `ui_prefs`; the Settings selector updates UI text, dates, progress summaries, quota labels, and pixel-cat text without a plugin reinstall. `tests/test-wave3-i18n-guard.mjs` rejects unlocalized Chinese in the governed source surface.
+- **Inline Diff and Send Review to Chat:** `console_git_inspect`/`console_diff` return bounded, redacted `-U3` patches for registered workspaces. The Changes view highlights additions/removals and can send selected review content to the current chat when host messaging is available.
+- **Incremental managed events:** `console_events` reads new `events.jsonl` records using a validated cursor, detects truncation/replacement, limits page/event sizes, and redacts event text. The UI polls this endpoint for running managed tasks; it is not a Codex `app-server` steering channel.
+- **Redacted diagnostics:** the Settings export uses `console_diagnostics` and host file download when supported, otherwise an in-app JSON copy view. It reports health/failure metadata rather than prompts, operation output, CU evidence payloads, or credentials.
+
+## 5. Dispatcher command surface
+
+`dispatch.py` targets Codex only. The public commands and execution-affecting options are:
+
+| Command | Options relevant to safe use |
+| --- | --- |
+| `run` | `--cwd`, required `--prompt`, `--difficulty`, `--quality`, `--model`, `--effort`, `--sandbox`, `--network`, `--network-approved`, `--approval-policy`, `--isolation`, `--timeout`, `--task-id`, `--result-file`, `--cu`, `--dry-run` (plus routing flags shown by `--help`). |
+| `batch` | `--manifest`, `--cwd`, `--quality`, `--network`, `--network-approved`, `--approval-policy`, `--max-concurrency`, `--timeout`, `--dry-run`. Each manifest item is validated independently. |
+| `resume` | `--task-id`/`--session-id`, `--cwd`, required `--prompt`, routing/sandbox options, `--network` or `--no-network`, `--network-approved`, `--approval-policy`, `--timeout`, `--result-file`, `--cu-repair`, `--dry-run`. |
+| `review` | `--task-id`, `--cwd`, routing options, `--approval-policy`, `--base`, `--uncommitted`, `--prompt`, `--timeout`, `--dry-run`. |
+| `status` | Optional `--task-id`. |
+| `health` | Check local Codex CLI, Git, Node, model cache, and report-schema readiness. |
+| `cleanup` | Required `--task-id`; optional `--delete-branch` and `--force`. |
+| `prune` | Optional `--max-tasks` and `--retention-days`. |
+| `cu-recover` | Positional `task_id` and `repair_id`; used by CU Host recovery. |
+
+From a source checkout, use `python skills/multi-agent-dispatch/scripts/dispatch.py <command> --help` (or the corresponding installed script path/Python launcher) for the complete parser-generated option list. Architecture and storage details are in [Architecture](./ARCHITECTURE.md); CU trust boundaries are in [CU Bridge](./CU_BRIDGE.md).
