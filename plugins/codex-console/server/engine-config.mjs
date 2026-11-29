@@ -38,7 +38,7 @@ function candidateNames(name) {
     .map(e => e.trim().toLowerCase())
     .filter(Boolean);
   const ordered = ['.exe', '.cmd', '.bat', ...rawExts.filter(e => !['.exe', '.cmd', '.bat'].includes(e))];
-  return [name, ...ordered.map(ext => name + ext)];
+  return [...ordered.map(ext => name + ext), name];
 }
 
 function extraBinDirs() {
@@ -85,6 +85,12 @@ function findExecutable(name) {
     ...(process.env.PATH || '').split(path.delimiter).filter(Boolean),
     ...extraBinDirs(),
   ];
+  if (IS_WIN && !path.extname(bin)) {
+    for (const dir of dirs) {
+      const exe = path.resolve(expandPath(dir), bin + '.exe');
+      if (isFile(exe, true)) return exe;
+    }
+  }
   for (const dir of dirs) {
     const base = path.resolve(expandPath(dir), bin);
     const hit = candidateNames(base).find(f => isFile(f, true));

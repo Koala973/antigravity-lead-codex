@@ -6,9 +6,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { buildExecEnv, openWorkspaceFile, redactWorkspaceText } from './runner.mjs';
+import { buildExecEnv, openWorkspaceFile, redactWorkspaceText, updateDispatchTaskStatus } from './runner.mjs';
 import { safeGitArgs } from './git-args.mjs';
-import { pathHasSymlink, pathWithin, realPath, samePath } from './path-utils.mjs';
+import { pathHasSymlink, pathWithin, realPath, samePath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { consoleError, msg } from '../shared/server-messages.mjs';
 
 const exec = promisify(execFile);
@@ -30,9 +30,10 @@ async function git(cwd, args, allowed = [0], maxBuffer = 4 * 1024 * 1024) {
 }
 
 function directory(raw) {
-  if (!raw || !path.isAbsolute(raw) || !fs.statSync(raw, { throwIfNoEntry: false })?.isDirectory() || pathHasSymlink(raw)) throw pathError();
+  const clean = stripExtendedPathPrefix(raw);
+  if (!clean || !path.isAbsolute(clean) || !fs.statSync(clean, { throwIfNoEntry: false })?.isDirectory() || pathHasSymlink(clean)) throw pathError();
   // Authorize the physical location, not an OS-specific alias such as an 8.3 name.
-  return realPath(raw);
+  return realPath(clean);
 }
 
 function taskContext(store, threadId) {
@@ -85,7 +86,9 @@ export function inspectContext(store, { threadId, cwd }) {
   if (fs.existsSync(store.stateDbPath)) {
     const db = new DatabaseSync(store.stateDbPath, { readOnly: true });
     try {
-      const row = db.prepare('SELECT cwd FROM threads WHERE cwd = ? LIMIT 1').get(cwd);
+      const cleanCwd = stripExtendedPathPrefix(cwd);
+      const extCwd = process.platform === 'win32' && /^[A-Za-z]:\\/.test(cleanCwd) ? '\\\\?\\' + cleanCwd : cleanCwd;
+      const row = db.prepare('SELECT cwd FROM threads WHERE cwd = ? OR cwd = ? OR cwd = ? LIMIT 1').get(cwd, cleanCwd, extCwd);
       if (row) return { task: row, record: null, cwd: directory(row.cwd) };
     } finally { db.close(); }
   }
@@ -201,6 +204,12 @@ async function cleanWorktree(store, runner, ctx, confirm) {
   if ((await list()).some(row => row.includes('branch ' + ref))) throw pathError();
   // Delete only the revision inspected above, even if a competing writer moved the branch.
   await git(repo, ['update-ref', '-d', ref, sha]);
+  updateDispatchTaskStatus({
+    dispatchFile: store.dispatchFile,
+    taskId: id,
+    status: 'cleaned',
+    pythonBin: runner.pythonBin,
+  });
   return { cleaned: true, branch };
 }
 

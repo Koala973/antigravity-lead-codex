@@ -81,8 +81,8 @@ const state = {
 
   loadingSnapshot: false,
   sendingMessage: false,
-  searchQuery: '',
-  composerText: '',
+  searchByTab: { tasks: '', subagents: '', collab: '' },
+  composerDrafts: new Map(),
   composerMode: 'queue',
   allowDuplicate: false,
 
@@ -127,10 +127,28 @@ const statuses = new Map([
   ['completed', 'Completed'], ['exec_done', 'Completed'], ['archived', 'Archived'],
   ['failed', 'Failed'], ['timed_out', 'Timed out'], ['partial', 'Partially completed'],
   ['cleaned', 'Cleaned'], ['partial_cleaned', 'Partially cleaned'], ['stopped', 'Stopped'],
-  ['cancelled', 'Cancelled'], ['idle', 'Ready'], ['active', 'Active'],
+  ['interrupted', 'Interrupted'], ['cancelled', 'Cancelled'], ['idle', 'Ready'], ['active', 'Active'],
   ['reviewing', 'Reviewing'], ['parse_error', 'Parse error'], ['unknown', 'Unknown'],
   ['queued', 'Queued'], ['pending', 'Pending'], ['success', 'Succeeded'],
 ]);
+
+function currentSearchQuery() {
+  return state.searchByTab[state.activeTab] || '';
+}
+
+function setSearchQuery(value) {
+  state.searchByTab[state.activeTab] = value;
+}
+
+function currentComposerText(threadId = state.selectedThreadId) {
+  return threadId ? state.composerDrafts.get(threadId) || '' : '';
+}
+
+function setComposerText(value, threadId = state.selectedThreadId) {
+  if (!threadId) return;
+  if (value) state.composerDrafts.set(threadId, value);
+  else state.composerDrafts.delete(threadId);
+}
 
 function statusLabel(code, fallback = code) {
   return statuses.has(code) ? t(statuses.get(code)) : fallback;
@@ -191,7 +209,7 @@ function fmtDuration(sec) {
 function dotClass(code) {
   if (code === 'running' || code === 'goal_active') return 'running';
   if (code === 'blocked' || code === 'limited') return 'blocked';
-  if (code === 'failed') return 'failed';
+  if (code === 'failed' || code === 'timed_out') return 'failed';
   if (code === 'exec_done' || code === 'complete' || code === 'completed') return 'done';
   return '';
 }
@@ -346,8 +364,7 @@ async function refreshSnapshot({ silent = false } = {}) {
         visible.find((t) => t.isAgyDispatched && t.status.code === 'running') ||
         visible.find((t) => t.pinned) ||
         visible.find((t) => t.isAgyDispatched) ||
-        visible[0] ||
-        state.tasks[0];
+        visible[0];
       state.selectedThreadId = pick?.id || null;
     }
     if (!state.selectedAgentId && state.managedAgents.length) {
@@ -380,8 +397,8 @@ async function saveUiPrefs(patch, reset = false) {
     const args = reset ? { action: 'reset' } : { action: 'save', prefs: patch };
     const { uiPrefs } = await callTool('console_ui_prefs', args);
     state.uiPrefs = { ...state.uiPrefs, ...uiPrefs, locale: normalizeLocale(uiPrefs?.locale ?? state.uiPrefs.locale) };
-    if (previous.locale !== state.uiPrefs.locale && state.selectedThreadId) {
-      await loadThreadDetail(state.selectedThreadId, { silent: true });
+    if (previous.locale !== state.uiPrefs.locale) {
+      await refreshSnapshot({ silent: true });
     }
   } catch (err) {
     state.uiPrefs = previous;
@@ -436,8 +453,10 @@ async function updateThreadPref(threadId, patch, toastMsg = '') {
   try {
     await callTool('console_toggle_pin', { threadId, ...patch });
     if (patch.hidden === true && state.selectedThreadId === threadId) {
+      state.pendingCleanup = null;
       const next = state.tasks.find((t) => !t.isSubagent && !t.hidden && t.id !== threadId);
-      if (next) state.selectedThreadId = next.id;
+      state.selectedThreadId = next ? next.id : null;
+      if (!next) state.selectedDetail = null;
     }
     await refreshSnapshot({ silent: true });
     if (toastMsg) showToast(toastMsg);
@@ -654,7 +673,7 @@ function composerModeFor(task) {
 
 async function sendComposer() {
   const task = selectedTask();
-  const msg = state.composerText.trim();
+  const msg = currentComposerText(task?.id).trim();
   if (!task || !msg || state.sendingMessage) return;
   state.sendingMessage = true;
   render();
@@ -665,7 +684,7 @@ async function sendComposer() {
       mode: composerModeFor(task),
       allowDuplicate: state.allowDuplicate,
     });
-    state.composerText = '';
+    setComposerText('', task.id);
     if (state.composerMode === 'readonly') state.detailSubTab = 'ops';
     const op = res?.op;
     if (op?.status === 'failed') showToast(op.errorText || t('Send failed'), 'error');
@@ -694,7 +713,17 @@ async function sendBack(text) {
 
 async function openFile(absPath) {
   if (!absPath) return;
-  const uri = absPath.startsWith('file://') ? absPath : `file://${encodeURI(absPath)}`;
+  let uri = String(absPath);
+  if (!uri.startsWith('file://')) {
+    let normalized = uri.replace(/^\\\\\?\\([A-Za-z]:\\)/, '$1').replace(/^\\\\\?\\UNC\\/, '//').replace(/\\/g, '/');
+    if (normalized.startsWith('//')) {
+      uri = `file:${encodeURI(normalized)}`;
+    } else {
+      if (/^[A-Za-z]:\//.test(normalized)) normalized = '/' + normalized;
+      else if (!normalized.startsWith('/')) normalized = '/' + normalized;
+      uri = `file://${encodeURI(normalized)}`;
+    }
+  }
   try {
     await app.request(
       { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri } },
@@ -706,7 +735,27 @@ async function openFile(absPath) {
 }
 
 function copyText(str) {
-  navigator.clipboard?.writeText(str).then(() => showToast(t('Copied')), () => showToast(str));
+  const fallbackCopy = () => {
+    const ta = document.createElement('textarea');
+    ta.value = String(str ?? '');
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand?.('copy') || false; } catch { ok = false; }
+    ta.remove();
+    return ok;
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(str).then(
+      () => showToast(t('Copied')),
+      () => showToast(fallbackCopy() ? t('Copied') : str)
+    );
+  } else {
+    showToast(fallbackCopy() ? t('Copied') : str);
+  }
 }
 
 // ---------------- Selectors ----------------
@@ -732,7 +781,7 @@ function sortPriority(a, b) {
 }
 
 function filteredTasks() {
-  const q = state.searchQuery.trim().toLowerCase();
+  const q = currentSearchQuery().trim().toLowerCase();
   return state.tasks.filter((t) => {
     if (t.isSubagent) return false;
     if (!q) return true;
@@ -870,7 +919,8 @@ function renderTasksLeftRail() {
   const unpinned = visible.filter((t) => !t.pinned);
   const agy = unpinned.filter((t) => t.isAgyDispatched).sort(sortPriority);
   const desktop = unpinned.filter((t) => !t.isAgyDispatched);
-  const desktopOpen = state.showDesktopTasks ?? (Boolean(state.searchQuery.trim()) || agy.length === 0);
+  const query = currentSearchQuery();
+  const desktopOpen = state.showDesktopTasks ?? (Boolean(query.trim()) || agy.length === 0);
 
   let itemsHtml = '';
   if (!visible.length && !hidden.length) {
@@ -904,7 +954,7 @@ function renderTasksLeftRail() {
   return `
     <aside class="left-rail">
       <div class="search-wrap">
-        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search tasks, projects, branches…')}" value="${esc(state.searchQuery)}" />
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search tasks, projects, branches…')}" value="${esc(query)}" />
       </div>
       <div class="task-list">${itemsHtml}</div>
       ${hiddenDrawerHtml}
@@ -913,7 +963,8 @@ function renderTasksLeftRail() {
 }
 
 function renderSubagentsLeftRail() {
-  const q = state.searchQuery.trim().toLowerCase();
+  const query = currentSearchQuery();
+  const q = query.trim().toLowerCase();
   const list = state.managedAgents.filter((a) =>
     !q ? true : `${a.title} ${a.taskId} ${a.branch} ${a.projectName} ${a.summary}`.toLowerCase().includes(q)
   );
@@ -942,7 +993,7 @@ function renderSubagentsLeftRail() {
   return `
     <aside class="left-rail">
       <div class="rail-search-row">
-        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search subagents…')}" value="${esc(state.searchQuery)}" />
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search subagents…')}" value="${esc(query)}" />
         <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnSpawnFromTab" data-tip="${t('New managed Codex subagent')}">+</button>
       </div>
       <div class="task-list">${itemsHtml}</div>
@@ -951,7 +1002,8 @@ function renderSubagentsLeftRail() {
 }
 
 function renderCollabLeftRail() {
-  const q = state.searchQuery.trim().toLowerCase();
+  const query = currentSearchQuery();
+  const q = query.trim().toLowerCase();
   const list = state.bindings.filter((b) =>
     !q ? true : `${b.changeKey} ${b.goalTitle} ${b.ownerRole} ${b.threadId || ''}`.toLowerCase().includes(q)
   );
@@ -980,7 +1032,7 @@ function renderCollabLeftRail() {
   return `
     <aside class="left-rail">
       <div class="rail-search-row">
-        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search collaboration bindings…')}" value="${esc(state.searchQuery)}" />
+        <input id="searchInput" class="search-input" type="text" placeholder="${t('Search collaboration bindings…')}" value="${esc(query)}" />
         <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnNewBinding" data-tip="${t('Link a change to a Codex session')}">+</button>
       </div>
       <div class="task-list">${itemsHtml}</div>
@@ -1110,6 +1162,7 @@ function renderOps(detail, task) {
     exec_resume: t('Resume'),
     dispatch_resume: t('Dispatch resume'),
     spawn_worker: t('New subagent'),
+    dispatch_review: t('Code review'),
     code_review: t('Code review'),
     review: t('Code review'),
   };
@@ -1250,7 +1303,7 @@ function renderTaskDetailPane() {
         <div class="doc-title-row">
           <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="${t('Rename this task')}">${esc(task.title)}</div>
           <div class="doc-actions">
-            ${task.dispatchTask ? renderTaskActions(task.id, task.dispatchTask.status, task.dispatchTask.isolation === 'worktree') : ''}
+            ${task.dispatchTask ? renderTaskActions(task.id, task.dispatchTask.status, task.dispatchTask.isolation === 'worktree' && task.dispatchTask.worktreeExists !== false) : ''}
             ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : ''}
             <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="${t('Inspect progress and blockers in a read-only fork')}">${t('Diagnostics')}</button>
             <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="${t('Ask a custom question in a read-only fork')}">${t('Read-only')}</button>
@@ -1289,7 +1342,7 @@ function renderTaskDetailPane() {
 
       <div class="composer-zone">
         <div class="composer-card">
-          <textarea id="composerInput" placeholder="${t('Message Codex…')}">${esc(state.composerText)}</textarea>
+          <textarea id="composerInput" placeholder="${t('Message Codex…')}">${esc(currentComposerText(task.id))}</textarea>
           <div class="composer-foot">
             <div class="composer-left">
               <span class="tip-trigger tip-top tip-wrap" data-tip="${esc(modeTip)}">
@@ -1357,7 +1410,7 @@ function renderSubagentDetailPane() {
             <div class="detail-section-title">${t('Changed files')} (${a.changedFiles.length})</div>
             ${a.changedFiles
               .map((f) => {
-                const abs = a.worktreePath ? `${a.worktreePath.replace(/\/$/, '')}/${f}` : '';
+                const abs = a.worktreePath ? `${a.worktreePath.replace(/[\\/]+$/, '')}/${String(f).replace(/^[\\/]+/, '').replace(/\\/g, '/')}` : '';
                 return `
                   <div class="git-row">
                     <span>${esc(f)}</span>
@@ -1567,19 +1620,19 @@ function renderModal() {
   if (state.modal === 'readonly') {
     return `
       <div class="modal-backdrop" data-close-modal="1">
-        <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>${t('Read-only question')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+        <form class="modal" id="readonlyForm" role="dialog" aria-modal="true">
+          <div class="modal-head"><span>${t('Read-only question')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
           <div class="field"><textarea id="mReadonlyPrompt" rows="4" placeholder="${t('Ask a question about this context in a read-only fork…')}"></textarea></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitReadonly">${t('Ask')}</button></div>
-        </div>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitReadonly">${t('Ask')}</button></div>
+        </form>
       </div>`;
   }
 
   if (state.modal === 'binding') {
     return `
       <div class="modal-backdrop" data-close-modal="1">
-        <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>${t('New collaboration binding')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+        <form class="modal" id="bindingForm" role="dialog" aria-modal="true">
+          <div class="modal-head"><span>${t('New collaboration binding')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
           <div class="field"><label>${t('Change key')}</label><input id="mBindKey" placeholder="change-01" /></div>
           <div class="field"><label>${t('Goal')}</label><input id="mBindGoal" placeholder="${t('Acceptance criteria')}" /></div>
           <div class="field-grid-2">
@@ -1588,19 +1641,19 @@ function renderModal() {
           </div>
           <div class="field"><label>${t('Codex thread ID')}</label><input id="mBindThread" value="${esc(task?.id || '')}" /></div>
           <div class="field"><label>${t('Notes')}</label><textarea id="mBindNotes" rows="2"></textarea></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitBinding">${t('Save')}</button></div>
-        </div>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitBinding">${t('Save')}</button></div>
+        </form>
       </div>`;
   }
 
   if (state.modal === 'rename') {
     return `
       <div class="modal-backdrop" data-close-modal="1">
-        <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head"><span>${t('Rename task')}</span><button class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+        <form class="modal" id="renameForm" role="dialog" aria-modal="true">
+          <div class="modal-head"><span>${t('Rename task')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
           <div class="field"><input id="mRenameInput" value="${esc(task?.customTitle || task?.title || '')}" /></div>
-          <div class="modal-foot"><button class="text-btn" data-close-modal="1">${t('Cancel')}</button><button class="solid-btn" id="btnSubmitRename">${t('Save')}</button></div>
-        </div>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitRename">${t('Save')}</button></div>
+        </form>
       </div>`;
   }
   return '';
@@ -1964,7 +2017,7 @@ function bindEvents() {
   );
 
   listen(document.getElementById('searchInput'), 'input', (e) => {
-    state.searchQuery = e.target.value;
+    setSearchQuery(e.target.value);
     render();
   });
   listen(document.getElementById('btnToggleDesktop'), 'click', (event) => {
@@ -2057,7 +2110,7 @@ function bindEvents() {
 
   const inp = document.getElementById('composerInput');
   listen(inp, 'input', (e) => {
-    state.composerText = e.target.value;
+    setComposerText(e.target.value, task?.id);
   });
   listen(inp, 'keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -2101,17 +2154,34 @@ function bindEvents() {
 
 }
 
+let modalListeners;
+
+function closeModal() {
+  modalListeners?.abort();
+  modalListeners = null;
+  if (state.modal === 'diagnostics') state.diagnostics = null;
+  state.modal = null;
+  render();
+}
+
 function bindModalEvents() {
   const task = selectedTask();
+  modalListeners?.abort();
+  modalListeners = new AbortController();
+  const { signal } = modalListeners;
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.modal) {
+      e.preventDefault();
+      closeModal();
+    }
+  }, { signal });
   document.querySelectorAll('[data-close-modal]').forEach((el) =>
     el.addEventListener('click', (e) => {
       if (el.classList.contains('modal-backdrop') && e.target !== el) return;
-      if (state.modal === 'diagnostics') state.diagnostics = null;
-      state.modal = null;
-      render();
-    })
+      closeModal();
+    }, { signal })
   );
-  document.getElementById('btnCopyDiagnostics')?.addEventListener('click', () => copyText(state.diagnostics.text));
+  document.getElementById('btnCopyDiagnostics')?.addEventListener('click', () => copyText(state.diagnostics.text), { signal });
   document.getElementById('btnDownloadDiagnostics')?.addEventListener('click', () => {
     const { filename, text } = state.diagnostics;
     const anchor = document.createElement('a');
@@ -2122,7 +2192,7 @@ function bindModalEvents() {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
+  }, { signal });
 
   document.getElementById('spawnForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -2140,6 +2210,9 @@ function bindModalEvents() {
         taskId: document.getElementById('mSpawnTaskId')?.value?.trim() || undefined,
         changeKey: document.getElementById('mSpawnChange')?.value?.trim() || undefined,
       });
+      if (res?.op?.meta?.taskId) state.selectedAgentId = res.op.meta.taskId;
+      modalListeners?.abort();
+      modalListeners = null;
       state.modal = null;
       state.activeTab = 'subagents';
       showToast(t('Subagent started'));
@@ -2150,19 +2223,30 @@ function bindModalEvents() {
     } finally {
       submit.disabled = false;
     }
-  });
+  }, { signal });
 
-  document.getElementById('btnSubmitReadonly')?.addEventListener('click', async () => {
+  document.getElementById('readonlyForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (submit?.disabled) return;
     const p = document.getElementById('mReadonlyPrompt')?.value?.trim();
     if (!p || !task) return;
-    state.modal = null;
-    render();
-    await triggerReadonly(task.id, p, 'custom');
-  });
+    if (submit) submit.disabled = true;
+    try {
+      closeModal();
+      await triggerReadonly(task.id, p, 'custom');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
 
-  document.getElementById('btnSubmitBinding')?.addEventListener('click', async () => {
+  document.getElementById('bindingForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (submit?.disabled) return;
     const changeKey = document.getElementById('mBindKey')?.value?.trim();
     if (!changeKey) return showToast(t('Enter a change key'), 'error');
+    if (submit) submit.disabled = true;
     try {
       const res = await callTool('manage_collab_binding', {
         action: 'upsert',
@@ -2176,20 +2260,35 @@ function bindModalEvents() {
         branch: task?.branch || undefined,
       });
       if (res?.binding?.id) state.selectedBindingId = res.binding.id;
+      modalListeners?.abort();
+      modalListeners = null;
       state.modal = null;
       await refreshSnapshot({ silent: true });
       showToast(t('Binding saved'));
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      if (submit) submit.disabled = false;
     }
-  });
+  }, { signal });
 
-  document.getElementById('btnSubmitRename')?.addEventListener('click', async () => {
+  document.getElementById('renameForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
     if (!task) return;
-    await updateThreadPref(task.id, { customTitle: document.getElementById('mRenameInput')?.value ?? '' }, t('Renamed'));
-    state.modal = null;
-    render();
-  });
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (submit?.disabled) return;
+    if (submit) submit.disabled = true;
+    try {
+      await updateThreadPref(
+        task.id,
+        { customTitle: document.getElementById('mRenameInput')?.value ?? '', ...(task.pinned ? { pinned: true } : {}) },
+        t('Renamed')
+      );
+      closeModal();
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
 }
 
 // ---------------- Host Lifecycle ----------------
@@ -2197,8 +2296,11 @@ function bindModalEvents() {
 function requestVisibleData() {
   if (state.disposed) return;
   if (state.activeTab === 'tasks' && state.detailSubTab === 'git') {
-    const diff = state.diffs.get(state.selectedThreadId);
-    if (!diff) void loadDiff(state.selectedThreadId);
+    const detail = state.selectedDetail?.task?.id === state.selectedThreadId ? state.selectedDetail : null;
+    if (!(detail?.git && !detail.git.isGit)) {
+      const diff = state.diffs.get(state.selectedThreadId);
+      if (!diff) void loadDiff(state.selectedThreadId);
+    }
   }
   void refreshLiveEvents();
 }
@@ -2232,6 +2334,7 @@ app.onteardown = () => {
     resolve();
   }
   state.opPollTimers.clear();
+  modalListeners?.abort();
   renderListeners?.abort();
   return {};
 };

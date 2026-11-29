@@ -4,8 +4,80 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { buildThreadProgress, unwrapStructuredReply } from './progress-summary.mjs';
+import { stripExtendedPathPrefix } from './path-utils.mjs';
 
 const REQUIRED_STATE_COLUMNS = ['id', 'updated_at', 'cwd', 'source'];
+const DEFAULT_STALE_IN_PROGRESS_MS = 2 * 60 * 60 * 1000;
+
+function staleInProgressThresholdMs() {
+  const n = Number(process.env.CODEX_CONSOLE_STALE_TURN_MS);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_STALE_IN_PROGRESS_MS;
+}
+
+function readRolloutTailOutcome(rolloutPath) {
+  const clean = stripExtendedPathPrefix(rolloutPath);
+  if (!clean) return { mtimeMs: 0, outcome: null };
+  let stat;
+  try {
+    stat = fs.statSync(clean, { throwIfNoEntry: false });
+  } catch {
+    return { mtimeMs: 0, outcome: null };
+  }
+  if (!stat?.isFile()) return { mtimeMs: 0, outcome: null };
+  const mtimeMs = Number(stat.mtimeMs || 0);
+  if (!stat.size) return { mtimeMs, outcome: null };
+  let fd;
+  try {
+    const readLen = Math.min(stat.size, 8192);
+    const start = stat.size - readLen;
+    const buf = Buffer.alloc(readLen);
+    fd = fs.openSync(clean, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    const tail = buf.toString('utf8', 0, bytesRead);
+    let outcome = null;
+    for (const rawLine of tail.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith('{')) continue;
+      let parsed;
+      try { parsed = JSON.parse(line); } catch { continue; }
+      const eventType = parsed?.type === 'event_msg' ? parsed?.payload?.type : parsed?.type;
+      if (eventType === 'task_complete' || eventType === 'turn.completed') outcome = 'completed';
+      else if (eventType === 'turn_aborted' || eventType === 'turn.failed' || eventType === 'shutdown') outcome = 'interrupted';
+      else if (eventType === 'task_started' || eventType === 'turn.started') outcome = null;
+    }
+    return { mtimeMs, outcome };
+  } catch {
+    return { mtimeMs, outcome: null };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function resolveEffectiveTurnStatus(thread, latestTurn, latestReplyMeta, dispatchTask, threadOps) {
+  const raw = latestTurn?.status || null;
+  if (raw !== 'inProgress') return raw;
+  if (dispatchTask?.status === 'running') return 'inProgress';
+  if (threadOps?.some(op => op.status === 'running' && ['exec_resume', 'dispatch_resume', 'spawn_worker'].includes(op.opType))) {
+    return 'inProgress';
+  }
+  if (thread.archived) return 'interrupted';
+
+  const { mtimeMs: rolloutMtimeMs, outcome } = readRolloutTailOutcome(thread.rollout_path);
+  if (outcome) return outcome;
+
+  const updatedMs = Number(thread.updated_at_ms || (thread.updated_at ? thread.updated_at * 1000 : 0));
+  const startedMs = Number(latestTurn.started_at ? latestTurn.started_at * 1000 : 0);
+  const lastActivityMs = Math.max(updatedMs, startedMs, rolloutMtimeMs);
+  if (lastActivityMs > 0 && Date.now() - lastActivityMs > staleInProgressThresholdMs()) {
+    if (latestReplyMeta?.turnId && latestReplyMeta.turnId === latestTurn.turn_id && latestReplyMeta.isFinal) {
+      return 'completed';
+    }
+    return 'interrupted';
+  }
+  return 'inProgress';
+}
 
 function stateDir(configured, defaultDir) {
   const value = configured || defaultDir;
@@ -108,7 +180,7 @@ function dispatchMessages(record, task) {
 
 function parseWorktreeLabel(cwd) {
   if (!cwd) return null;
-  const norm = String(cwd).replace(/\\/g, '/');
+  const norm = stripExtendedPathPrefix(String(cwd)).replace(/\\/g, '/');
   let m = norm.match(/\/worktrees\/([^/]+)\/([^/]+)$/);
   if (m) return `${m[1]}/${m[2]}`;
   m = norm.match(/\.codex\/worktrees\/([^/]+)/);
@@ -170,18 +242,20 @@ function deriveProjectName(row, projectsById, projectRoots, dispatchTask) {
     return projectsById.get(row.project_id);
   }
   if (dispatchTask?.repo_root) {
-    return path.basename(dispatchTask.repo_root);
+    return path.basename(stripExtendedPathPrefix(dispatchTask.repo_root));
   }
-  const cwd = row.cwd || '';
-  const normCwd = cwd.replace(/\\/g, '/');
+  const cwd = stripExtendedPathPrefix(row.cwd || '');
+  const rawNormCwd = cwd.replace(/\\/g, '/');
+  const normCwd = process.platform === 'win32' ? rawNormCwd.toLowerCase() : rawNormCwd;
   for (const pr of projectRoots) {
-    const normPr = String(pr.path || '').replace(/\\/g, '/');
-    if (normCwd === normPr || normCwd.startsWith(normPr + '/')) {
+    const rawPr = stripExtendedPathPrefix(String(pr.path || '')).replace(/\\/g, '/');
+    const normPr = process.platform === 'win32' ? rawPr.toLowerCase() : rawPr;
+    if (normPr && (normCwd === normPr || normCwd.startsWith(normPr + '/'))) {
       return pr.projectName;
     }
   }
-  if (normCwd.includes('/worktrees/')) {
-    const m = normCwd.match(/\/worktrees\/([^/]+)/);
+  if (rawNormCwd.includes('/worktrees/')) {
+    const m = rawNormCwd.match(/\/worktrees\/([^/]+)/);
     if (m) return m[1];
   }
   if (cwd && cwd !== '/' && cwd !== '/private/tmp' && cwd !== '/tmp') {
@@ -284,14 +358,15 @@ function readSubAgentItems(db, threadId) {
   }));
 }
 
-function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
+function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask, effectiveTurnStatus = null }) {
+  const turnStatus = effectiveTurnStatus ?? latestTurn?.status ?? null;
   const dispatchTerminal =
     dispatchTask &&
     ['completed', 'failed', 'cleaned', 'partial_cleaned', 'cancelled', 'timed_out', 'stopped', 'partial', 'blocked'].includes(
       dispatchTask.status
     );
 
-  if (!dispatchTerminal && (latestTurn?.status === 'inProgress' || dispatchTask?.status === 'running')) {
+  if (dispatchTask?.status === 'running' || (!dispatchTerminal && !thread.archived && turnStatus === 'inProgress')) {
     return { code: 'running', label: msg("Running"), tone: 'info' };
   }
   if (goal?.status === 'blocked') {
@@ -310,7 +385,7 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
     return { code: 'complete', label: msg("Goal completed"), tone: 'success' };
   }
   if (
-    (!dispatchTerminal && latestTurn?.status === 'failed') ||
+    (!dispatchTerminal && turnStatus === 'failed') ||
     dispatchTask?.status === 'failed' ||
     dispatchTask?.status === 'timed_out'
   ) {
@@ -334,8 +409,14 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask }) {
   if (thread.archived) {
     return { code: 'archived', label: msg("Archived"), tone: 'muted' };
   }
+  if (!dispatchTask && turnStatus === 'interrupted') {
+    return { code: 'stopped', label: msg("Stopped"), tone: 'muted' };
+  }
   if (thread.source === 'exec' || dispatchTask?.status === 'completed') {
     return { code: 'exec_done', label: msg("CLI completed"), tone: 'success' };
+  }
+  if (turnStatus === 'completed') {
+    return { code: 'completed', label: msg("Completed"), tone: 'success' };
   }
   return { code: 'idle', label: msg("Ready"), tone: 'muted' };
 }
@@ -435,6 +516,7 @@ export class CodexStore {
     goal,
     dispatchTask,
     latestTurn,
+    latestReplyMeta,
     durationMs,
     latestReplyText,
     spawnEdge,
@@ -447,9 +529,12 @@ export class CodexStore {
   }) {
     const subMeta = parseSubagentMeta(row);
     const isSubagent = subMeta.isSubagent || Boolean(spawnEdge);
+    const cleanCwd = stripExtendedPathPrefix(row.cwd || '');
+    const cleanWorktree = stripExtendedPathPrefix(dispatchTask?.worktree_path || '');
     const projectName = deriveProjectName(row, projectsById, projectRoots, dispatchTask);
-    const worktreeLabel = parseWorktreeLabel(row.cwd || dispatchTask?.worktree_path);
-    const status = computeEffectiveStatus({ thread: row, goal, latestTurn, dispatchTask });
+    const worktreeLabel = parseWorktreeLabel(cleanCwd || cleanWorktree);
+    const effectiveTurnStatus = resolveEffectiveTurnStatus(row, latestTurn, latestReplyMeta, dispatchTask, threadOps);
+    const status = computeEffectiveStatus({ thread: row, goal, latestTurn, dispatchTask, effectiveTurnStatus });
     const updatedMs = row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0);
     const createdMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : updatedMs);
     const durationSec = goal?.time_used_seconds
@@ -485,7 +570,7 @@ export class CodexStore {
       rawTitle: (row.title || '').slice(0, 400),
       projectName,
       worktreeLabel,
-      cwd: row.cwd || '',
+      cwd: cleanCwd,
       branch: row.git_branch || dispatchTask?.branch || '',
       model: row.model || dispatchTask?.model || '',
       reasoningEffort: row.reasoning_effort || dispatchTask?.effort || '',
@@ -521,15 +606,16 @@ export class CodexStore {
         : null,
       queuedCount,
       latestReply,
-      latestTurnStatus: latestTurn?.status || null,
+      latestTurnStatus: effectiveTurnStatus || null,
       dispatchTask: dispatchTask
         ? {
             taskId: dispatchTask.task_id,
             status: dispatchTask.status,
             difficulty: dispatchTask.difficulty,
             branch: dispatchTask.branch,
-            worktreePath: dispatchTask.worktree_path,
-            repoRoot: dispatchTask.repo_root,
+            worktreePath: cleanWorktree || dispatchTask.worktree_path,
+            worktreeExists: cleanWorktree ? fs.existsSync(cleanWorktree) : false,
+            repoRoot: stripExtendedPathPrefix(dispatchTask.repo_root || ''),
             isolation: dispatchTask.isolation,
             sandbox: dispatchTask.sandbox,
             approvalPolicy: dispatchTask.approval_policy || null,
@@ -544,7 +630,8 @@ export class CodexStore {
 
   _buildSyntheticDispatchCard(record, { pref, result, projectsById, projectRoots, threadBindings, threadOps }) {
     const id = record.session_id || record.task_id;
-    const cwd = record.workdir || record.worktree_path || record.original_cwd || record.repo_root || '';
+    const cwd = stripExtendedPathPrefix(record.workdir || record.worktree_path || record.original_cwd || record.repo_root || '');
+    const cleanWorktree = stripExtendedPathPrefix(record.worktree_path || '');
     const summary = result?.report?.summary || result?.summary || record.report?.summary || record.summary || '';
     const model = record.model || result?.model_used || '';
     const updatedAtMs = Date.parse(record.updated_at || record.created_at) || 0;
@@ -555,7 +642,7 @@ export class CodexStore {
       id, shortId: id.slice(0, 8), sessionId: record.session_id || null,
       title, customTitle: pref?.customTitle || null, rawTitle: record.title || title,
       projectName: deriveProjectName({ cwd }, projectsById, projectRoots, record), cwd, branch: record.branch || '',
-      worktreeLabel: parseWorktreeLabel(record.worktree_path || cwd), model,
+      worktreeLabel: parseWorktreeLabel(cleanWorktree || cwd), model,
       reasoningEffort: record.effort || '', source: 'dispatch', originator: 'codex_exec',
       isExec: true, isManagedDispatch: true, isAgyDispatched: true, isSubagent: false, childCount: 0, parentThreadId: null,
       pinned: Boolean(pref?.pinned), hidden: Boolean(pref?.hidden), pinnedAt: pref?.pinnedAt || null, archived: false,
@@ -564,7 +651,9 @@ export class CodexStore {
       latestTurnStatus: record.status,
       dispatchTask: {
         taskId: record.task_id, status: record.status, difficulty: record.difficulty,
-        branch: record.branch, worktreePath: record.worktree_path, repoRoot: record.repo_root,
+        branch: record.branch, worktreePath: cleanWorktree || record.worktree_path,
+        worktreeExists: cleanWorktree ? fs.existsSync(cleanWorktree) : false,
+        repoRoot: stripExtendedPathPrefix(record.repo_root || ''),
         isolation: record.isolation, sandbox: record.sandbox, approvalPolicy: record.approval_policy || null,
         exitCode: record.exit_code,
       },
@@ -668,7 +757,7 @@ export class CodexStore {
     ) : new Map();
 
     // 4. Read latest turn + latest agent reply in thread_history_1.sqlite for loaded threads
-    const { latestTurnMap, durationMap, latestReplyMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
+    const { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
 
     // 5. Read console ops & collab bindings
     const recentOps = this.consoleDb.listOps({ limit: 80 });
@@ -696,6 +785,7 @@ export class CodexStore {
         goal: goalsMap.get(row.id) || null,
         dispatchTask: dispatchBySession.get(row.id) || null,
         latestTurn: latestTurnMap.get(row.id) || null,
+        latestReplyMeta: latestReplyMetaMap.get(row.id) || null,
         durationMs: durationMap.get(row.id) || 0,
         latestReplyText: latestReplyMap.get(row.id) || '',
         spawnEdge: spawnByChild.get(row.id) || null,
@@ -732,6 +822,8 @@ export class CodexStore {
       .map((t) => {
         const result = results.get(t.task_id);
         const linkedThread = byId.get(t.session_id || t.task_id);
+        const cleanRepo = stripExtendedPathPrefix(t.repo_root || t.original_cwd || '');
+        const cleanWt = stripExtendedPathPrefix(t.worktree_path || t.workdir || '');
         return {
           kind: 'dispatch',
           id: t.task_id,
@@ -739,17 +831,15 @@ export class CodexStore {
           threadId: linkedThread?.id || t.session_id || null,
           title:
             linkedThread?.title ||
-            `${path.basename(t.repo_root || t.original_cwd || '')} · ${t.task_id}`,
-          projectName: t.repo_root
-            ? path.basename(t.repo_root)
-            : path.basename(t.original_cwd || ''),
+            `${path.basename(cleanRepo)} · ${t.task_id}`,
+          projectName: cleanRepo ? path.basename(cleanRepo) : '',
           status: t.status || linkedThread?.status?.code || 'unknown',
           model: t.model || linkedThread?.model || '',
           effort: t.effort || '',
           difficulty: t.difficulty || '',
           branch: t.branch || '',
-          worktreePath: t.worktree_path || t.workdir || '',
-          repoRoot: t.repo_root || t.original_cwd || '',
+          worktreePath: cleanWt,
+          repoRoot: stripExtendedPathPrefix(t.repo_root || t.original_cwd || ''),
           isolation: t.isolation || '',
           sandbox: t.sandbox || '',
           approvalPolicy: t.approval_policy || null,
@@ -765,7 +855,7 @@ export class CodexStore {
           changedFiles: result?.report?.files_modified || result?.changed_files || [],
           verificationPassed: Boolean(result?.report?.verification_passed),
           risks: result?.report?.risks_or_followups || [],
-          worktreeExists: t.worktree_path ? fs.existsSync(t.worktree_path) : false,
+          worktreeExists: t.worktree_path ? fs.existsSync(stripExtendedPathPrefix(t.worktree_path)) : false,
         };
       })
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
@@ -821,7 +911,8 @@ export class CodexStore {
     const latestTurnMap = new Map();
     const durationMap = new Map();
     const latestReplyMap = new Map();
-    if (!threadIds.length) return { latestTurnMap, durationMap, latestReplyMap };
+    const latestReplyMetaMap = new Map();
+    if (!threadIds.length) return { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap };
 
     withReadOnlyDb(
       this.historyDbPath,
@@ -844,7 +935,7 @@ export class CodexStore {
         }
 
         const replyRows = db.prepare(`
-          SELECT ti.thread_id, ti.item_json
+          SELECT ti.thread_id, ti.turn_id, ti.item_json
           FROM thread_items ti
           INNER JOIN (
             SELECT thread_id, MAX(rollout_ordinal) AS max_ord
@@ -859,12 +950,17 @@ export class CodexStore {
         for (const r of replyRows) {
           const text = extractTextFromItem('agentMessage', r.item_json);
           if (text) latestReplyMap.set(r.thread_id, text);
+          const parsed = parseItemJson(r.item_json);
+          latestReplyMetaMap.set(r.thread_id, {
+            turnId: r.turn_id || null,
+            isFinal: parsed?.phase !== 'commentary',
+          });
         }
       },
       null, dbErrors
     );
 
-    return { latestTurnMap, durationMap, latestReplyMap };
+    return { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap };
   }
 
   /**
@@ -923,7 +1019,7 @@ export class CodexStore {
         db => db.prepare('SELECT COUNT(*) AS cnt FROM queued_items WHERE thread_id = ?').get(row.id)?.cnt || 0,
         0
       );
-      const { latestTurnMap, durationMap, latestReplyMap } = this._fetchThreadActivityBatch([row.id]);
+      const { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch([row.id]);
       const ops = this.consoleDb.listOps({ threadId: row.id, limit: 25 });
       const bindings = this.consoleDb.listBindings({ threadId: row.id, limit: 20 });
       const task = this._buildTaskCard(row, {
@@ -931,6 +1027,7 @@ export class CodexStore {
         goal,
         dispatchTask,
         latestTurn: latestTurnMap.get(row.id) || null,
+        latestReplyMeta: latestReplyMetaMap.get(row.id) || null,
         durationMs: durationMap.get(row.id) || 0,
         latestReplyText: latestReplyMap.get(row.id) || '',
         spawnEdge: stateMatch.spawnEdge,

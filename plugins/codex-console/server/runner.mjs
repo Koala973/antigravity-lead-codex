@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { resolveCodexBin, validateBinaryOverride } from './engine-config.mjs';
 import { redactSensitiveText } from './console-db.mjs';
-import { pathHasSymlink, realPath, sameResolvedPath } from './path-utils.mjs';
+import { pathHasSymlink, realPath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { safeGitArgs } from './git-args.mjs';
 import { consoleError, DIAGNOSE_BLOCKER_PROMPT, msg } from '../shared/server-messages.mjs';
 export { DIAGNOSE_BLOCKER_PROMPT } from '../shared/server-messages.mjs';
@@ -121,6 +121,73 @@ function dispatchStateDir() {
   return path.resolve(expandHome(raw));
 }
 
+export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFrom = null, pythonBin = null }) {
+  if (!dispatchFile || !taskId || !status || !fs.existsSync(dispatchFile)) return false;
+  let current;
+  try {
+    current = JSON.parse(fs.readFileSync(dispatchFile, 'utf8'));
+  } catch {
+    return false;
+  }
+  const existing = current?.tasks?.[taskId];
+  if (!existing || typeof existing !== 'object') return false;
+  if (onlyFrom && existing.status !== onlyFrom) return false;
+  const nowIso = new Date().toISOString();
+  const stateDir = path.dirname(dispatchFile);
+  const lockFile = path.join(stateDir, 'state.lock');
+  const py = pythonBin || resolvePythonBin();
+  if (py) {
+    const pyScript = [
+      'import json, os, pathlib, sys, time',
+      'sf, lf = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])',
+      'tid, nxt, only, now = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]',
+      'lf.parent.mkdir(parents=True, exist_ok=True)',
+      'with open(lf, "a+", encoding="utf-8") as lfh:',
+      '  if os.name == "nt":',
+      '    import msvcrt',
+      '    lfh.seek(0, os.SEEK_END)',
+      '    if lfh.tell() == 0: lfh.write("0"); lfh.flush()',
+      '    dl = time.monotonic() + 3.0',
+      '    while True:',
+      '      try: lfh.seek(0); msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1); break',
+      '      except OSError:',
+      '        if time.monotonic() >= dl: raise',
+      '        time.sleep(0.02)',
+      '  else:',
+      '    import fcntl; fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)',
+      '  try:',
+      '    data = json.loads(sf.read_text(encoding="utf-8")) if sf.exists() else {}',
+      '    t = (data.get("tasks") or {}).get(tid)',
+      '    if not isinstance(t, dict) or (only and t.get("status") != only): raise SystemExit(2)',
+      '    t["status"] = nxt; t["updated_at"] = now',
+      '    tmp = sf.with_suffix(".tmp." + str(os.getpid()))',
+      '    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")',
+      '    tmp.replace(sf)',
+      '  finally:',
+      '    if os.name == "nt": lfh.seek(0); msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)',
+      '    else: fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)',
+    ].join('\n');
+    const res = spawnSync(py, ['-c', pyScript, dispatchFile, lockFile, taskId, status, onlyFrom || '', nowIso], {
+      stdio: 'ignore', timeout: 4000, windowsHide: true,
+    });
+    if (res.status === 0) return true;
+    if (res.status === 2) return false;
+  }
+  try {
+    const latest = JSON.parse(fs.readFileSync(dispatchFile, 'utf8'));
+    const task = latest?.tasks?.[taskId];
+    if (!task || typeof task !== 'object' || (onlyFrom && task.status !== onlyFrom)) return false;
+    task.status = status;
+    task.updated_at = nowIso;
+    const tmp = `${dispatchFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(latest, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, dispatchFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 
 function isWorkingPython(bin) {
   if (!bin || hasControlChars(bin)) return false;
@@ -206,9 +273,10 @@ export function buildExecEnv({ includeDispatchVars = false, extraEnv = null } = 
 }
 
 function safeCwd(cwd) {
-  if (cwd && fs.existsSync(cwd)) {
+  const clean = stripExtendedPathPrefix(cwd);
+  if (clean && fs.existsSync(clean)) {
     try {
-      if (fs.statSync(cwd).isDirectory()) return cwd;
+      if (fs.statSync(clean).isDirectory()) return clean;
     } catch {
       // fallback
     }
@@ -365,7 +433,7 @@ export class CodexRunner {
     }
   }
 
-  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, onClose, threadId = null, taskId = null }) {
+  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, onClose, threadId = null, taskId = null, syncDispatchState = false }) {
     let child;
     try {
       child = spawnNormalized(bin, args, {
@@ -390,6 +458,7 @@ export class CodexRunner {
       settled: false,
       threadId,
       taskId,
+      syncDispatchState,
     };
     this.activeOps.set(opId, entry);
 
@@ -437,6 +506,16 @@ export class CodexRunner {
         errorText = msg('Execution exceeded {0}s; the process group was terminated.', Math.round(timeoutMs / 1000)) + (stderr.trim() ? `\n${stderr.trim()}` : '');
       }
 
+      if (entry.syncDispatchState && entry.taskId && status !== 'succeeded') {
+        updateDispatchTaskStatus({
+          dispatchFile: path.join(dispatchStateDir(), 'state.json'),
+          taskId: entry.taskId,
+          status,
+          onlyFrom: 'running',
+          pythonBin: this.pythonBin,
+        });
+      }
+
       onClose({
         status,
         outputText: stdout.trim(),
@@ -472,6 +551,15 @@ export class CodexRunner {
     entry.stopReason = reason;
     if (entry.timeoutHandle) clearTimeout(entry.timeoutHandle);
     entry.killTimer = killProcessTree(entry.child);
+    if (entry.syncDispatchState && entry.taskId) {
+      updateDispatchTaskStatus({
+        dispatchFile: path.join(dispatchStateDir(), 'state.json'),
+        taskId: entry.taskId,
+        status: 'stopped',
+        onlyFrom: 'running',
+        pythonBin: this.pythonBin,
+      });
+    }
     const updated = this.consoleDb.finishOp(opId, {
       status: 'stopped',
       errorText: reason,
@@ -502,6 +590,15 @@ export class CodexRunner {
       entry.stopReason = reason;
       if (entry.timeoutHandle) clearTimeout(entry.timeoutHandle);
       killProcessTree(entry.child);
+      if (entry.syncDispatchState && entry.taskId) {
+        updateDispatchTaskStatus({
+          dispatchFile: path.join(dispatchStateDir(), 'state.json'),
+          taskId: entry.taskId,
+          status: 'interrupted',
+          onlyFrom: 'running',
+          pythonBin: this.pythonBin,
+        });
+      }
       this.activeOps.delete(opId);
       try {
         this.consoleDb.finishOp(opId, {
@@ -600,7 +697,7 @@ export class CodexRunner {
       if (network) args.push('--network', '--network-approved');
       this._startManagedProcess({
         opId: op.id,
-        threadId, taskId,
+        threadId, taskId, syncDispatchState: true,
         bin: this.pythonBin,
         args,
         cwd: dir,
@@ -727,6 +824,7 @@ export class CodexRunner {
     this._startManagedProcess({
       opId: op.id,
       taskId,
+      syncDispatchState: true,
       bin: this.pythonBin,
       args,
       cwd: dir,
@@ -816,7 +914,8 @@ export class CodexRunner {
     } catch { return null; }
   }
 
-  async inspectGit(cwd) {
+  async inspectGit(rawCwd) {
+    const cwd = stripExtendedPathPrefix(rawCwd);
     if (!cwd || !fs.existsSync(cwd)) {
       return { isGit: false, error: msg('Working directory is missing or was cleaned.'), cwd };
     }
@@ -837,26 +936,32 @@ export class CodexRunner {
     }
     try {
       const env = buildExecEnv();
-      const git = (...args) => execFileAsync('git', safeGitArgs(args), { cwd, env, timeout: 5000, windowsHide: true });
+      const git = (args, globalArgs = []) => execFileAsync('git', safeGitArgs(args, globalArgs), { cwd, env, timeout: 5000, windowsHide: true });
       const [{ stdout: branch }, { stdout: status }, { stdout: diffStat }] = await Promise.all([
-        git('rev-parse', '--abbrev-ref', 'HEAD'),
-        git('status', '--short'),
-        git('diff', '--stat'),
+        git(['rev-parse', '--abbrev-ref', 'HEAD']),
+        git(['status', '--porcelain=v1', '-z'], ['-c', 'core.quotepath=false']),
+        git(['diff', '--stat']),
       ]);
-      const files = status
-        .split('\n')
-        .map((l) => l.trimEnd())
-        .filter(Boolean)
-        .map((line) => ({
-          xy: line.slice(0, 2).trim() || 'M',
-          file: line.slice(3).trim(),
-          absPath: path.join(cwd, line.slice(3).trim()),
-        }));
+      const tokens = status.split('\0');
+      const files = [];
+      const shortLines = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4) continue;
+        const rawXY = entry.slice(0, 2);
+        const filePath = entry.slice(3);
+        const isRename = rawXY[0] === 'R' || rawXY[0] === 'C' || rawXY[1] === 'R' || rawXY[1] === 'C';
+        const origPath = isRename ? (tokens[++i] || '') : '';
+        const display = origPath ? `${origPath} -> ${filePath}` : filePath;
+        const xy = rawXY.trim() || 'M';
+        files.push({ xy, file: display, absPath: path.join(cwd, filePath) });
+        shortLines.push(`${rawXY} ${display}`);
+      }
       return {
         isGit: true,
         cwd,
         branch: branch.trim(),
-        statusShort: status.trim(),
+        statusShort: shortLines.join('\n'),
         diffStat: diffStat.trim(),
         files,
         hasBlackboard: Boolean(blackboardPath), blackboardPath, blackboardPreview,

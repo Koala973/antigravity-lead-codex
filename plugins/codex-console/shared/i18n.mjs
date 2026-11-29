@@ -216,6 +216,7 @@ const zhCN = {
   "Reviewing": "审阅中",
   "Parse error": "解析失败",
   "Unknown": "未知",
+  "Interrupted": "已中断",
   "Queued": "已排队",
   "Succeeded": "已成功",
   "Shared": "共同负责",

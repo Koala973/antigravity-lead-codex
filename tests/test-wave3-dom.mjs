@@ -352,3 +352,79 @@ test('diagnostics use the host download capability and expose the structured err
   await until(() => get('[data-diff-thread] [role="alert"]'), 'localized Diff error');
   assert.equal(get('[data-diff-thread] [role="alert"]').textContent, '本地化错误');
 });
+
+test('per-tab search isolation, dispatch_review/interrupted labels, Windows URIs, Escape modals, and hiding last task', async context => {
+  const winFile = 'E:\\0.PD\\2-Google\\T3code\\app file.js';
+  const { window, get, click, rpc, calls, model } = await mount(context, {
+    overrides: {
+      console_snapshot: (_args, m) => ({
+        connected: true,
+        stats: { visibleThreads: m.task.hidden ? 0 : 1, runningCount: 0, runningOpsCount: 0, goalBlockedCount: 0, managedCount: 1, collabCount: 0 },
+        tasks: [m.task],
+        managedAgents: [m.agent],
+        uiPrefs: m.prefs,
+      }),
+      get_codex_task_detail: (_args, m) => ({
+        task: m.task,
+        messages: m.messages,
+        ops: m.ops,
+        git: {
+          isGit: true,
+          cwd: 'E:\\0.PD\\2-Google\\T3code',
+          branch: 'main',
+          files: [{ xy: 'M', file: 'app file.js', absPath: winFile }],
+        },
+      }),
+      console_diff: () => ({
+        files: [{ xy: 'M', file: 'app file.js', absPath: winFile, patch }],
+      }),
+      console_toggle_pin: ({ pinned, hidden, customTitle }, m) => {
+        if (pinned !== undefined) m.task.pinned = Boolean(pinned);
+        if (hidden !== undefined) m.task.hidden = Boolean(hidden);
+        if (customTitle !== undefined) m.task.customTitle = customTitle || null;
+        return { ok: true };
+      },
+    },
+  });
+  model.ops = [{
+    id: 'op-rev', opType: 'dispatch_review', status: 'interrupted',
+    prompt: 'Review changes', startedAt: now, outputText: '', errorText: 'Shutdown',
+  }];
+  click('#btnRefresh');
+  await until(() => calls.filter(c => c.name === 'console_snapshot').length >= 2, 'refresh ops');
+
+  // 1. Per-tab search isolation
+  const search = get('#searchInput');
+  search.value = 'Example';
+  search.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click('#tab-subagents');
+  assert.equal(get('#searchInput').value, '');
+  assert.ok(get('[data-select-agent="' + AGENT + '"]'));
+  click('#tab-tasks');
+  assert.equal(get('#searchInput').value, 'Example');
+
+  // 2. dispatch_review & interrupted op labels in Diagnostics
+  click('[data-subtab="ops"]');
+  await until(() => get('.op-card .msg-role'), 'op card');
+  assert.match(get('.op-card .msg-role').textContent, /Code review · Interrupted/);
+
+  // 3. Windows path normalization in openFile URI
+  click('[data-subtab="git"]');
+  await until(() => get('[data-open-file]'), 'open file button');
+  click('[data-open-file]');
+  await until(() => rpc.some(r => r.method === 'com.google.antigravity/toggle-aux-pane'), 'toggle-aux-pane rpc');
+  const aux = rpc.find(r => r.method === 'com.google.antigravity/toggle-aux-pane');
+  assert.equal(aux.params.uri, 'file:///E:/0.PD/2-Google/T3code/app%20file.js');
+
+  // 4. Rename modal closes on Escape
+  click('#btnRenameTask');
+  assert.ok(get('#renameForm'));
+  window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await until(() => !get('#renameForm'), 'escape closed modal');
+
+  // 5. Hiding the last visible task clears detail pane selection
+  click('#btnDetailHide');
+  await until(() => calls.some(c => c.name === 'console_toggle_pin' && c.args.hidden === true), 'hidden toggle');
+  await until(() => get('.detail-pane .detail-empty'), 'cleared detail pane');
+  assert.match(get('.detail-pane .detail-empty').textContent, /Select a task/);
+});

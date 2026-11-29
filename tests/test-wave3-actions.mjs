@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { registerConsoleActions } from '../plugins/codex-console/server/console-actions.mjs';
 import { safeGitArgs } from '../plugins/codex-console/server/git-args.mjs';
-import { realPath, samePath } from '../plugins/codex-console/server/path-utils.mjs';
+import { pathHasSymlink, realPath, samePath } from '../plugins/codex-console/server/path-utils.mjs';
 
 const plugin = fileURLToPath(new URL('../plugins/codex-console/', import.meta.url));
 const require = createRequire(path.join(plugin, 'package.json'));
@@ -139,6 +139,10 @@ test('managed actions over MCP stdio', async t => {
       write(wt, 'tracked.txt', 'after\n');
       try {
         for (const key of keys) git(repo, 'config', '--local', key, path.join(tmp, 'missing-helper').replaceAll('\\', '/'));
+        assert.equal(pathHasSymlink(path.parse(wt).root), false);
+        if (process.platform === 'win32') {
+          assert.equal(pathHasSymlink('\\\\?\\' + wt), false);
+        }
         const { git: inspect } = await data('console_git_inspect', { threadId });
         assert.equal(inspect.isGit, true);
         assert.match(inspect.statusShort, /M tracked\.txt/);
@@ -216,6 +220,8 @@ test('managed actions over MCP stdio', async t => {
         await error('console_stop', { threadId: 'action-th' }, 'session_not_found');
         assert.equal((await data('console_stop', { threadId })).stopped, true);
         assert.equal((await data('console_get_op', { opId: op.id })).op.status, 'stopped');
+        const syncedState = JSON.parse(fs.readFileSync(path.join(state, 'state.json'), 'utf8'));
+        assert.equal(syncedState.tasks[taskId].status, 'stopped');
         assert.equal(db.prepare("SELECT status FROM console_ops WHERE id='foreign'").get().status, 'running');
         process.kill(outsider.pid, 0);
       } finally { db.close(); save(); }
@@ -284,6 +290,8 @@ test('managed actions over MCP stdio', async t => {
       save({ worktree_path: repo });
       try { await error('console_clean_worktree', { threadId, confirmUnmerged: true }, 'unsafe_path'); } finally { save(); }
       assert.equal((await clean({ confirmUnmerged: true })).cleaned, true);
+      const afterCleanState = JSON.parse(fs.readFileSync(path.join(state, 'state.json'), 'utf8'));
+      assert.equal(afterCleanState.tasks[taskId].status, 'cleaned');
       assert.ok(fs.existsSync(repo) && !fs.existsSync(wt));
       assert.ok(!git(repo, 'branch', '--list', branch));
       git(repo, 'worktree', 'add', '-b', branch, wt);

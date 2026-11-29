@@ -7,6 +7,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { buildThreadProgress, summarizeEnglishToChinese } from '../plugins/codex-console/server/progress-summary.mjs';
+import { CodexStore } from '../plugins/codex-console/server/codex-store.mjs';
+import { ConsoleDB } from '../plugins/codex-console/server/console-db.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -686,10 +688,106 @@ print(json.dumps(payload))
     const pendingAsk = await client.call('ask_codex_readonly', { threadId: 'pending', prompt: 'Status?' });
     assert.equal(pendingAsk.isError, true);
     assert.match(pendingAsk.content[0].text, /no linked Codex session/);
+    await testStaleAndDesktopStatusTransitions();
     console.log('[PASS] Codex MCP tools, progress and traces, model discovery, SQLite preferences, terminal states and execution arguments.');
   } finally {
     if (client) await client.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+async function testStaleAndDesktopStatusTransitions() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-status-test-'));
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevDispatchDir = process.env.AGY_DISPATCH_STATE_DIR;
+  const codexHome = path.join(dir, 'codex');
+  const dispatchDir = path.join(dir, 'dispatch');
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(dispatchDir, { recursive: true });
+  fs.writeFileSync(path.join(dispatchDir, 'state.json'), JSON.stringify({ tasks: {} }));
+  const consoleDb = new ConsoleDB(dataDir);
+  try {
+    process.env.CODEX_HOME = codexHome;
+    process.env.AGY_DISPATCH_STATE_DIR = dispatchDir;
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const oldMs = nowMs - 4 * 60 * 60 * 1000;
+    const oldSec = Math.floor(oldMs / 1000);
+
+    const stateDb = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+    stateDb.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, metadata TEXT, position INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER);
+      CREATE TABLE project_roots (project_id TEXT, position INTEGER, path TEXT);
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+        created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, thread_source TEXT,
+        originator TEXT, cwd TEXT, title TEXT, name TEXT, preview TEXT,
+        tokens_used INTEGER, archived INTEGER, is_pinned INTEGER, git_branch TEXT,
+        git_sha TEXT, model TEXT, reasoning_effort TEXT, agent_nickname TEXT,
+        agent_role TEXT, agent_path TEXT, project_id TEXT, history_mode TEXT
+      );
+    `);
+    const rootCwd = process.platform === 'win32' ? '\\\\?\\E:\\DemoRepo\\Sub' : '/demo/repo';
+    const insertThread = stateDb.prepare(`
+      INSERT INTO threads VALUES (?, '', ?, ?, ?, ?, 'vscode', 'user', 'codex_work_desktop', ?, ?, NULL, '', 0, ?, 0, 'main', NULL, 'gpt-6.2-sol', NULL, NULL, NULL, NULL, NULL, 'paginated')
+    `);
+    insertThread.run('th-archived-inprog', nowSec - 20, nowSec - 10, nowMs - 20000, nowMs - 10000, rootCwd, 'Archived running', 1);
+    insertThread.run('th-stale-no-reply', oldSec, oldSec, oldMs, oldMs, rootCwd, 'Stale interrupted', 0);
+    insertThread.run('th-stale-final', oldSec, oldSec, oldMs, oldMs, rootCwd, 'Stale final', 0);
+    insertThread.run('th-fresh-live', nowSec - 20, nowSec - 10, nowMs - 20000, nowMs - 10000, rootCwd, 'Fresh live', 0);
+    insertThread.run('th-desktop-done', nowSec - 30, nowSec - 5, nowMs - 30000, nowMs - 5000, rootCwd, 'Desktop done', 0);
+    insertThread.run('th-desktop-stopped', nowSec - 30, nowSec - 5, nowMs - 30000, nowMs - 5000, rootCwd, 'Desktop interrupted', 0);
+    stateDb.close();
+
+    const histDb = new DatabaseSync(path.join(codexHome, 'thread_history_1.sqlite'));
+    histDb.exec(`
+      CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER, duration_ms INTEGER);
+      CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_type TEXT, item_json TEXT);
+    `);
+    const insTurn = histDb.prepare('INSERT INTO thread_turns VALUES (?, ?, 1, ?, NULL, ?, NULL, NULL)');
+    insTurn.run('th-archived-inprog', 't1', 'inProgress', nowSec - 15);
+    insTurn.run('th-stale-no-reply', 't1', 'inProgress', oldSec);
+    insTurn.run('th-stale-final', 't1', 'inProgress', oldSec);
+    insTurn.run('th-fresh-live', 't1', 'inProgress', nowSec - 15);
+    insTurn.run('th-desktop-done', 't1', 'completed', nowSec - 25);
+    insTurn.run('th-desktop-stopped', 't1', 'interrupted', nowSec - 25);
+
+    histDb.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'th-stale-final', 't1', 'i1', 1, oldMs + 1000, 'agentMessage', JSON.stringify({ text: 'Final summary.' })
+    );
+    histDb.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'th-desktop-done', 't1', 'i1', 1, nowMs - 20000, 'agentMessage', JSON.stringify({ phase: 'commentary', text: 'First step.' })
+    );
+    histDb.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'th-desktop-done', 't1', 'i2', 2, nowMs - 10000, 'agentMessage', JSON.stringify({ text: 'Done step.' })
+    );
+    histDb.close();
+
+    const store = new CodexStore(consoleDb);
+    const snap = store.getSnapshot();
+    const statusOf = id => snap.tasks.find(t => t.id === id)?.status.code;
+    assert.equal(statusOf('th-archived-inprog'), 'archived');
+    assert.equal(statusOf('th-stale-no-reply'), 'stopped');
+    assert.equal(statusOf('th-stale-final'), 'completed');
+    assert.equal(statusOf('th-fresh-live'), 'running');
+    assert.equal(statusOf('th-desktop-done'), 'completed');
+    assert.equal(statusOf('th-desktop-stopped'), 'stopped');
+    assert.equal(snap.stats.runningCount, 1);
+
+    if (process.platform === 'win32') {
+      const winTask = snap.tasks.find(t => t.id === 'th-desktop-done');
+      assert.equal(winTask.cwd, 'E:\\DemoRepo\\Sub');
+    }
+    const desktopDetail = store.getThreadDetail('th-desktop-done');
+    assert.equal(desktopDetail.progress.completedSteps, desktopDetail.progress.totalSteps);
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevDispatchDir === undefined) delete process.env.AGY_DISPATCH_STATE_DIR;
+    else process.env.AGY_DISPATCH_STATE_DIR = prevDispatchDir;
+    consoleDb.db.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
