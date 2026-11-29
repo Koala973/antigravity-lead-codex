@@ -37,7 +37,7 @@ Open Antigravity, click **`+`** in the right side pane, and select **Antigravity
 
 ### Release Tarball (Prebuilt UI)
 
-Once the release is published, download the tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Koala973/antigravity-lead-codex/releases). Verify the SHA-256 checksum before installing. `--no-build` reuses the bundled UI instead of running Vite; `npm ci --omit=dev` still installs production dependencies, so this is not an offline bundle.
+Download the tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Koala973/antigravity-lead-codex/releases). Verify the SHA-256 checksum before installing. `--no-build` reuses the bundled UI instead of running Vite; `npm ci --omit=dev` still installs production dependencies, so this is not an offline bundle.
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt

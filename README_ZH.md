@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/mai
 
 ### Release 压缩包（预构建 UI）
 
-版本发布后，从 [GitHub Releases](https://github.com/Koala973/antigravity-lead-codex/releases) 下载压缩包和 `SHA256SUMS.txt`，安装前校验 SHA-256。`--no-build` 会复用包内 UI，不再运行 Vite；`npm ci --omit=dev` 仍需安装生产依赖，因此这不是离线安装包。
+从 [GitHub Releases](https://github.com/Koala973/antigravity-lead-codex/releases) 下载压缩包和 `SHA256SUMS.txt`，安装前校验 SHA-256。`--no-build` 会复用包内 UI，不再运行 Vite；`npm ci --omit=dev` 仍需安装生产依赖，因此这不是离线安装包。
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
