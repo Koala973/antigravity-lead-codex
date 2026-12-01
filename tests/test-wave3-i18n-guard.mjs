@@ -63,4 +63,23 @@ assert.equal(
   `Add missing zh-CN UI translations to plugins/codex-console/shared/i18n.mjs:\n${[...missingUiKeys].sort().join('\n')}`,
 );
 
+// Guard: never instruct users that merely closing/reopening the side-pane panel reloads the MCP backend
+const misleadingRe = /Close this panel and open Antigravity Lead Codex again|请关闭当前插件面板，并在插件入口重新打开|Close and reopen the plugin\./;
+const misleadingHits = [];
+for (const file of [
+  ...sources(path.join(consoleRoot, 'server')),
+  ...sources(path.join(consoleRoot, 'ui')),
+  ...sources(path.join(consoleRoot, 'shared')),
+]) {
+  const text = readFileSync(file, 'utf8');
+  if (misleadingRe.test(text)) {
+    misleadingHits.push(path.relative(root, file));
+  }
+}
+assert.equal(
+  misleadingHits.length,
+  0,
+  `Closing/reopening the side pane does not restart the MCP server. Instruct users to restart the MCP server, toggle the plugin off/on, or restart Antigravity instead:\n${misleadingHits.join('\n')}`,
+);
+
 console.log('English source, locale boundaries, and zh-CN catalog completeness verified.');

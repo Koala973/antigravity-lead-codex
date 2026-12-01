@@ -565,13 +565,15 @@ test('settings update card checks silently when due, shows tab badge, applies up
   await until(() => get('#updateRestartBanner'), 'restart prompt banner');
   assert.equal(get('#updateStatusPill').textContent, 'Restart needed');
   assert.ok(get('#tab-settings .nav-dot.restart'));
-  assert.match(get('#updateRestartBanner').textContent, /Close this panel and open Antigravity Lead Codex again/);
+  assert.match(get('#updateRestartBanner').textContent, /restart codex-console in MCP Servers settings/);
+  assert.doesNotMatch(get('#updateRestartBanner').textContent, /Close this panel and open Antigravity Lead Codex again/);
   assert.equal(get('#btnCheckUpdate'), null);
 
   // Localized Chinese restart instructions, short badge, and Chinese-only release notes
   select('#uiLocale', 'zh-CN');
   await until(() => !get('#uiLocale').disabled && get('#updateStatusPill').textContent === '待重启', 'Chinese restart UI');
-  assert.match(get('#updateRestartBanner').textContent, /请关闭当前插件面板，并在插件入口重新打开/);
+  assert.match(get('#updateRestartBanner').textContent, /仅关闭并重开侧栏不会重启后台服务/);
+  assert.match(get('#updateRestartBanner').textContent, /MCP 服务设置中重启 codex-console/);
   assert.equal(get('.rn-heading').textContent, '新增');
   assert.match(get('.rn-content').textContent, /更快的更新体验/);
   assert.doesNotMatch(get('.rn-content').textContent, /What's New|##|\*\*/);

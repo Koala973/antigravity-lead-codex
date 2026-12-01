@@ -333,6 +333,44 @@ function tarRelativeArg(baseDir, targetPath) {
   return targetPath;
 }
 
+export function isLoopbackAddress(rawAddr) {
+  const value = String(rawAddr || '').trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(value) ? value : `http://${value}`);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export async function triggerAntigravityHotReload({
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  serverName = 'codex-console_codex_console',
+} = {}) {
+  const token = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!token || typeof fetchImpl !== 'function') return false;
+  const lsAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387').trim();
+  if (!isLoopbackAddress(lsAddr)) return false;
+  const base = /^https?:\/\//i.test(lsAddr) ? lsAddr.replace(/\/+$/, '') : `http://${lsAddr}`;
+  try {
+    const res = await fetchImpl(`${base}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-codeium-csrf-token': token,
+      },
+      body: JSON.stringify({ serverName }),
+      signal: AbortSignal.timeout(3000),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
 export class PluginUpdater {
   constructor({
     pluginRoot,
@@ -344,6 +382,9 @@ export class PluginUpdater {
     fetchImpl = null,
     configDir = null,
     nowFn = () => Date.now(),
+    env = process.env,
+    hotReloadFn = null,
+    hotReloadDelayMs = 400,
   } = {}) {
     this.pluginRoot = pluginRoot ? path.resolve(pluginRoot) : null;
     this.currentVersion = parseSemver(currentVersion)?.raw || String(currentVersion || '0.0.0');
@@ -356,6 +397,9 @@ export class PluginUpdater {
     this.fetchImpl = fetchImpl || globalThis.fetch;
     this.explicitConfigDir = configDir ? path.resolve(configDir) : null;
     this.nowFn = nowFn;
+    this.env = env || process.env;
+    this.hotReloadFn = typeof hotReloadFn === 'function' ? hotReloadFn : null;
+    this.hotReloadDelayMs = Number.isFinite(hotReloadDelayMs) && hotReloadDelayMs >= 0 ? hotReloadDelayMs : 400;
 
     this.applying = false;
     this.appliedUpdate = null;
@@ -431,6 +475,7 @@ export class PluginUpdater {
       releaseNotes: cached?.releaseNotes || '',
       hasUpdate,
       restartRequired: Boolean(pendingVersion),
+      reloadTriggered: Boolean(this.appliedUpdate?.reloadTriggered),
       checkedAtMs,
       autoCheckDue,
       installedComponents,
@@ -780,6 +825,27 @@ export class PluginUpdater {
         throw installErr;
       }
 
+      const canLiveReload = Boolean(
+        this.hotReloadFn || (
+          this.env?.ANTIGRAVITY_CSRF_TOKEN &&
+          !this.explicitConfigDir &&
+          this.apiBaseUrl === DEFAULT_GITHUB_API_BASE &&
+          this.pluginRoot &&
+          samePhysicalPath(this.pluginRoot, consoleDest)
+        )
+      );
+      let reloadTriggered = false;
+      if (canLiveReload) {
+        reloadTriggered = true;
+        const invokeReload = this.hotReloadFn
+          ? () => this.hotReloadFn()
+          : () => triggerAntigravityHotReload({ env: this.env, fetchImpl: this.fetchImpl });
+        const timer = setTimeout(() => {
+          Promise.resolve(invokeReload()).catch(() => {});
+        }, this.hotReloadDelayMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+
       this.appliedUpdate = {
         fromVersion: previousVersion,
         toVersion: extractedVersion,
@@ -787,6 +853,7 @@ export class PluginUpdater {
         updatedComponents,
         checksumVerified,
         depsReinstalled,
+        reloadTriggered,
       };
       this.applying = false;
 
@@ -799,6 +866,7 @@ export class PluginUpdater {
         checksumVerified,
         depsReinstalled,
         restartRequired: true,
+        reloadTriggered,
         updateInfo: this.getCachedState({ autoEnabled }),
       };
     } finally {

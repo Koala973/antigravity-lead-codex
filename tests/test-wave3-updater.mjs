@@ -11,11 +11,13 @@ import {
   PluginUpdater,
   compareSemver,
   isAllowedReleaseUrl,
+  isLoopbackAddress,
   parseRepoSlug,
   parseSemver,
   parseSha256Sums,
   resolveTarBin,
   resolveTargetConfigDir,
+  triggerAntigravityHotReload,
   validateTarEntries,
 } from '../plugins/codex-console/server/updater.mjs';
 import { parseReleaseNotes } from '../plugins/codex-console/shared/release-notes.mjs';
@@ -339,9 +341,96 @@ test('updater respects console-only install scope and rejects checksum mismatch 
     mode = 'good';
     const applied = await updater.applyUpdate();
     assert.equal(applied.updated, true);
+    assert.equal(applied.reloadTriggered, false, 'mock test updates must not trigger host live reload automatically');
     assert.deepEqual(applied.updatedComponents, ['codex-console']);
     assert.equal(fs.existsSync(path.join(configDir, 'plugins', 'codex-auto-router')), false);
     assert.equal(fs.existsSync(path.join(configDir, 'skills', 'multi-agent-dispatch')), false);
+  } finally {
+    if (mock) await mock.close();
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('hot-reload helper validates loopback address, sends CSRF header, and schedules reload after applyUpdate', async () => {
+  assert.equal(isLoopbackAddress('localhost:5387'), true);
+  assert.equal(isLoopbackAddress('127.0.0.1:5387'), true);
+  assert.equal(isLoopbackAddress('evil.example:5387'), false);
+
+  // Missing CSRF token or non-loopback address returns false without fetching
+  let fetchCalls = 0;
+  const stubFetch = async (url, init) => {
+    fetchCalls++;
+    return { ok: true, url, init };
+  };
+  assert.equal(await triggerAntigravityHotReload({ env: {}, fetchImpl: stubFetch }), false);
+  assert.equal(await triggerAntigravityHotReload({ env: { ANTIGRAVITY_CSRF_TOKEN: 'tok', ANTIGRAVITY_LS_ADDRESS: 'evil.example:5387' }, fetchImpl: stubFetch }), false);
+  assert.equal(fetchCalls, 0);
+
+  // Valid loopback + CSRF sends RefreshMcpServers with exact serverName
+  let captured = null;
+  const okReload = await triggerAntigravityHotReload({
+    env: { ANTIGRAVITY_CSRF_TOKEN: 'csrf-test-123', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387' },
+    fetchImpl: async (url, init) => {
+      captured = { url, init };
+      return { ok: true };
+    },
+  });
+  assert.equal(okReload, true);
+  assert.equal(captured.url, 'http://127.0.0.1:5387/exa.language_server_pb.LanguageServerService/RefreshMcpServers');
+  assert.equal(captured.init.headers['x-codeium-csrf-token'], 'csrf-test-123');
+  assert.deepEqual(JSON.parse(captured.init.body), { serverName: 'codex-console_codex_console' });
+
+  // PluginUpdater schedules hotReloadFn asynchronously after applyUpdate returns
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'alc-upd-reload-'));
+  const db = new ConsoleDB(path.join(tmp, 'data'));
+  let mock;
+  try {
+    const configDir = path.join(tmp, 'gemini-config');
+    const consoleDir = seedInstalledConfig(configDir, { version: '2.0.0', withRouter: false, withSkill: false });
+    const pkg = makeReleaseTarball(tmp, { version: '2.1.0' });
+    mock = await startMockReleaseServer((req, res) => {
+      if (req.url === '/repos/Koala973/antigravity-lead-codex/releases/latest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          tag_name: 'v2.1.0',
+          assets: [
+            { name: pkg.assetName, browser_download_url: `${mock.baseUrl}/download/${pkg.assetName}`, size: pkg.buffer.length },
+            { name: 'SHA256SUMS.txt', browser_download_url: `${mock.baseUrl}/download/SHA256SUMS.txt`, size: 120 },
+          ],
+        }));
+        return;
+      }
+      if (req.url === `/download/${pkg.assetName}`) {
+        res.writeHead(200, { 'Content-Type': 'application/gzip' });
+        res.end(pkg.buffer);
+        return;
+      }
+      if (req.url === '/download/SHA256SUMS.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(`${pkg.sha256}  ${pkg.assetName}\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    let reloaded = false;
+    const updater = new PluginUpdater({
+      pluginRoot: consoleDir,
+      currentVersion: '2.0.0',
+      consoleDb: db,
+      apiBaseUrl: mock.baseUrl,
+      configDir,
+      hotReloadDelayMs: 10,
+      hotReloadFn: async () => { reloaded = true; },
+    });
+    const res = await updater.applyUpdate();
+    assert.equal(res.updated, true);
+    assert.equal(res.reloadTriggered, true);
+    assert.equal(res.updateInfo.reloadTriggered, true);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(reloaded, true);
   } finally {
     if (mock) await mock.close();
     db.close();

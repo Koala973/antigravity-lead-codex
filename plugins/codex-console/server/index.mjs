@@ -525,7 +525,7 @@ server.registerTool(
     const uiPrefs = consoleDb.getUiPrefs();
     const updateInfo = await updater.checkForUpdates({ force, autoEnabled: uiPrefs.autoCheckUpdates });
     const summary = updateInfo.restartRequired
-      ? msg("Update v{0} installed. Close and reopen the plugin.", updateInfo.installedVersion)
+      ? msg("Update v{0} installed. Restart the plugin service or Antigravity.", updateInfo.installedVersion)
       : updateInfo.hasUpdate
         ? msg("New version available: v{0}", updateInfo.latestVersion)
         : msg("Up to date (v{0})", updateInfo.currentVersion);
@@ -537,7 +537,7 @@ server.registerTool(
   'console_apply_update',
   {
     title: 'Install Latest Plugin Release',
-    description: "Download and verify the latest GitHub Release, update installed plugin components, and prompt for reopen (app only)",
+    description: "Download and verify the latest GitHub Release, update installed plugin components, and trigger or prompt a plugin service reload (app only)",
     inputSchema: z.object({}).strict(),
     _meta: APP_ONLY_META,
   },
@@ -545,7 +545,9 @@ server.registerTool(
     const uiPrefs = consoleDb.getUiPrefs();
     const result = await updater.applyUpdate({ autoEnabled: uiPrefs.autoCheckUpdates });
     const summary = result.updated
-      ? msg("Updated to v{0}. Close and reopen the plugin to finish.", result.installedVersion)
+      ? result.reloadTriggered
+        ? msg("Updated to v{0}. Reloading the plugin service now.", result.installedVersion)
+        : msg("Updated to v{0}. Restart the plugin service or Antigravity to finish.", result.installedVersion)
       : msg("Already on the latest version (v{0}).", result.installedVersion);
     return ok(summary, result);
   })

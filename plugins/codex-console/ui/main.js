@@ -507,7 +507,7 @@ async function checkPluginUpdates({ force = true, silent = false } = {}) {
     state.updateError = '';
     if (!silent) {
       if (state.updateInfo?.restartRequired) {
-        showToast(t('Update installed — close and reopen the plugin'));
+        showToast(t('Update installed — restart the plugin service'));
       } else if (state.updateInfo?.hasUpdate) {
         showToast(t('New version v{version} available', { version: state.updateInfo.latestVersion }));
       } else {
@@ -535,7 +535,9 @@ async function applyPluginUpdate() {
     if (res?.updateInfo) state.updateInfo = res.updateInfo;
     state.updateError = '';
     if (res?.updated) {
-      showToast(t('Updated to v{version}. Close and reopen the plugin.', { version: res.installedVersion }));
+      showToast(res.reloadTriggered
+        ? t('Updated to v{version}. Reloading the plugin service — reopen this panel shortly.', { version: res.installedVersion })
+        : t('Updated to v{version}. Restart the plugin service or Antigravity to load it.', { version: res.installedVersion }));
     } else if (res?.alreadyUpToDate) {
       showToast(t('Already on the latest version'));
     }
@@ -1844,8 +1846,10 @@ function renderUpdateCard() {
       </div>
       ${status === 'restart_required' ? `
         <div class="update-restart-banner" id="updateRestartBanner" role="status">
-          <strong>${t('Update complete — close and reopen the plugin')}</strong>
-          <p>${t('Version v{version} has been installed ({components}). Close this panel and open Antigravity Lead Codex again from the plugins menu to load the new version.', { version: esc(installedVersion), components: esc(restartComponents) })}</p>
+          <strong>${info.reloadTriggered ? t('Update complete — reloading plugin service') : t('Update complete — restart required')}</strong>
+          <p>${info.reloadTriggered
+            ? t('Version v{version} has been installed ({components}). A live reload has been triggered — close and reopen this panel in a moment. If it still shows the old version, toggle the plugin off and on in Plugins or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })
+            : t('Version v{version} has been installed ({components}). Closing this side panel alone only refreshes the view and does not restart the background service. To load the new version, restart codex-console in MCP Servers settings, toggle the plugin off and on in Plugins, or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })}</p>
         </div>` : ''}
       ${hasNotes ? `
         <details class="update-notes" id="updateNotesDetails" ${state.updateNotesOpen ? 'open' : ''}>
@@ -2276,7 +2280,7 @@ function render() {
   const updStatus = effectiveUpdateStatus();
   const settingsDot = updStatus === 'restart_required' ? 'restart' : updStatus === 'update_available' ? 'available' : null;
   const settingsTip = updStatus === 'restart_required'
-    ? t('Update installed — close and reopen the plugin')
+    ? t('Update installed — restart the plugin service')
     : updStatus === 'update_available' && state.updateInfo?.latestVersion
       ? t('New version v{version} available', { version: state.updateInfo.latestVersion })
       : '';

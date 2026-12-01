@@ -55,7 +55,7 @@ On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-le
 - **Inline Diff & Send Review to Chat** — inspect changed files and send selected review context to your Antigravity chat.
 - **Managed Actions** — stop managed runs or background actions, clean worktrees, run code review, follow live event logs, and export redacted diagnostics. Use **Diagnostics** for read-only blocker analysis.
 - **English-first UI** — switch to Simplified Chinese (`zh-CN`) in settings without restarting.
-- **In-App Release Updates** — checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is out, verifies `SHA256SUMS.txt` on manual update, updates installed companion components, and prompts you to reopen the plugin.
+- **In-App Release Updates** — checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is out, verifies `SHA256SUMS.txt` on manual update, updates installed companion components, and triggers live reload or guides you to restart the plugin service.
 - **Pixel Violet Cat** — click the little cat in the toolbar to see it hop and show a “Meow~” bubble.
 
 ## Optional Power-User Add-ons

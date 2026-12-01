@@ -113,9 +113,9 @@ The MCP host must be able to start `node`. `bin/boot.mjs` can discover common nv
 3. Run the native Doctor command and inspect any handshake failure.
 4. Reopen Antigravity if installation-time hot reload was unavailable.
 
-### The side pane still shows an old UI
+### The side pane still shows an old UI or asks to restart after updating
 
-Close the **Antigravity Lead Codex** side-pane tab and reopen it through `+` → **Antigravity Lead Codex**. Antigravity can retain the loaded iframe while the tab remains open. For source development, rebuild with `npm run build:ui` in `plugins/codex-console` and verify that `dist/app.html` changed.
+Closing and reopening the **Antigravity Lead Codex** side-pane tab only refreshes the loaded frontend HTML (`dist/app.html`); it does **not** restart the background MCP server process (`codex-console_codex_console`). To load a newly installed backend version, restart `codex-console_codex_console` in Antigravity's **MCP Servers** settings, toggle **codex-console** off and back on in **Plugins / Customizations**, or restart Antigravity. For UI-only source development, rebuild with `npm run build:ui` in `plugins/codex-console` and verify that `dist/app.html` changed.
 
 ### `Codex state DB not found`, no tasks, or a schema warning
 

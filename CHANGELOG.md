@@ -7,7 +7,7 @@ All notable changes to **antigravity-lead-codex** will be documented in this fil
 ### English
 
 #### What's New
-- Added an in-app update card in Settings that checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is available, previews bilingual release notes, verifies `SHA256SUMS.txt` before installing, and prompts you to reopen the plugin.
+- Added an in-app update card in Settings that checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is available, previews bilingual release notes, verifies `SHA256SUMS.txt` before installing (using native `System32\tar.exe` and relative paths on Windows), and triggers MCP hot-reload when available or guides restarting the plugin service.
 - Added a task action menu in both the task list and detail header for settling or reopening tasks, renaming aliases, and copying full session IDs.
 - Added a subagent navigation bar inside task details displaying each child subagent's name, role, live status, and token usage, with one-click navigation into child sessions and back to the parent task.
 - Added two-step confirmation for force-cleaning worktrees that contain uncommitted or untracked files, and collapsible run logs for inspecting completed managed runs.
@@ -29,7 +29,7 @@ All notable changes to **antigravity-lead-codex** will be documented in this fil
 ### 简体中文
 
 #### 新增
-- 设置页新增内置版本检测与一键更新卡片，支持每 6 小时静默检查一次（可随时开关）、有新版本时在设置标签显示提醒角标、预览双语更新说明，并在校验完整性后同步更新已安装的配套组件。
+- 设置页新增内置版本检测与一键更新卡片，支持每 6 小时静默检查一次（可随时开关）、有新版本时在设置标签显示提醒角标、预览双语更新说明，并在校验完整性后同步更新已安装的配套组件（兼容 Windows 原生 `tar` 解压路径），安装后支持自动尝试热重载或指引重启插件服务使新版本生效。
 - 任务列表与详情顶栏新增更多操作菜单，支持快速收尾/取消收尾、重命名任务别名以及一键复制完整会话 ID。
 - 任务详情页新增子代理导航条，直观展示每个子代理的名称、角色、实时状态和令牌用量，点击可进入子代理详情并一键返回主任务。
 - 支持对包含未提交改动或未跟踪文件的工作树进行二次确认强制清理，并支持在受管任务结束后折叠回看运行日志。
