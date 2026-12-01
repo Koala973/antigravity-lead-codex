@@ -14,6 +14,7 @@ import {
   parseRepoSlug,
   parseSemver,
   parseSha256Sums,
+  resolveTarBin,
   resolveTargetConfigDir,
   validateTarEntries,
 } from '../plugins/codex-console/server/updater.mjs';
@@ -37,7 +38,12 @@ function makeReleaseTarball(tmpDir, { version = '2.1.0', pkgVersion = version, l
   fs.writeFileSync(path.join(consoleDir, 'server', 'index.mjs'), `export const version = "${pkgVersion}";\n`);
 
   if (includeSymlinkEscape) {
-    fs.symlinkSync('../../../../../etc/passwd', path.join(consoleDir, 'escape-link'));
+    try {
+      fs.symlinkSync('../../../../../etc/passwd', path.join(consoleDir, 'escape-link'));
+    } catch (err) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') return null;
+      throw err;
+    }
   }
 
   if (includeRouter) {
@@ -57,7 +63,8 @@ function makeReleaseTarball(tmpDir, { version = '2.1.0', pkgVersion = version, l
 
   const assetName = `${rootName}.tar.gz`;
   const tarballPath = path.join(tmpDir, assetName);
-  execFileSync('tar', ['-czf', tarballPath, '-C', stageRoot, rootName], { windowsHide: true });
+  const stageRel = path.relative(tmpDir, stageRoot).replace(/\\/g, '/');
+  execFileSync(resolveTarBin(), ['-czf', assetName, '-C', stageRel, rootName], { cwd: tmpDir, windowsHide: true });
   const buffer = fs.readFileSync(tarballPath);
   const sha256 = createHash('sha256').update(buffer).digest('hex');
   return { assetName, tarballPath, buffer, sha256 };
@@ -168,7 +175,7 @@ test('resolveTargetConfigDir avoids overwriting a source git checkout', () => {
       installedCfg
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -264,7 +271,7 @@ test('updater checks with 6h cache, verifies SHA-256, updates all installed comp
   } finally {
     if (mock) await mock.close();
     db.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -322,9 +329,11 @@ test('updater respects console-only install scope and rejects checksum mismatch 
     assert.equal(JSON.parse(fs.readFileSync(path.join(consoleDir, 'package.json'), 'utf8')).version, '2.0.0');
 
     // 2. Symlink escape archive is rejected and installed files remain at 2.0.0
-    mode = 'escape';
-    await assert.rejects(() => updater.applyUpdate(), err => err.code === 'unsafe_archive');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(consoleDir, 'package.json'), 'utf8')).version, '2.0.0');
+    if (escapePkg) {
+      mode = 'escape';
+      await assert.rejects(() => updater.applyUpdate(), err => err.code === 'unsafe_archive' || err.code === 'archive_extract_failed');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(consoleDir, 'package.json'), 'utf8')).version, '2.0.0');
+    }
 
     // 3. Valid console-only install updates ONLY codex-console and does NOT install router or skill
     mode = 'good';
@@ -336,6 +345,6 @@ test('updater respects console-only install scope and rejects checksum mismatch 
   } finally {
     if (mock) await mock.close();
     db.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

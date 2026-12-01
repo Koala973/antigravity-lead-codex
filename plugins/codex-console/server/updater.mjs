@@ -317,6 +317,22 @@ function resolveRepoFromPluginRoot(pluginRoot) {
   }
 }
 
+export function resolveTarBin() {
+  if (IS_WIN) {
+    const winTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(winTar)) return winTar;
+  }
+  return 'tar';
+}
+
+function tarRelativeArg(baseDir, targetPath) {
+  const rel = path.relative(baseDir, targetPath);
+  if (rel && !path.isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)) {
+    return rel.replace(/\\/g, '/');
+  }
+  return targetPath;
+}
+
 export class PluginUpdater {
   constructor({
     pluginRoot,
@@ -560,10 +576,13 @@ export class PluginUpdater {
 
   async _extractTarball(archivePath, extractDir) {
     const env = buildExecEnv();
-    const opts = { env, timeout: 60_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
+    const tarBin = resolveTarBin();
+    const workDir = path.dirname(archivePath);
+    const archiveArg = path.basename(archivePath);
+    const opts = { cwd: workDir, env, timeout: 60_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
     let listOut;
     try {
-      const res = await execFileAsync('tar', ['-tzf', archivePath], opts);
+      const res = await execFileAsync(tarBin, ['-tzf', archiveArg], opts);
       listOut = res.stdout;
     } catch {
       throw consoleError('archive_extract_failed', 'Could not inspect the downloaded release archive.');
@@ -573,7 +592,8 @@ export class PluginUpdater {
 
     fs.mkdirSync(extractDir, { recursive: true });
     try {
-      await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir], opts);
+      const extractArg = tarRelativeArg(workDir, extractDir);
+      await execFileAsync(tarBin, ['-xzf', archiveArg, '-C', extractArg], opts);
     } catch {
       throw consoleError('archive_extract_failed', 'Could not extract the downloaded release archive.');
     }
