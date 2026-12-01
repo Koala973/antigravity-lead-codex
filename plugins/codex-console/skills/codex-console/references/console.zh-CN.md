@@ -22,4 +22,4 @@ description: >-
    - `send_codex_message`: 向目标 Codex 会话投递指令，支持排队唤醒、同步续跑、`dispatch.py resume` 与 60 秒防重投保护。
    - `spawn_codex_worker`: 调用 `multi-agent-dispatch` 在隔离 Git Worktree（或非 Git 目录 `inplace`）中新建 Codex 受管子代理。
    - `manage_collab_binding`: 读写 `${PLUGIN_DATA}/console.sqlite` 中的 `Change / BLACKBOARD 任务 ↔ Codex 会话 ID` 绑定表（`ownerRole` 支持 `codex` / `antigravity` / `shared`）。
-   - `console_ui_prefs`: 读取、保存或重置本地偏好（`locale`、`uiStyle`、`catEnabled`、`catLinkTaskStatus`、`progressCardEnabled`、`traceDisplayMode`）。
+   - `console_ui_prefs`: 读取、保存或重置本地偏好（`locale`、`uiStyle`、`catEnabled`、`catLinkTaskStatus`、`progressCardEnabled`、`traceDisplayMode`、`autoCheckUpdates`）。

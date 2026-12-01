@@ -11,7 +11,7 @@ const STATUS = new Map([
   ['blocked', ['Blocked', 'warning']], ['limited', ['Quota limited', 'danger']],
   ['failed', ['Failed', 'danger']], ['paused', ['Paused', 'muted']],
   ['exec_done', ['Completed', 'success']], ['complete', ['Completed', 'success']],
-  ['completed', ['Completed', 'success']], ['stopped', ['Stopped', 'muted']], ['archived', ['Archived', 'muted']],
+  ['completed', ['Completed', 'success']], ['stopped', ['Stopped', 'muted']], ['interrupted', ['Interrupted', 'muted']], ['settled', ['Settled', 'muted']], ['archived', ['Archived', 'muted']],
 ]);
 const TRACES = new Set(['reasoning', 'commandExecution', 'mcpToolCall', 'webSearch', 'fileChange']);
 function compareItems(a, b) {
@@ -49,7 +49,7 @@ function planEntries(text) {
 
 function latestPlan(items) {
   const explicit = items.findLast(item => item.type === 'plan');
-  const candidates = [explicit, ...items.filter(item => ['agentMessage', 'userMessage'].includes(item.type)).reverse()];
+  const candidates = [explicit, ...items.filter(item => item.type === 'agentMessage').reverse()];
   for (const item of candidates) {
     if (!item) continue;
     const entries = planEntries(item.text);
@@ -83,7 +83,8 @@ function agentUpdates(items, locale) {
 }
 
 function planSteps(plan, items, turns, running, completed, failed, locale) {
-  const { entries } = plan;
+  const maxLen = locale === 'zh-CN' ? 44 : 100;
+  const entries = plan.entries.map(entry => ({ ...entry, title: short(entry.title, maxLen) }));
   if (entries[0].checked !== undefined) {
     const active = running ? entries.findIndex(entry => !entry.checked) : -1;
     return entries.map(({ title, checked }, i) => ({ title, status: checked ? 'done' : i === active ? 'in_progress' : 'pending' }));
@@ -104,12 +105,12 @@ function planSteps(plan, items, turns, running, completed, failed, locale) {
   });
 }
 
-export function buildThreadProgress({ task, items = [], subAgentItems = [], turns = [], locale = currentLocale() }) {
+export function buildThreadProgress({ task, items = [], subAgentItems = [], turns = [], latestError = null, locale = currentLocale() }) {
   const statusCode = task.status?.code || 'idle';
   const [statusLabel, defaultTone] = STATUS.get(statusCode) || ['Ready', 'muted'];
   const running = statusCode === 'running' || statusCode === 'goal_active';
   const completed = ['exec_done', 'complete', 'completed'].includes(statusCode);
-  const failed = statusCode === 'failed';
+  const failed = statusCode === 'failed' || statusCode === 'limited';
   const ordered = [...items].sort(compareItems);
   const agents = [...subAgentItems].sort(compareItems);
   const plan = latestPlan(ordered);
@@ -125,9 +126,15 @@ export function buildThreadProgress({ task, items = [], subAgentItems = [], turn
       const lastStatus = completed ? 'done' : failed ? 'failed' : running ? 'in_progress' : 'pending';
       steps = updates.map((title, i) => ({ title, status: i < updates.length - 1 ? 'done' : lastStatus }));
     } else {
+      const ownPath = task.agentPath || null;
       const latest = new Map();
       for (const agent of agents) {
-        const key = agent.agentThreadId || agent.agentPath;
+        const ap = agent.agentPath || '';
+        if (ap === '/root') continue;
+        if (task.isSubagent) {
+          if (!ownPath || !ap || ap === ownPath || !ap.startsWith(ownPath + '/')) continue;
+        }
+        const key = agent.agentThreadId || ap;
         if (key) latest.set(key, agent);
       }
       if (latest.size >= 2) {
@@ -146,7 +153,11 @@ export function buildThreadProgress({ task, items = [], subAgentItems = [], turn
   const live = running && trace && trace === newest && (!agents.length || compareItems(trace, agents.at(-1)) > 0);
   const currentAction = live ? summarizeProgress(trace.text, { locale, type: trace.type, live: true }) : null;
   const messageSummary = summarizeProgress(latestMessage?.text || task.summary || '', { locale });
-  const summary = messageSummary || currentAction || (trace && summarizeProgress(trace.text, { locale, type: trace.type })) ||
+  const errorSummary = failed && latestError?.message
+    ? short(plainText(latestError.message), locale === 'zh-CN' ? 88 : 160)
+    : '';
+  const summary = (statusCode === 'limited' && errorSummary) || messageSummary || errorSummary || currentAction ||
+    (trace && summarizeProgress(trace.text, { locale, type: trace.type })) ||
     (steps.length ? localeMessage(locale, source === 'subagents' ? '{0} subagent tasks' : '{0} plan steps', steps.length)
       : localeMessage(locale, 'No progress recorded'));
   return {

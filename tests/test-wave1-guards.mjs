@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkVersions } from '../scripts/check-version.mjs';
+import { extractReleaseNotes } from '../scripts/extract-release-notes.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -53,6 +54,27 @@ function testWorkflowsAndCommunityFiles() {
     release.indexOf('Generate SHA256SUMS.txt') < release.indexOf('Publish GitHub Release'),
     'release workflow must generate checksums before publishing'
   );
+  assert.match(release, /scripts\/extract-release-notes\.mjs/);
+  assert.match(release, /body_path:\s*release-artifacts\/RELEASE_NOTES\.md/);
+  assert.doesNotMatch(release, /generate_release_notes:\s*true/, 'release workflow must publish user-facing notes from CHANGELOG.md, not raw auto-generated PR titles');
+
+  const notes = extractReleaseNotes({ root: ROOT, tag: `v${JSON.parse(fs.readFileSync(path.join(ROOT, 'plugins', 'codex-console', 'package.json'), 'utf8')).version}` });
+  assert.equal(notes.ok, true, `extractReleaseNotes failed: ${notes.errors.join('; ')}`);
+  assert.match(notes.body, /###\s+English/);
+  assert.match(notes.body, /###\s+简体中文/);
+
+  // Guard must reject raw GitHub auto-generated PR dumps and internal CI jargon
+  const tmpNotes = fs.mkdtempSync(path.join(os.tmpdir(), 'alc-notes-guard-'));
+  try {
+    fs.mkdirSync(path.join(tmpNotes, 'plugins', 'codex-console'), { recursive: true });
+    fs.writeFileSync(path.join(tmpNotes, 'plugins', 'codex-console', 'package.json'), JSON.stringify({ version: '2.0.0' }));
+    fs.writeFileSync(path.join(tmpNotes, 'CHANGELOG.md'), '## [2.0.0] - 2026-11-28\n## What\'s Changed\n- chore(wave-1): activate CI/Release workflows by @user in https://github.com/a/b/pull/1\n**Full Changelog**: https://github.com/a/b/compare/v1...v2\n');
+    const bad = extractReleaseNotes({ root: tmpNotes, tag: 'v2.0.0' });
+    assert.equal(bad.ok, false);
+    assert.ok(bad.errors.length >= 3, `Expected release notes guard to flag raw PR dump and CI jargon, got: ${bad.errors.join('; ')}`);
+  } finally {
+    fs.rmSync(tmpNotes, { recursive: true, force: true });
+  }
 
   for (const rel of [
     '.github/ISSUE_TEMPLATE/bug_report.yml',
@@ -70,9 +92,10 @@ function testWorkflowsAndCommunityFiles() {
 function testVersionConsistencyChecker() {
   const baseline = checkVersions({ root: ROOT });
   assert.equal(baseline.ok, true, `checkVersions failed: ${baseline.errors.join('; ')}`);
-  assert.equal(baseline.version, '2.0.0');
+  assert.equal(baseline.version, '2.0.1');
+  const currentVersion = baseline.version;
 
-  const tagOk = checkVersions({ root: ROOT, tag: 'v2.0.0' });
+  const tagOk = checkVersions({ root: ROOT, tag: `v${currentVersion}` });
   assert.equal(tagOk.ok, true, `tag match failed: ${tagOk.errors.join('; ')}`);
 
   const tagBad = checkVersions({ root: ROOT, tag: 'v1.9.9' });
@@ -104,7 +127,7 @@ function testVersionConsistencyChecker() {
 
     const zhReadme = path.join(tmp, 'README_ZH.md');
     const originalZhReadme = fs.readFileSync(zhReadme, 'utf8');
-    fs.writeFileSync(zhReadme, originalZhReadme.replace('badge/release-v2.0.0-', 'badge/release-v1.9.9-'));
+    fs.writeFileSync(zhReadme, originalZhReadme.replace(`badge/release-v${currentVersion}-`, 'badge/release-v1.9.9-'));
     const staleZhReadme = checkVersions({ root: tmp });
     assert.equal(staleZhReadme.ok, false);
     assert.ok(staleZhReadme.errors.some(error => error.startsWith('README_ZH.md (release badge)')));
@@ -117,7 +140,7 @@ function testVersionConsistencyChecker() {
     // Mutate one manifest version -> must fail
     const routerJson = path.join(tmp, 'plugins/codex-auto-router/plugin.json');
     const originalRouter = fs.readFileSync(routerJson, 'utf8');
-    fs.writeFileSync(routerJson, originalRouter.replace('"2.0.0"', '"1.0.2"'));
+    fs.writeFileSync(routerJson, originalRouter.replace(`"${currentVersion}"`, '"1.0.2"'));
     const mutated = checkVersions({ root: tmp });
     assert.equal(mutated.ok, false);
     assert.ok(mutated.errors.some(e => e.includes('codex-auto-router/plugin.json')));
@@ -126,7 +149,7 @@ function testVersionConsistencyChecker() {
     // Mutate dist/app.html built App version -> must fail
     const distHtml = path.join(tmp, 'plugins/codex-console/dist/app.html');
     const originalDist = fs.readFileSync(distHtml, 'utf8');
-    fs.writeFileSync(distHtml, originalDist.replaceAll('2.0.0', '1.3.1'));
+    fs.writeFileSync(distHtml, originalDist.replaceAll(currentVersion, '1.3.1'));
     const staleDist = checkVersions({ root: tmp });
     assert.equal(staleDist.ok, false);
     assert.ok(staleDist.errors.some(e => e.includes('dist/app.html')));
@@ -144,7 +167,7 @@ function testVersionConsistencyChecker() {
     // Mutate CHANGELOG.md latest heading -> must fail
     const changelog = path.join(tmp, 'CHANGELOG.md');
     const originalChangelog = fs.readFileSync(changelog, 'utf8');
-    fs.writeFileSync(changelog, originalChangelog.replace('## [2.0.0]', '## [1.9.0]'));
+    fs.writeFileSync(changelog, originalChangelog.replace(`## [${currentVersion}]`, '## [1.9.0]'));
     const staleChangelog = checkVersions({ root: tmp });
     assert.equal(staleChangelog.ok, false);
     assert.ok(staleChangelog.errors.some(e => e.includes('CHANGELOG.md')));

@@ -10,6 +10,7 @@ const DEFAULT_UI_PREFS = Object.freeze({
   catLinkTaskStatus: false,
   progressCardEnabled: true,
   traceDisplayMode: 'grouped',
+  autoCheckUpdates: true,
 });
 
 const DEFAULT_MAX_OPS = 500;
@@ -26,7 +27,8 @@ export function redactSensitiveText(text) {
     .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[REDACTED_SLACK_TOKEN]')
     .replace(/(x-codeium-csrf-token\s*[:=]\s*["']?)[^\s"',]+/gi, '$1[REDACTED]')
     .replace(/(ANTIGRAVITY_CSRF_TOKEN\s*=\s*["']?)[^\s"',]+/gi, '$1[REDACTED]')
-    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s"',]+/gi, '$1[REDACTED]');
+    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s"',]+/gi, '$1[REDACTED]')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]+)@/gi, '$1[REDACTED]@');
 }
 
 function sanitizeMetaValue(val) {
@@ -50,7 +52,7 @@ function validUiPref(key, value) {
   if (key === 'locale') return value === 'en' || value === 'zh-CN';
   if (key === 'uiStyle') return value === 'minimal' || value === 'glow';
   if (key === 'traceDisplayMode') return value === 'grouped' || value === 'expanded';
-  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled'].includes(key) && typeof value === 'boolean';
+  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates'].includes(key) && typeof value === 'boolean';
 }
 
 export class ConsoleDB {
@@ -73,11 +75,19 @@ export class ConsoleDB {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS thread_prefs (
         thread_id TEXT PRIMARY KEY,
         pinned INTEGER NOT NULL DEFAULT 0,
         pinned_at INTEGER,
         hidden INTEGER NOT NULL DEFAULT 0,
+        settled INTEGER NOT NULL DEFAULT 0,
+        settled_at INTEGER,
         custom_title TEXT,
         updated_at INTEGER NOT NULL
       );
@@ -129,10 +139,16 @@ export class ConsoleDB {
       CREATE INDEX IF NOT EXISTS idx_collab_messages_binding ON collab_messages(binding_id, created_at DESC);
     `);
 
-    try {
-      this.db.exec('ALTER TABLE thread_prefs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
-    } catch {
-      // column already exists
+    for (const ddl of [
+      'ALTER TABLE thread_prefs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE thread_prefs ADD COLUMN settled INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE thread_prefs ADD COLUMN settled_at INTEGER',
+    ]) {
+      try {
+        this.db.exec(ddl);
+      } catch {
+        // column already exists
+      }
     }
 
     // Mark orphaned running ops from previous server lifetime as interrupted with explicit restart diagnostics
@@ -243,9 +259,32 @@ export class ConsoleDB {
     return this.getUiPrefs();
   }
 
+  getMeta(key) {
+    const row = this.db.prepare('SELECT value, updated_at FROM app_meta WHERE key = ?').get(key);
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return null;
+    }
+  }
+
+  setMeta(key, value) {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(key, JSON.stringify(value), now);
+    return value;
+  }
+
+  deleteMeta(key) {
+    this.db.prepare('DELETE FROM app_meta WHERE key = ?').run(key);
+  }
+
   getAllPrefs() {
     const rows = this.db.prepare(`
-      SELECT thread_id, pinned, pinned_at, hidden, custom_title, updated_at
+      SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
       FROM thread_prefs
     `).all();
     const map = new Map();
@@ -254,6 +293,8 @@ export class ConsoleDB {
         pinned: Boolean(row.pinned),
         pinnedAt: row.pinned_at ?? null,
         hidden: Boolean(row.hidden),
+        settled: Boolean(row.settled),
+        settledAt: row.settled_at ?? null,
         customTitle: row.custom_title ?? null,
         updatedAt: row.updated_at,
       });
@@ -263,7 +304,7 @@ export class ConsoleDB {
 
   getThreadPref(threadId) {
     const row = this.db.prepare(`
-      SELECT thread_id, pinned, pinned_at, hidden, custom_title, updated_at
+      SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
       FROM thread_prefs WHERE thread_id = ?
     `).get(threadId);
     if (!row) return null;
@@ -271,20 +312,29 @@ export class ConsoleDB {
       pinned: Boolean(row.pinned),
       pinnedAt: row.pinned_at ?? null,
       hidden: Boolean(row.hidden),
+      settled: Boolean(row.settled),
+      settledAt: row.settled_at ?? null,
       customTitle: row.custom_title ?? null,
       updatedAt: row.updated_at,
     };
   }
 
-  setThreadPref(threadId, { pinned, hidden, customTitle }) {
+  setThreadPref(threadId, { pinned, hidden, settled, customTitle }) {
     const now = Date.now();
     const existing = this.db.prepare(
-      'SELECT pinned, pinned_at, hidden, custom_title FROM thread_prefs WHERE thread_id = ?'
+      'SELECT pinned, pinned_at, hidden, settled, settled_at, custom_title FROM thread_prefs WHERE thread_id = ?'
     ).get(threadId);
 
     const nextHidden = hidden !== undefined ? (hidden ? 1 : 0) : (existing?.hidden ?? 0);
+    const nextSettled = settled !== undefined ? (settled ? 1 : 0) : (existing?.settled ?? 0);
+    const nextSettledAt =
+      nextSettled === 0
+        ? null
+        : settled !== undefined
+          ? now
+          : (existing?.settled_at ?? now);
     const nextPinned =
-      hidden === true
+      hidden === true || settled === true
         ? 0
         : pinned !== undefined
           ? (pinned ? 1 : 0)
@@ -300,21 +350,25 @@ export class ConsoleDB {
       : (existing?.custom_title ?? null);
 
     this.db.prepare(`
-      INSERT INTO thread_prefs (thread_id, pinned, pinned_at, hidden, custom_title, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO thread_prefs (thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(thread_id) DO UPDATE SET
         pinned = excluded.pinned,
         pinned_at = excluded.pinned_at,
         hidden = excluded.hidden,
+        settled = excluded.settled,
+        settled_at = excluded.settled_at,
         custom_title = excluded.custom_title,
         updated_at = excluded.updated_at
-    `).run(threadId, nextPinned, nextPinnedAt, nextHidden, nextTitle, now);
+    `).run(threadId, nextPinned, nextPinnedAt, nextHidden, nextSettled, nextSettledAt, nextTitle, now);
 
     return {
       threadId,
       pinned: Boolean(nextPinned),
       pinnedAt: nextPinnedAt,
       hidden: Boolean(nextHidden),
+      settled: Boolean(nextSettled),
+      settledAt: nextSettledAt,
       customTitle: nextTitle,
     };
   }

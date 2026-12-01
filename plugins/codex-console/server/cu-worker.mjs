@@ -9,7 +9,7 @@ async function main() {
   if (!/^\d{4,5}$/.test(portText) || !Number.isInteger(port) || port < 1024 || port > 65535 || !token.success) {
     throw new CuError('config_invalid', 'The CU worker entry requires a valid relay port and task credential.');
   }
-  const server = new McpServer({ name: 'cu-worker', version: '2.0.0' });
+  const server = new McpServer({ name: 'cu-worker', version: '2.0.1' });
   registerCuTools(server, workerTools, async (name, args) => {
     let response;
     let body;

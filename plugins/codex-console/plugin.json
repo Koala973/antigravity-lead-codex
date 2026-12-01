@@ -2,7 +2,7 @@
   "name": "codex-console",
   "displayName": "Antigravity Lead Codex",
   "description": "Antigravity Lead Codex side-pane console & worktree subagent bridge: aggregate local Codex CLI/Desktop sessions, launch isolated worker worktrees, inspect scoped workspace diffs and event logs, diagnose blockers read-only, queue/resume turns, and bind cross-session handoffs.",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/Koala973/antigravity-lead-codex",
   "repository": "https://github.com/Koala973/antigravity-lead-codex",

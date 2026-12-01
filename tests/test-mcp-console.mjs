@@ -20,7 +20,7 @@ function testProgressRules() {
   const progress = (code, items = [], extra = {}) => buildThreadProgress({ locale: 'zh-CN', task: { status: { code } }, items, ...extra });
   for (const [code, label] of Object.entries({
     running: '执行中', goal_active: '执行中', blocked: '已阻塞', limited: '额度受限', failed: '执行异常',
-    paused: '已暂停', exec_done: '已完成', complete: '已完成', completed: '已完成', archived: '已归档', idle: '已就绪',
+    paused: '已暂停', exec_done: '已完成', complete: '已完成', completed: '已完成', interrupted: '已中断', settled: '已收尾', archived: '已归档', idle: '已就绪',
   })) assert.equal(progress(code).statusLabel, label);
 
   const plan = { type: 'plan', turnId: 'plan-turn', ordinal: 2, text: '## 1. 核对记录\n说明\n### Step 2: 调整界面\n3. 验证结果' };
@@ -36,9 +36,28 @@ function testProgressRules() {
   assert.deepEqual(statuses(progress('goal_active', [plan, ...updates], { turns })), ['done', 'in_progress', 'pending']);
   const earlier = { ...plan, ordinal: 1, text: '- [x] 旧步骤\n- [x] 第二项' };
   assert.deepEqual(progress('running', [plan, earlier, ...updates]).steps.map(s => s.title), ['核对记录', '调整界面', '验证结果']);
-  const list = progress('running', [{ type: 'userMessage', text: '请按以下步骤执行\n1. 读取记录\n2. 核对差异' }]);
-  assert.equal(list.source, 'plan');
-  assert.deepEqual(statuses(list), ['in_progress', 'pending']);
+  const userRules = progress('running', [{ type: 'userMessage', text: '请按以下步骤执行\n1. 读取记录\n2. 核对差异' }]);
+  assert.equal(userRules.source, 'summary', 'userMessage numbered prompt must not be misparsed as an execution plan');
+  assert.deepEqual(userRules.steps, []);
+  const agentPlan = progress('running', [{ type: 'agentMessage', text: '请按以下步骤执行\n1. 读取记录\n2. 核对差异' }]);
+  assert.equal(agentPlan.source, 'plan');
+  assert.deepEqual(statuses(agentPlan), ['in_progress', 'pending']);
+  // Subagent threads exclude /root and non-descendant siblings from subagent progress fallback
+  const subProgress = buildThreadProgress({
+    locale: 'zh-CN',
+    task: { status: { code: 'exec_done' }, isSubagent: true, agentPath: '/root/references' },
+    subAgentItems: [
+      { agentPath: '/root', agentNickname: 'root', kind: 'completed', ordinal: 1 },
+      { agentPath: '/root/metrics', agentNickname: 'Gauss', kind: 'completed', ordinal: 2 },
+      { agentPath: '/root/references', agentNickname: 'Archimedes', kind: 'completed', ordinal: 3 },
+    ],
+  });
+  assert.equal(subProgress.source, 'summary');
+  assert.deepEqual(subProgress.steps, []);
+  // Quota-limited turn error surfaces in progress summary instead of "No progress recorded"
+  const limited = progress('limited', [], { latestError: { message: "You've hit your usage limit. Try again at 12:00 PM." } });
+  assert.equal(limited.statusLabel, '额度受限');
+  assert.match(limited.summary, /usage limit/);
   const boxed = { type: 'plan', text: '- [ ] 先核对\n- [x] 已记录\n- [ ] 后验证' };
   assert.deepEqual(statuses(progress('running', [boxed])), ['in_progress', 'done', 'pending']);
   assert.deepEqual(statuses(progress('completed', [boxed])), ['pending', 'done', 'pending']);
@@ -411,7 +430,7 @@ async function runTests() {
     ...process.env, CODEX_HOME: codexHome, CODEX_BIN: codexBin, AGY_MODELS_CACHE_FILE: '',
     AGY_DISPATCH_STATE_DIR: dispatchDir, AGY_DISPATCH_SCRIPT: script,
   };
-  const defaults = { locale: 'en', uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false, progressCardEnabled: true, traceDisplayMode: 'grouped' };
+  const defaults = { locale: 'en', uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false, progressCardEnabled: true, traceDisplayMode: 'grouped', autoCheckUpdates: true };
   let client;
   try {
     createSyntheticCodexHome(codexHome, dispatchDir);
@@ -450,6 +469,8 @@ print(json.dumps(payload))
     assert.equal(openTool._meta.ui.resourceUri, 'ui://codex-console/app.html');
     assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
     assert.ok(toolList.some(t => t.name === 'console_ui_prefs'));
+    assert.ok(toolList.some(t => t.name === 'console_check_update'));
+    assert.ok(toolList.some(t => t.name === 'console_apply_update'));
     assert.ok(!toolList.some(t => t.name === 'console_engine_settings'));
     assert.equal((await data('open_codex_console', { tab: 'settings' })).initialTab, 'settings');
     const resource = (await client.rpc('resources/read', { uri: openTool._meta.ui.resourceUri })).contents[0];
@@ -560,9 +581,94 @@ print(json.dumps(payload))
     assert.match(ambiguous.content[0].text, /完整会话 ID/);
     assert.equal(ambiguous.structuredContent.code, 'ambiguous_session');
     assert.match(ambiguous.structuredContent.error, /full session ID/);
-    assert.equal((await data('list_codex_tasks', { status: 'blocked' })).totalMatched, 1);
+    const listCall = await client.call('list_codex_tasks', { status: 'blocked' });
+    assert.equal(listCall.structuredContent.totalMatched, 1);
+    assert.ok(
+      listCall.content[0].text.includes(listCall.structuredContent.tasks[0].id),
+      'list_codex_tasks text must display full unambiguous thread IDs',
+    );
+    // Task detail lookup by dispatch task_id redirects to the real SQLite thread
+    const byTaskId = await detail('demo-task-1');
+    assert.equal(byTaskId.task.id, task.id);
+    assert.equal(byTaskId.task.source, 'exec');
+    // Unlinked running dispatch task merges with matching worktree+branch exec thread (no duplicate ghost card)
     const stateFile = path.join(dispatchDir, 'state.json');
     const recorded = JSON.parse(fs.readFileSync(stateFile));
+    const origTask1 = { ...recorded.tasks['demo-task-1'] };
+    recorded.tasks['demo-task-1'].session_id = null;
+    recorded.tasks['demo-task-1'].status = 'running';
+    recorded.tasks['demo-task-1'].exit_code = 1;
+    recorded.tasks['demo-task-1'].worktree_path = path.join(tmp, 'repo');
+    recorded.tasks['demo-task-1'].workdir = path.join(tmp, 'repo');
+    recorded.tasks['demo-task-1'].branch = 'agy-worker/demo';
+    recorded.tasks['demo-task-1'].active_run_dir = path.join(dispatchDir, 'runs', 'demo-task-1', 'turn-3-active');
+    fs.writeFileSync(stateFile, JSON.stringify(recorded));
+    const mergedSnap = await snapshot();
+    assert.equal(mergedSnap.tasks.filter(t => t.dispatchTask?.taskId === 'demo-task-1').length, 1, 'no duplicate ghost card');
+    const runningAgent = mergedSnap.managedAgents.find(a => a.taskId === 'demo-task-1');
+    assert.equal(runningAgent.exitCode, null, 'stale exit_code hidden while running');
+    assert.deepEqual(runningAgent.risks, [], 'stale risks hidden while running');
+    assert.equal(runningAgent.verificationPassed, false, 'stale verification hidden while running');
+    recorded.tasks['demo-task-1'] = origTask1;
+    fs.writeFileSync(stateFile, JSON.stringify(recorded));
+
+    // Child subagent titles use nickname + agent_path role, and usageLimitExceeded turns report limited + latestError
+    const stateDb2 = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+    const histDb2 = new DatabaseSync(path.join(codexHome, 'thread_history_1.sqlite'));
+    try {
+      const childId = '01a90000-0000-7000-8000-000000000099';
+      const limitedId = '01a90000-0000-7000-8000-000000000098';
+      const nowSec = Math.floor(Date.now() / 1000);
+      stateDb2.prepare(`
+        INSERT INTO threads (id, rollout_path, created_at, updated_at, updated_at_ms, source, cwd, title, preview, tokens_used, archived, is_pinned, git_branch, model, reasoning_effort, originator)
+        VALUES (?, '', ?, ?, ?, ?, ?, 'Long raw prompt text', '', 4200, 0, 0, 'agy-worker/demo', 'gpt-6.10-astra', 'high', 'codex_exec')
+      `).run(
+        childId, nowSec, nowSec, Date.now(),
+        JSON.stringify({ subagent: { thread_spawn: { parent_thread_id: task.id, agent_nickname: 'Archimedes', agent_path: '/root/references' } } }),
+        path.join(tmp, 'repo'),
+      );
+      stateDb2.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?, ?)').run(task.id, childId, 'completed');
+      histDb2.prepare(
+        'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at, duration_ms) VALUES (?, ?, 1, ?, NULL, ?, ?, 500)'
+      ).run(childId, 'turn-child', 'completed', nowSec, nowSec);
+      stateDb2.prepare(`
+        INSERT INTO threads (id, rollout_path, created_at, updated_at, updated_at_ms, source, cwd, title, preview, tokens_used, archived, is_pinned, git_branch, model, reasoning_effort, originator)
+        VALUES (?, '', ?, ?, ?, 'exec', ?, 'Quota hit worker', '', 900, 0, 0, 'agy-worker/quota', 'gpt-6.10-astra', 'high', 'codex_exec')
+      `).run(limitedId, nowSec, nowSec, Date.now(), path.join(tmp, 'repo'));
+      histDb2.prepare(
+        'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at, duration_ms) VALUES (?, ?, 1, ?, ?, ?, ?, 100)'
+      ).run(
+        limitedId, 'turn-q', 'failed',
+        JSON.stringify({ message: "You've hit your usage limit. Try again at 12:00 PM.", codexErrorInfo: 'usageLimitExceeded' }),
+        nowSec, nowSec,
+      );
+      const parentDetail = await detail(task.id);
+      const childEntry = parentDetail.childThreads.find(c => c.id === childId);
+      assert.equal(childEntry?.title, 'Archimedes (references)');
+      assert.equal(childEntry?.tokensUsed, 4200);
+      assert.equal(childEntry?.status?.code, 'completed', 'completed subagent thread must show completed instead of idle');
+      const limitedDetail = await detail(limitedId);
+      assert.equal(limitedDetail.task.status.code, 'limited');
+      assert.equal(limitedDetail.latestError?.code, 'usageLimitExceeded');
+      assert.match(limitedDetail.latestError?.message || '', /usage limit/);
+      // Guard against ReDoS on unclosed markdown links in agent replies
+      const pathological = `[report](${'a'.repeat(500)} unclosed`;
+      histDb2.prepare(
+        'INSERT INTO thread_items VALUES (?, ?, ?, 2, ?, ?, ?)'
+      ).run(limitedId, 'turn-q', 'item-redos', Date.now(), 'agentMessage', JSON.stringify({ text: pathological }));
+      const redosStart = Date.now();
+      const redosDetail = await detail(limitedId);
+      assert.ok(Date.now() - redosStart < 1000, 'latestReply link stripping must stay linear-time on unclosed markdown links');
+      assert.ok(redosDetail.task.latestReply.startsWith('[report]('));
+      histDb2.prepare('DELETE FROM thread_items WHERE thread_id = ?').run(limitedId);
+      stateDb2.prepare('DELETE FROM thread_spawn_edges WHERE child_thread_id = ?').run(childId);
+      stateDb2.prepare('DELETE FROM threads WHERE id IN (?, ?)').run(childId, limitedId);
+      histDb2.prepare('DELETE FROM thread_turns WHERE thread_id = ?').run(limitedId);
+    } finally {
+      stateDb2.close();
+      histDb2.close();
+    }
+
     for (const status of ['failed', 'completed']) {
       recorded.tasks['demo-task-cleaned'].status = status;
       fs.writeFileSync(stateFile, JSON.stringify(recorded));
@@ -581,11 +687,33 @@ print(json.dumps(payload))
     assert.equal(updated.pinned, false);
     await data('console_toggle_pin', { threadId: task.id, hidden: false });
 
-    const chosen = { locale: 'zh-CN', uiStyle: 'glow', catEnabled: false, catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded' };
-    await prefs('save', { uiStyle: 'glow', catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded' });
+    // Settling or hiding a blocked thread suppresses goalBlockedCount and unpins without removing it from the main list
+    const blockedTask = snap.tasks.find(t => t.status.code === 'blocked');
+    assert.equal((await snapshot()).stats.goalBlockedCount, 1);
+    await data('console_toggle_pin', { threadId: blockedTask.id, pinned: true });
+    await data('console_toggle_pin', { threadId: blockedTask.id, settled: true });
+    let afterSettle = await snapshot();
+    let settledCard = afterSettle.tasks.find(t => t.id === blockedTask.id);
+    assert.equal(settledCard.settled, true);
+    assert.equal(settledCard.pinned, false);
+    assert.equal(settledCard.hidden, false);
+    assert.equal(settledCard.status.code, 'settled');
+    assert.equal(afterSettle.stats.goalBlockedCount, 0);
+    assert.equal((await detail(blockedTask.id)).progress.statusLabel, '已收尾');
+    await data('console_toggle_pin', { threadId: blockedTask.id, settled: false });
+    afterSettle = await snapshot();
+    assert.equal(afterSettle.tasks.find(t => t.id === blockedTask.id).status.code, 'blocked');
+    assert.equal(afterSettle.stats.goalBlockedCount, 1);
+    await data('console_toggle_pin', { threadId: blockedTask.id, hidden: true });
+    assert.equal((await snapshot()).stats.goalBlockedCount, 0);
+    await data('console_toggle_pin', { threadId: blockedTask.id, hidden: false });
+    assert.equal((await snapshot()).stats.goalBlockedCount, 1);
+
+    const chosen = { locale: 'zh-CN', uiStyle: 'glow', catEnabled: false, catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded', autoCheckUpdates: false };
+    await prefs('save', { uiStyle: 'glow', catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded', autoCheckUpdates: false });
     assert.deepEqual(await prefs('save', { catEnabled: false }), chosen);
     for (const patch of [{ locale: 'de' }, { uiStyle: 'unknown' }, { uiStyle: 'minimal', catEnabled: 'true' }, { unknown: 'field' },
-      { traceDisplayMode: 'invalid', progressCardEnabled: true }, { progressCardEnabled: 'yes' }]) {
+      { traceDisplayMode: 'invalid', progressCardEnabled: true }, { progressCardEnabled: 'yes' }, { autoCheckUpdates: 'yes' }]) {
       assert.equal((await client.call('console_ui_prefs', { action: 'save', prefs: patch })).isError, true);
     }
     assert.deepEqual(await prefs('get'), chosen);
@@ -768,11 +896,11 @@ async function testStaleAndDesktopStatusTransitions() {
     const snap = store.getSnapshot();
     const statusOf = id => snap.tasks.find(t => t.id === id)?.status.code;
     assert.equal(statusOf('th-archived-inprog'), 'archived');
-    assert.equal(statusOf('th-stale-no-reply'), 'stopped');
+    assert.equal(statusOf('th-stale-no-reply'), 'interrupted');
     assert.equal(statusOf('th-stale-final'), 'completed');
     assert.equal(statusOf('th-fresh-live'), 'running');
     assert.equal(statusOf('th-desktop-done'), 'completed');
-    assert.equal(statusOf('th-desktop-stopped'), 'stopped');
+    assert.equal(statusOf('th-desktop-stopped'), 'interrupted');
     assert.equal(snap.stats.runningCount, 1);
 
     if (process.platform === 'win32') {

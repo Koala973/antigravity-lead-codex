@@ -2,35 +2,89 @@
 
 All notable changes to **antigravity-lead-codex** will be documented in this file.
 
-## [2.0.0] - Unreleased
+## [2.0.1] - 2026-12-01
 
-### Wave 1 — CI, Release, and Version Integrity
-- **Activated GitHub Actions CI and Release:** Moved the executable workflows to `.github/workflows/ci.yml` and `.github/workflows/release.yml` with explicit permissions, concurrency, and timeouts. CI checks versions, privacy/secrets, shell/Python/JavaScript syntax, the built UI bundle, all Node/Python test suites, and real temporary-directory installs on Linux, macOS, and Windows across Node 22/24 and Python 3.10/3.12.
-- **Verified real installation and MCP protocol behavior:** Both `--all` and `--console-only` installations run Doctor plus `scripts/verify-mcp-handshake.mjs`, exercising stdio `initialize`, `notifications/initialized`, `tools/list`, and `resources/read` against `bin/boot.mjs`.
-- **Made release archives honest and testable:** `scripts/package-release.sh` and the Release workflow verify an unpacked prebuilt-UI tarball with `--no-build`, Doctor, and an MCP handshake before publishing `SHA256SUMS.txt`. `--no-build` skips Vite but still installs production dependencies through npm; the archive is not represented as an air-gapped bundle.
-- **Established `plugins/codex-console/package.json` as the canonical version:** Aligned package/plugin manifests, lock metadata, MCP/App runtime versions, the built UI, README release metadata, and this changelog at `2.0.0`. `scripts/check-version.mjs` enforces consistency, including the required `## [2.0.0]` latest heading and release-tag matching.
-- **Added open-source project infrastructure:** Added issue and pull-request templates, `CONTRIBUTING.md`, and `SECURITY.md`.
-- **Clarified Codex-only dispatch and hardened privacy scanning:** Removed the misleading public multi-backend CLI abstraction while retaining internal legacy-state compatibility. The privacy scanner now uses private temporary files with cleanup and detects common API keys, GitHub/AWS/Slack tokens, and private keys.
+### English
 
-### Wave 2 — Security, Controlled Processes, and Native Cross-Platform Runtime
-- **Unified approval policy and enabled the hook:** Aligned `plugins/codex-auto-router/rules/AGENTS.md`, `docs/CAPABILITIES.md`, and the enabled `PreToolUse` configuration. `hooks/run_hook.mjs` resolves `allow_dispatch.py` independently of CWD; offline dispatch, network/batch confirmation, worker-branch merge gates, and fail-safe standard-approval fallback now follow one contract.
-- **Moved critical enforcement into executors:** `dispatch.py run`, every `batch` item, and `resume`, plus Console worker spawn/dispatch resume, require explicit network approval. Resume never silently inherits network access. Writable `--isolation auto` fails closed without a Git `HEAD` instead of modifying in place. `on-request`, `on-failure`, and explicit `never` approval policies are supported and recorded.
-- **Minimized credentials and confined Git/file access:** Child processes receive allowlisted environments rather than unrelated host secrets. Binary/script overrides are validated, persisted operation text is redacted, run/state files use private permissions where supported, and installer hot reload avoids exposing CSRF tokens in process arguments. Console and dispatcher Git calls disable `core.fsmonitor`; diff paths disable external diff/textconv. Physical workspace checks cover symlinks, Windows case aliases, and 8.3 short paths.
-- **Made background work stoppable and recoverable:** Added model/app `console_stop_op`, task-level stop controls, process-group/tree termination, finite default timeouts, a default four-operation concurrency limit, graceful shutdown, and explicit restart interruption records. The dispatcher writes `running` state before execution, records full `result.json` reports, supports `--result-file`, bounds Git commands, reports partial cleanup honestly, and persists session/policy state across resume.
-- **Removed truncated-output and schema falsehoods:** Worker completion prefers durable structured results over the Console's 250 KB stdout buffer and records parse/unknown states instead of mislabeling them as blocked. Codex schema/query failures now surface as `schemaWarning`/`dbError`. Filtered lookups, direct single-thread resolution, stable timestamp ordering, mtime/TTL caches, batch binding hydration, and transactional deletion reduce I/O and state inconsistencies.
-- **Added native Windows and Node 22.5–22.12 support:** `mcp_config.json` now launches `bin/boot.mjs` directly with Node, automatically adding `--experimental-sqlite` where required and discovering compatible runtimes without Bash. Dispatcher locking uses `fcntl` or `msvcrt.locking`, subprocess text is explicitly UTF-8, Windows executable/path handling is native, and `install.ps1`/`doctor.ps1` wrap shared Node implementations. CI covers all three desktop operating systems.
+#### What's New
+- Added an in-app update card in Settings that checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is available, previews bilingual release notes, verifies `SHA256SUMS.txt` before installing, and prompts you to reopen the plugin.
+- Added a task action menu in both the task list and detail header for settling or reopening tasks, renaming aliases, and copying full session IDs.
+- Added a subagent navigation bar inside task details displaying each child subagent's name, role, live status, and token usage, with one-click navigation into child sessions and back to the parent task.
+- Added two-step confirmation for force-cleaning worktrees that contain uncommitted or untracked files, and collapsible run logs for inspecting completed managed runs.
+- Added parallel batch resume support (`resume: true`) with live progress heartbeats in the local dispatcher.
 
-### Wave 3 — English-First UX, Managed Review, and CU Bridge
-- **Added built-in `en` / `zh-CN` localization:** English is the default source and runtime locale; Simplified Chinese is an integrated, persistent Settings option. Shared dictionaries and locale-aware server messages cover the UI, dates, progress summaries, quota labels, and pixel cat. The CI i18n guard prevents unlocalized Chinese from returning to governed source files.
-- **Added inline code review workflows:** Registered-workspace Git inspection now returns bounded, redacted `-U3` patches with inline addition/removal highlighting and **Send Review to Chat** through host messaging. Six app-only managed actions—`console_diff`, `console_stop`, `console_clean_worktree`, `console_review`, `console_events`, and `console_diagnostics`—cover diffing, cancellation, safe worktree cleanup, read-only review, incremental event reads, and diagnostics export.
-- **Improved live observability and UI stability:** Managed `events.jsonl` logs support validated incremental cursors and redacted incremental rendering. Rendering preserves input focus, grouping, and scroll position, with DOM coverage for locale and managed-action interactions. Diagnostics export contains sanitized health, version, configuration, and recent-failure metadata.
-- **Introduced privilege-separated CU Bridge:** Host-only `cu_claim_pending`/`cu_submit_evidence` and Worker-only `cu_request_verify`/`cu_get_status`/`cu_cancel_request` implement exact-`HEAD` local browser/desktop verification. Scoped, expiring worker credentials, loopback target restrictions, host leases, capture-phase evidence binding, and separate operator confirmation protect the boundary; raw capture payloads are not retained as evidence.
-- **Added safe manual handoff and bounded repair:** Login, 2FA, payment, interaction, and irreversible actions enter `waiting_user`, invalidate the capture phase, and require a short-lived operator receipt before resuming. Failed verification can authorize at most two repairs in the same worktree/session with network disabled, `workspace-write`, approval `never`, durable recovery, and managed-process cancellation.
+#### Improvements
+- Switched workspaces with more than 20 changed files to fast on-demand per-file diff loading with automatic binary skipping and concurrent diff generation, eliminating timeouts on large workspaces.
+- Streamed managed run logs to disk in real time while immediately recording process IDs and session IDs, enabling live event viewing and verified stopping of CLI-launched workers from the console.
+- Rendered local file paths and web links inside Codex replies as clickable buttons while keeping HTML safely escaped, and removed raw link targets from task list reply previews.
+- Preserved system proxy environment variables for Codex workers and Git commands while redacting proxy credentials from logs and error messages.
 
-### Wave 4 — Global Documentation and Release Presentation
-- **Rebuilt the project entry points for an English-first release:** `README.md` is now the English landing page and `README_ZH.md` is the Simplified Chinese edition. Cross-language navigation, Core-first installation, optional power-user add-ons, refreshed showcase visuals, and concise value-led sections replace the former overloaded presentation.
-- **Synchronized the technical documentation:** [Architecture](docs/ARCHITECTURE.md), [Capabilities](docs/CAPABILITIES.md), and [Doctor](docs/DOCTOR.md) now describe the actual Core/add-on split, shell-free startup, complete MCP visibility boundaries, storage/schema behavior, executor-side security gates, native installation/troubleshooting, and CU Bridge contract.
-- **Prepared the v2 release story:** The changelog records the delivered engineering, security, cross-platform, UX, and verification milestones without treating prebuilt-UI installation as fully offline or documentation as a substitute for CI verification.
+#### Fixes
+- Returned full unique session IDs in task listings and automatically redirected dispatch task IDs to their live Codex sessions, fixing ambiguous 8-character prefix errors.
+- Merged running unlinked dispatch tasks with their matching worktree session to prevent duplicate cards, hid stale Turn 1 failure summaries while a resume turn is running, and aligned the running task counter with main tasks.
+- Recognized quota exhaustion turns as Quota limited, displayed clear failure banners at the top of the Activity view, and stopped recording normal CLI exit-0 output as an error.
+- Resolved stale running task statuses using writer locks, rollout tail inspection, and dead-PID detection; normalized Windows extended paths (`\\?\`) and file URIs; isolated per-tab search queries and per-thread composer drafts; and supported closing modals with Escape.
+- Stopped misparsing numbered rules in user prompts as execution plans, excluded root and sibling entries from subagent progress cards, showed completed desktop and subagent threads as Completed instead of Ready, and completed all missing Simplified Chinese server messages.
+
+### 简体中文
+
+#### 新增
+- 设置页新增内置版本检测与一键更新卡片，支持每 6 小时静默检查一次（可随时开关）、有新版本时在设置标签显示提醒角标、预览双语更新说明，并在校验完整性后同步更新已安装的配套组件。
+- 任务列表与详情顶栏新增更多操作菜单，支持快速收尾/取消收尾、重命名任务别名以及一键复制完整会话 ID。
+- 任务详情页新增子代理导航条，直观展示每个子代理的名称、角色、实时状态和令牌用量，点击可进入子代理详情并一键返回主任务。
+- 支持对包含未提交改动或未跟踪文件的工作树进行二次确认强制清理，并支持在受管任务结束后折叠回看运行日志。
+- 本地派发脚本批量清单新增并行续跑支持（`resume: true`），并在终端实时输出执行进度心跳。
+
+#### 优化
+- 改动文件超过 20 个的大工作区自动切换为按需展开单文件差异，自动跳过二进制文件并支持并发生成补丁，解决大工作区查看变更超时的问题。
+- 派发任务改为实时逐行落盘事件与错误日志，并在启动后立即回写进程号与会话号，控制台可实时观看日志并在核验任务归属后安全停止命令行拉起的任务。
+- 消息中的本地文件路径与外部链接渲染为可点击按钮并保持 HTML 安全转义，左侧列表摘要自动去除冗长的原始链接路径。
+- 放行系统代理环境变量给 Codex 任务与 Git 命令，同时自动脱敏日志和报错中的代理账号密码。
+
+#### 修复
+- 任务列表改用完整唯一会话 ID，并用派发任务号查询详情时自动跳转至对应真实会话，彻底消除 8 位短前缀冲突报错。
+- 运行中尚未绑定会话号的派发任务自动按工作树与分支合并消除重影卡，续跑期间隐藏上一轮遗留的旧失败摘要与风险提示，顶部运行数统计与主任务列表保持一致。
+- 额度耗尽错误准确识别为「额度受限」并在动态页顶部展示醒目的失败原因横幅，正常退出的命令行操作不再把普通日志误标为错误。
+- 通过写入锁、日志尾部核验与失效进程检测自动修正卡死在「执行中」的陈旧任务状态；统一兼容 Windows 扩展路径（`\\?\`）与文件打开链接；按标签页隔离搜索词、按会话保存输入草稿，并支持按 Escape 快捷关闭弹窗。
+- 修复进度卡片将用户提示里的编号规则误判为执行计划、子代理进度混入根路径与同级条目、已完成桌面与子代理会话错误显示为「就绪」以及服务端 15 条中文文案缺失的问题。
+
+## [2.0.0] - 2026-11-28
+
+### English
+
+#### What's New
+- Added built-in English and Simplified Chinese language switching in Settings, taking effect immediately without restarting the plugin.
+- Added inline code change previews in the Changes tab, letting you select specific files or code hunks and send review feedback straight to chat.
+- Added task-level controls to stop running background operations, start read-only code reviews, clean up finished worktrees safely, follow live run logs, and export redacted diagnostic bundles.
+- Added native Windows support alongside macOS and Linux, removing the need for Bash when launching the console.
+- Added optional local browser and desktop verification handoff for managed subagents, pausing automatically for manual confirmation on sensitive steps such as sign-in or payment.
+
+#### Improvements
+- Reorganized the English and Chinese guides to separate basic console installation from optional add-ons for faster setup.
+- Preserved composer focus, scroll position, and expanded panels while tasks refresh in the background.
+- Strengthened workspace and network boundaries so background tasks remain confined to the selected project and ask before enabling network access.
+
+#### Fixes
+- Fixed output truncation on long subagent runs and surfaced session database read errors directly instead of showing a misleading empty list.
+- Fixed leftover background processes after restarts and marked interrupted tasks accurately instead of leaving them stuck as running.
+
+### 简体中文
+
+#### 新增
+- 设置页新增简体中文与英文即时切换，无需重启插件即可生效。
+- 变更页新增内联代码差异查看，支持勾选指定文件或代码片段，一键将审查意见发回当前对话。
+- 新增任务级控制操作，支持随时停止后台任务、发起只读代码审查、安全清理已结束的工作树、查看实时运行日志以及导出脱敏诊断包。
+- 新增原生 Windows 支持，与 macOS、Linux 体验一致，无需依赖 Bash 即可启动控制台。
+- 新增受管子代理的本地页面回验联动，遇到登录、支付等敏感步骤会自动暂停并交由人工确认。
+
+#### 优化
+- 调整中英文说明文档结构，将基础控制台安装与可选进阶组件分开介绍，上手更清晰。
+- 后台自动刷新任务时保持输入框焦点、滚动位置和已展开记录不跳动。
+- 加强工作目录与联网边界保护，后台任务仅在指定项目内执行，开启联网前需明确确认。
+
+#### 修复
+- 修复长时间运行的子代理输出被截断的问题，会话数据库读取异常时改为直接提示原因，不再误显示为空列表。
+- 修复服务重启后残留后台进程的问题，被中断的任务会准确标记为已中断，不再一直停留在运行中。
 
 ## [1.0.2] - 2026-11-25
 

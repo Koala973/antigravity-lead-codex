@@ -459,7 +459,7 @@ class DispatchAndHookTests(unittest.TestCase):
 
         # 4. Pre-exec state recording: state.json must contain status='running' WHILE subprocess runs
         observed_status = []
-        def _fake_run(cmd, *, cwd, stdin_text, timeout, env=None):
+        def _fake_run(cmd, *, cwd, stdin_text, timeout, env=None, **_kwargs):
             recorded = json.loads(self.dispatch.STATE_FILE.read_text(encoding="utf-8"))
             observed_status.append(recorded["tasks"]["pre-exec-task"]["status"])
             return 0, json.dumps({"type": "thread.started", "thread_id": "pre-exec-sess"}) + "\n", "", False
@@ -671,6 +671,122 @@ class DispatchAndHookTests(unittest.TestCase):
             }
         )
         self.assertEqual(danger["decision"], "ask")
+
+    def test_streaming_logs_live_pid_session_proxy_dedup_and_batch_resume(self):
+        # 1. Proxy env vars pass through build_exec_env while host secrets stay stripped
+        with mock.patch.dict(os.environ, {
+            "http_proxy": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "no_proxy": "localhost,127.0.0.1",
+            "OPENAI_API_KEY": "sk-must-not-pass",
+        }):
+            env = self.dispatch.build_exec_env()
+            self.assertEqual(env.get("http_proxy") or env.get("HTTP_PROXY"), "http://127.0.0.1:7890")
+            self.assertEqual(env.get("HTTPS_PROXY") or env.get("https_proxy"), "http://127.0.0.1:7890")
+            self.assertEqual(env.get("no_proxy") or env.get("NO_PROXY"), "localhost,127.0.0.1")
+            self.assertNotIn("OPENAI_API_KEY", env)
+
+        # 2. parse_codex_events deduplicates identical error + turn.failed messages
+        dup_events = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "sess-dedup"}),
+            json.dumps({"type": "error", "message": "You've hit your usage limit."}),
+            json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}),
+        ])
+        parsed = self.dispatch.parse_codex_events(dup_events)
+        self.assertEqual(parsed["errors"], ["You've hit your usage limit."])
+
+        # 3. Live streaming events.jsonl/stderr.log + immediate pid & session_id write-back while running
+        gate = self.root / "release-worker.flag"
+        live_helper = self.root / "live_codex.py"
+        live_helper.write_text(
+            "import json, pathlib, sys, time\n"
+            "prompt = sys.stdin.read()\n"
+            "is_resume = 'resume' in sys.argv\n"
+            "sid = 'sess-live-1' if not is_resume else sys.argv[sys.argv.index('--') + 1]\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': sid}), flush=True)\n"
+            "print('banner stderr line', file=sys.stderr, flush=True)\n"
+            f"gate = pathlib.Path({str(gate)!r})\n"
+            "deadline = time.monotonic() + 8.0\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+            "out.write_text(json.dumps({'status': 'completed', 'summary': 'done:' + ('resume' if is_resume else 'run'), 'verification_passed': True}), encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 120, 'output_tokens': 30}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        real_run = self.dispatch.run_subprocess_with_timeout
+
+        def run_live(cmd, **kwargs):
+            return real_run([sys.executable, str(live_helper), *cmd[1:]], **kwargs)
+
+        observed = {}
+
+        def _observer():
+            events_path = self.dispatch.RUNS_DIR / "live-task" / "events.jsonl"
+            stderr_path = self.dispatch.RUNS_DIR / "live-task" / "stderr.log"
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                try:
+                    if self.dispatch.STATE_FILE.exists() and events_path.exists():
+                        st = json.loads(self.dispatch.STATE_FILE.read_text(encoding="utf-8"))
+                        rec = st.get("tasks", {}).get("live-task") or {}
+                        ev_text = events_path.read_text(encoding="utf-8")
+                        err_text = stderr_path.read_text(encoding="utf-8") if stderr_path.exists() else ""
+                        if (
+                            rec.get("pid")
+                            and rec.get("session_id") == "sess-live-1"
+                            and "thread.started" in ev_text
+                            and "banner stderr line" in err_text
+                        ):
+                            observed["pid"] = rec["pid"]
+                            observed["dispatcher_pid"] = rec.get("dispatcher_pid")
+                            observed["session_id"] = rec["session_id"]
+                            observed["events_while_running"] = ev_text
+                            observed["stderr_while_running"] = err_text
+                            gate.write_text("go", encoding="utf-8")
+                            return
+                except (OSError, json.JSONDecodeError):
+                    pass
+                time.sleep(0.05)
+            gate.write_text("timeout", encoding="utf-8")
+
+        import time as _time
+        time = _time
+        t = threading.Thread(target=_observer, daemon=True)
+        t.start()
+        with mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=run_live):
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                res = self.cli("run", "--cwd", str(self.root), "--isolation", "inplace", "--task-id", "live-task", "--prompt", "first")
+        t.join(timeout=3)
+        self.assertEqual(observed.get("session_id"), "sess-live-1")
+        self.assertIsInstance(observed.get("pid"), int)
+        self.assertGreater(observed["pid"], 0)
+        self.assertIn("thread.started", observed.get("events_while_running", ""))
+        self.assertIn("banner stderr line", observed.get("stderr_while_running", ""))
+        self.assertIn("[dispatch]", stderr_buf.getvalue())
+        self.assertIsNone(self.cli("status", "--task-id", "live-task").get("pid"))
+
+        # 4. Batch resume clears stale failure fields and emits stderr progress heartbeats
+        with self.dispatch.locked_state() as st:
+            st["tasks"]["live-task"].update(status="failed", exit_code=1, error="old err", failed_stage="subprocess")
+        manifest = self.root / "batch-resume.json"
+        manifest.write_text(json.dumps({
+            "tasks": [{"resume": True, "task_id": "live-task", "prompt": "finish remaining work"}]
+        }), encoding="utf-8")
+        with mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=run_live):
+            stderr_batch = io.StringIO()
+            with contextlib.redirect_stderr(stderr_batch):
+                batch_res = self.cli("batch", "--manifest", str(manifest), "--max-concurrency", "2")
+        self.assertEqual(batch_res["batch_total"], 1)
+        self.assertEqual(batch_res["batch_failed"], 0)
+        self.assertEqual(batch_res["results"][0]["report"]["summary"], "done:resume")
+        self.assertIn("batch progress 1/1", stderr_batch.getvalue())
+        final_rec = self.cli("status", "--task-id", "live-task")
+        self.assertEqual(final_rec["status"], "completed")
+        self.assertEqual(final_rec["exit_code"], 0)
+        self.assertIsNone(final_rec.get("error"))
+        self.assertIn("turn-", final_rec.get("active_run_dir", ""))
 
 
 if __name__ == "__main__":

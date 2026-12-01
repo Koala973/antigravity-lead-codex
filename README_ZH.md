@@ -2,7 +2,7 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.0-7c3aed.svg" alt="Release v2.0.0" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.1-7c3aed.svg" alt="Release v2.0.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT 许可证" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI：Ubuntu、macOS 和 Windows" /> Ubuntu · macOS · Windows</a>
 </p>
@@ -41,12 +41,12 @@ curl -fsSL https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/mai
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.0.0.tar.gz
-cd antigravity-lead-codex-v2.0.0
+tar -xzf antigravity-lead-codex-v2.0.1.tar.gz
+cd antigravity-lead-codex-v2.0.1
 bash scripts/install.sh --console-only --no-build
 ```
 
-在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.0.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.0.0.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
+在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.1.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.0.1.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
 
 ## 核心亮点
 
@@ -55,6 +55,7 @@ bash scripts/install.sh --console-only --no-build
 - **内联差异与发送审查到对话**：查看变更文件，把选中的审查上下文发回 Antigravity 对话。
 - **受管操作**：停止受管任务或后台操作、清理工作树、发起代码审查、查看实时事件日志，以及导出脱敏诊断。用 **诊断** 功能只读分析卡点。
 - **默认英文界面**：可在设置中切换为简体中文（`zh-CN`），无需重启。
+- **内置版本检测与更新**：支持定时静默检测远端发布版本（默认每 6 小时最多一次，可关闭），有新版本时在「设置」标签显示提醒角标，手动点击后校验完整性并同步更新相关插件，完成后提示关闭并重新打开插件。
 - **像素紫猫**：点一下工具栏的小猫，它会跳起来，冒出「喵～」气泡。
 
 ## 可选进阶组件

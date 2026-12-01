@@ -108,6 +108,30 @@ async function mount(context, { caps = { message: {}, downloadFile: {} }, overri
       return { op };
     },
     console_diagnostics: () => ({ bundle: { platform: 'fixture', token: '[redacted]' } }),
+    console_toggle_pin: ({ threadId, pinned, hidden, settled, customTitle }) => {
+      const target = threadId === THREAD ? model.task : desktop;
+      if (hidden !== undefined) target.hidden = hidden;
+      if (settled !== undefined) {
+        target.settled = settled;
+        target.status = settled ? { code: 'settled', label: 'Settled', tone: 'muted' } : { code: 'idle', label: 'Ready', tone: 'muted' };
+      }
+      if (hidden === true || settled === true) target.pinned = false;
+      else if (pinned !== undefined) target.pinned = pinned;
+      if (customTitle !== undefined) target.title = target.customTitle = customTitle || target.title;
+      return { pref: { threadId, pinned: Boolean(target.pinned), hidden: Boolean(target.hidden), settled: Boolean(target.settled), customTitle: target.customTitle || null }, stoppedActive: Boolean(settled) };
+    },
+    console_check_update: () => ({
+      updateInfo: {
+        status: 'up_to_date', currentVersion: '2.0.0', installedVersion: '2.0.0',
+        latestVersion: '2.0.0', hasUpdate: false, restartRequired: false, autoCheckDue: false,
+        checkedAtMs: now, releaseNotes: '', releaseUrl: 'https://github.com/Koala973/antigravity-lead-codex/releases/tag/v2.0.0',
+      },
+    }),
+    console_apply_update: () => ({
+      updated: false, alreadyUpToDate: true, previousVersion: '2.0.0', installedVersion: '2.0.0',
+      restartRequired: false,
+      updateInfo: { status: 'up_to_date', currentVersion: '2.0.0', installedVersion: '2.0.0', latestVersion: '2.0.0', hasUpdate: false, restartRequired: false, autoCheckDue: false },
+    }),
   };
   window.matchMedia = () => ({ matches: false, addEventListener() {} });
   window.ResizeObserver = class {
@@ -427,4 +451,252 @@ test('per-tab search isolation, dispatch_review/interrupted labels, Windows URIs
   await until(() => calls.some(c => c.name === 'console_toggle_pin' && c.args.hidden === true), 'hidden toggle');
   await until(() => get('.detail-pane .detail-empty'), 'cleared detail pane');
   assert.match(get('.detail-pane .detail-empty').textContent, /Select a task/);
+});
+
+test('settings update card checks silently when due, shows tab badge, applies update and prompts reopen', async context => {
+  const availableInfo = {
+    status: 'update_available',
+    currentVersion: '2.0.0',
+    installedVersion: '2.0.0',
+    latestVersion: '2.1.0',
+    publishedAt: '2026-12-01T00:00:00Z',
+    releaseUrl: 'https://github.com/Koala973/antigravity-lead-codex/releases/tag/v2.1.0',
+    releaseNotes: [
+      '### English',
+      '',
+      '#### What\'s New',
+      '- Added **faster updates** with safe <img onerror=bad()> escaping.',
+      '* Improved diagnostics by @dev in https://github.com/Koala973/antigravity-lead-codex/pull/9',
+      '',
+      '**Full Changelog**: https://github.com/Koala973/antigravity-lead-codex/compare/v2.0.0...v2.1.0',
+      '',
+      '### 简体中文',
+      '',
+      '#### 新增',
+      '- 新增**更快的更新体验**并自动校验安装包。',
+    ].join('\n'),
+    hasUpdate: true,
+    restartRequired: false,
+    autoCheckDue: false,
+    checkedAtMs: now,
+    installedComponents: ['codex-console', 'codex-auto-router', 'multi-agent-dispatch'],
+  };
+  const appliedInfo = {
+    ...availableInfo,
+    status: 'restart_required',
+    installedVersion: '2.1.0',
+    hasUpdate: false,
+    restartRequired: true,
+    updatedComponents: ['codex-console', 'codex-auto-router', 'multi-agent-dispatch'],
+    checksumVerified: true,
+  };
+  let currentUpdateInfo = {
+    status: 'idle',
+    currentVersion: '2.0.0',
+    installedVersion: '2.0.0',
+    latestVersion: null,
+    hasUpdate: false,
+    restartRequired: false,
+    autoCheckDue: true,
+    checkedAtMs: null,
+    installedComponents: ['codex-console', 'codex-auto-router', 'multi-agent-dispatch'],
+  };
+
+  const { get, click, select, calls, rpc } = await mount(context, {
+    caps: { message: {}, downloadFile: {}, openLinks: {} },
+    overrides: {
+      console_snapshot: (_args, model) => ({
+        connected: true,
+        stats: { visibleThreads: 2, runningCount: 1, runningOpsCount: 0, goalBlockedCount: 0, managedCount: 1, collabCount: 0 },
+        tasks: [model.task, desktop],
+        managedAgents: [model.agent],
+        uiPrefs: model.prefs,
+        updateInfo: currentUpdateInfo,
+      }),
+      console_check_update: () => {
+        currentUpdateInfo = availableInfo;
+        return { updateInfo: availableInfo };
+      },
+      console_apply_update: () => {
+        currentUpdateInfo = appliedInfo;
+        return {
+          updated: true,
+          alreadyUpToDate: false,
+          previousVersion: '2.0.0',
+          installedVersion: '2.1.0',
+          updatedComponents: appliedInfo.updatedComponents,
+          checksumVerified: true,
+          restartRequired: true,
+          updateInfo: appliedInfo,
+        };
+      },
+    },
+  });
+
+  // Auto-check triggers once silently on mount and illuminates the Settings tab dot
+  await until(() => get('#tab-settings .nav-dot.available'), 'auto-check update badge');
+  assert.equal(calls.filter(c => c.name === 'console_check_update').length, 1);
+  assert.equal(calls.find(c => c.name === 'console_check_update').args.force, false);
+
+  click('#tab-settings');
+  assert.equal(get('.settings-content > section:first-child').classList.contains('update-card'), true);
+  assert.equal(get('#updateStatusPill').textContent, 'Update ready');
+  assert.ok(get('#btnApplyUpdate'));
+
+  // Release notes render cleanly without raw Markdown syntax, escape HTML, and open GitHub link via ui/open-link
+  click('#updateNotesDetails summary');
+  assert.equal(get('#updateNotesDetails').open, true);
+  const notesText = get('.rn-content').textContent;
+  assert.equal(get('.rn-heading').textContent, "What's New");
+  assert.match(notesText, /Added faster updates/);
+  assert.equal(get('.rn-content img'), null);
+  assert.doesNotMatch(notesText, /##|\*\*|Full Changelog|by @dev|简体中文/);
+  click('#btnOpenRelease');
+  await until(() => rpc.some(r => r.method === 'ui/open-link'), 'open release link');
+  assert.equal(rpc.find(r => r.method === 'ui/open-link').params.url, availableInfo.releaseUrl);
+
+  // Auto-check toggle persists preference
+  click('#autoCheckUpdates');
+  await until(() => !get('#autoCheckUpdates').disabled, 'auto-check pref saved');
+  assert.equal(calls.find(c => c.name === 'console_ui_prefs' && c.args.prefs?.autoCheckUpdates === false)?.args.prefs.autoCheckUpdates, false);
+
+  // Apply update transitions to restart-required banner and updates tab dot tone
+  click('#btnApplyUpdate');
+  await until(() => get('#updateRestartBanner'), 'restart prompt banner');
+  assert.equal(get('#updateStatusPill').textContent, 'Restart needed');
+  assert.ok(get('#tab-settings .nav-dot.restart'));
+  assert.match(get('#updateRestartBanner').textContent, /Close this panel and open Antigravity Lead Codex again/);
+  assert.equal(get('#btnCheckUpdate'), null);
+
+  // Localized Chinese restart instructions, short badge, and Chinese-only release notes
+  select('#uiLocale', 'zh-CN');
+  await until(() => !get('#uiLocale').disabled && get('#updateStatusPill').textContent === '待重启', 'Chinese restart UI');
+  assert.match(get('#updateRestartBanner').textContent, /请关闭当前插件面板，并在插件入口重新打开/);
+  assert.equal(get('.rn-heading').textContent, '新增');
+  assert.match(get('.rn-content').textContent, /更快的更新体验/);
+  assert.doesNotMatch(get('.rn-content').textContent, /What's New|##|\*\*/);
+});
+
+test('task row exposes pin, hide and more menu with settle, reopen, rename and copy ID actions', async context => {
+  const { get, click, select, calls } = await mount(context);
+  const rowMenuBtn = get(`[data-thread-menu="${THREAD}"][data-menu-source="row"]`);
+  assert.ok(rowMenuBtn, 'row more menu trigger exists');
+  assert.ok(get(`[data-pin-thread="${THREAD}"]`), 'row pin button exists');
+  assert.ok(get(`[data-hide-thread="${THREAD}"]`), 'row hide button exists');
+
+  rowMenuBtn.click();
+  await until(() => get('#threadActionMenu'), 'open row menu');
+  assert.equal(get('#menuActionSettle').textContent.trim(), 'Stop & settle');
+  assert.equal(get('#menuActionRename').textContent.trim(), 'Rename');
+  assert.equal(get('#menuActionCopyId').textContent.trim(), 'Copy session ID');
+
+  // Settle task via more menu
+  click('#menuActionSettle');
+  await until(() => get('.meta-pill.settled'), 'settled detail badge');
+  assert.equal(calls.find(c => c.name === 'console_toggle_pin' && c.args.settled === true)?.args.threadId, THREAD);
+  assert.ok(get(`[data-select-thread="${THREAD}"].settled`), 'row renders calm settled class');
+
+  // Reopen label appears in detail header more menu and localizes in zh-CN
+  click('#tab-settings');
+  select('#uiLocale', 'zh-CN');
+  await until(() => !get('#uiLocale').disabled, 'zh-CN saved');
+  click('#tab-tasks');
+  assert.equal(get('.meta-pill.settled').textContent, '已收尾');
+  click('#btnDetailMore');
+  await until(() => get('#threadActionMenu'), 'detail more menu');
+  assert.equal(get('#menuActionSettle').textContent.trim(), '取消收尾');
+  assert.equal(get('#menuActionRename').textContent.trim(), '重命名');
+  assert.equal(get('#menuActionCopyId').textContent.trim(), '复制会话 ID');
+
+  // Reopen via menu clears settled state
+  click('#menuActionSettle');
+  await until(() => !get('.meta-pill.settled'), 'reopened task');
+  assert.equal(calls.find(c => c.name === 'console_toggle_pin' && c.args.settled === false)?.args.threadId, THREAD);
+
+  // Rename from row more menu opens rename modal targeting that thread
+  get(`[data-thread-menu="${THREAD}"][data-menu-source="row"]`).click();
+  await until(() => get('#menuActionRename'), 'row menu for rename');
+  click('#menuActionRename');
+  await until(() => get('#mRenameInput'), 'rename modal');
+  get('#mRenameInput').value = 'Wrapped up task';
+  click('#btnSubmitRename');
+  await until(() => get('.doc-title').textContent === 'Wrapped up task', 'renamed task');
+});
+
+test('detail pane renders child subagent chips, turn error banner, safe markdown links, lazy diffs, post-exit logs and dirty cleanup', async context => {
+  const CHILD_ID = '01900000-0000-7000-8000-000000000099';
+  let activeThread = THREAD;
+  const { document, get, click, calls, rpc } = await mount(context, {
+    caps: { message: {}, downloadFile: {}, openLinks: {} },
+    overrides: {
+      get_codex_task_detail: ({ threadId }, m) => {
+        activeThread = threadId;
+        if (threadId === CHILD_ID) {
+          return {
+            task: { ...m.task, id: CHILD_ID, shortId: CHILD_ID.slice(0, 8), title: 'Archimedes (references)', isSubagent: true, parentThreadId: THREAD, dispatchTask: null },
+            messages: [message('child-msg', 'agentMessage', 'Found [notes.md](/tmp/notes.md#L12), [Docs](https://example.org), [bad](javascript:alert(1)) and <img onerror=bad()>.')],
+            latestError: null,
+            childThreads: [],
+            ops: [],
+            git: { isGit: true, files: [] },
+          };
+        }
+        return {
+          task: { ...m.task, status: { code: 'limited', label: 'Quota limited', tone: 'danger' }, dispatchTask: { ...m.task.dispatchTask, status: 'failed' } },
+          messages: m.messages,
+          latestError: { message: "You've hit your usage limit. Try again at 12:00 PM.", code: 'usageLimitExceeded' },
+          childThreads: [{ id: CHILD_ID, shortId: CHILD_ID.slice(0, 8), title: 'Archimedes (references)', tokensUsed: 5400, status: { code: 'exec_done', label: 'CLI completed', tone: 'success' } }],
+          ops: m.ops,
+          git: { isGit: true, totalFiles: 25, files: [{ file: 'big.md', xy: '??', absPath: '/tmp/big.md' }] },
+        };
+      },
+      console_events: () => ({ cursor: 10, events: [{ type: 'turn.failed', text: 'usage limit hit' }], hasMore: false }),
+      console_diff: ({ filePath }) => filePath
+        ? { files: [{ path: filePath, xy: '??', absPath: '/tmp/' + filePath, patch: 'diff --git a/big.md b/big.md\n--- /dev/null\n+++ b/big.md\n@@ -0,0 +1 @@\n+lazy loaded line\n', truncated: false }], totalFiles: 1, truncated: false }
+        : { files: [{ path: 'big.md', xy: '??', absPath: '/tmp/big.md', lazy: true, patch: '', binary: false, truncated: false }], totalFiles: 25, lazy: true, truncated: false },
+      console_clean_worktree: ({ confirmDirty }) => {
+        if (!confirmDirty) {
+          return { isError: true, structuredContent: { code: 'WORKTREE_DIRTY', error: 'Dirty worktree', message: 'The worktree contains local files or changes.' } };
+        }
+        return { cleaned: true, branch: 'agy-worker/example' };
+      },
+    },
+  });
+
+  // 1. Quota-limited error banner + collapsed finished run log + child subagent strip
+  await until(() => get('.turn-error-banner') && get('.child-chip') && get('details.live-logs.collapsed-log'), 'audit UI features');
+  assert.match(get('.turn-error-banner').textContent, /Quota limit reached/);
+  assert.match(get('.turn-error-banner').textContent, /usage limit/);
+  assert.match(get('.child-chip').textContent, /Archimedes \(references\)/);
+  assert.match(get('details.live-logs.collapsed-log summary').textContent, /Run log \(1\)/);
+
+  // 2. Dirty worktree triggers force-clean confirmation and sends confirmDirty: true
+  click('#task-action-clean');
+  await until(() => get('#btnConfirmCleanup')?.dataset.confirmDirty === '1', 'dirty cleanup confirmation');
+  assert.match(get('#cleanupHeading').textContent, /Clean dirty worktree\?/);
+  click('#btnConfirmCleanup');
+  await until(() => calls.some(c => c.name === 'console_clean_worktree' && c.args.confirmDirty === true), 'force clean call');
+
+  // 3. Lazy diff expands on toggle and fetches single-file patch on demand
+  click('[data-subtab="git"]');
+  await until(() => get('.diff-patch[data-diff-lazy="1"]'), 'lazy diff row');
+  const lazyDetails = get('.diff-patch[data-diff-lazy="1"]');
+  lazyDetails.open = true;
+  lazyDetails.dispatchEvent(new lazyDetails.ownerDocument.defaultView.Event('toggle'));
+  await until(() => get('.diff-add')?.textContent.includes('lazy loaded line'), 'on-demand file patch');
+  assert.ok(calls.some(c => c.name === 'console_diff' && c.args.filePath === 'big.md'));
+
+  // 4. Clicking child subagent chip opens child detail with safe markdown links and Back to parent button
+  click('[data-subtab="history"]');
+  click('.child-chip');
+  await until(() => activeThread === CHILD_ID && get('.parent-back-btn'), 'child subagent detail');
+  assert.equal(get('.msg-body img'), null, 'HTML inside markdown must stay escaped');
+  const links = Array.from(document.querySelectorAll('.md-link'));
+  assert.equal(links.length, 2, 'only local file and https links render as buttons; javascript: is ignored');
+  assert.equal(links[0].dataset.openFile, '/tmp/notes.md');
+  assert.equal(links[1].dataset.openUrl, 'https://example.org');
+  click('.md-link[data-open-url]');
+  await until(() => rpc.some(r => r.method === 'ui/open-link' && r.params.url === 'https://example.org'), 'open https link');
+  click('.parent-back-btn');
+  await until(() => activeThread === THREAD && get('.child-chip'), 'back to parent thread');
 });

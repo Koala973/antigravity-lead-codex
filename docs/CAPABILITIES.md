@@ -39,15 +39,17 @@ Visibility below reflects the registered `_meta.ui.visibility` values. **Model +
 | `spawn_codex_worker` | Model + App | Start `dispatch.py run` with `cwd`, `prompt`, optional `model`, `taskId`, `difficulty`, `quality`, `isolation`, `changeKey`, and `goalTitle`. `network` requires `networkApproved`; `approvalPolicy` accepts `on-request`, `on-failure`, or `never`. |
 | `console_stop_op` | Model + App | Stop the process group owned by background `opId`, with optional `reason`. |
 | `manage_collab_binding` | Model + App | `list`, `upsert`, `delete`, or `log_message` for Change/Goal-to-thread/task bindings. Inputs include `id`, `changeKey`, `goalTitle`, `threadId`, `taskId`, `ownerRole`, `status`, `repoPath`, `branch`, `notes`, `messageContent`, and `author` as required by the action. |
-| `console_ui_prefs` | Model + App | `get`, `save`, or `reset` preferences: `locale`, `uiStyle`, `catEnabled`, `catLinkTaskStatus`, `progressCardEnabled`, and `traceDisplayMode`. |
+| `console_ui_prefs` | Model + App | `get`, `save`, or `reset` preferences: `locale`, `uiStyle`, `catEnabled`, `catLinkTaskStatus`, `progressCardEnabled`, `traceDisplayMode`, and `autoCheckUpdates`. |
 
 ### Console MCP server: app-only polling and local state
 
 | Tool | Visibility | Purpose and principal inputs |
 | --- | --- | --- |
-| `console_snapshot` | App | Return tasks, managed agents, bindings, recent operations, health, quota, preferences, Codex environment, and runtime state. Optional `limit` is 10–250. |
+| `console_snapshot` | App | Return tasks, managed agents, bindings, recent operations, health, quota, preferences, cached update status, Codex environment, and runtime state. Optional `limit` is 10–250. |
 | `console_refresh_quota` | App | Refresh live Codex quota windows and reset metadata. |
-| `console_toggle_pin` | App | Update `threadId` with optional `pinned`, `hidden`, and `customTitle`. |
+| `console_check_update` | App | Check GitHub Releases for a newer version (cached for 6 hours unless `force: true`; honors `autoCheckUpdates` for silent checks). |
+| `console_apply_update` | App | Download the latest GitHub Release archive, verify `SHA256SUMS.txt` and archive paths/symlinks, update installed components (`codex-console` and installed companion router/skill) with rollback, and prompt to reopen the plugin. |
+| `console_toggle_pin` | App | Update `threadId` with optional `pinned`, `hidden`, `settled` (stops owned active runs and clears blocked alerts without modifying Codex databases), and `customTitle`. |
 | `console_get_op` | App | Poll one background operation by `opId`. |
 | `console_git_inspect` | App | Inspect a registered workspace by full `threadId` or matching `cwd`; include redacted inline patches. Optional `maxFiles` is 1–200 and `maxPatchBytes` is 1–131072. |
 
@@ -110,6 +112,7 @@ The hook auto-allows only an unchained offline dispatcher invocation through the
 - **Inline Diff and Send Review to Chat:** `console_git_inspect`/`console_diff` return bounded, redacted `-U3` patches for registered workspaces. The Changes view highlights additions/removals and can send selected review content to the current chat when host messaging is available.
 - **Incremental managed events:** `console_events` reads new `events.jsonl` records using a validated cursor, detects truncation/replacement, limits page/event sizes, and redacts event text. The UI polls this endpoint for running managed tasks; it is not a Codex `app-server` steering channel.
 - **Redacted diagnostics:** the Settings export uses `console_diagnostics` and host file download when supported, otherwise an in-app JSON copy view. It reports health/failure metadata rather than prompts, operation output, CU evidence payloads, or credentials.
+- **Verified release updates:** the top Settings card checks GitHub Releases automatically at most once every 6 hours (controlled by `autoCheckUpdates`, persisted in `console.sqlite`), illuminates a badge on the Settings tab when a newer release exists, and installs verified updates only on explicit user action via `console_apply_update` (SHA-256 check, archive traversal/symlink audit, staged rollback, and reopen prompt).
 
 ## 5. Dispatcher command surface
 

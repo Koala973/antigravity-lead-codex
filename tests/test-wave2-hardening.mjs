@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 import { buildExecEnv, CodexRunner } from '../plugins/codex-console/server/runner.mjs';
 import { ConsoleDB, redactSensitiveText } from '../plugins/codex-console/server/console-db.mjs';
-import { CodexStore } from '../plugins/codex-console/server/codex-store.mjs';
+import { CodexStore, computeEffectiveStatus, STALE_IN_PROGRESS_MS } from '../plugins/codex-console/server/codex-store.mjs';
+import { withLocale } from '../plugins/codex-console/shared/server-messages.mjs';
 import { parseNodeVersion, sqliteFlagsForVersion } from '../plugins/codex-console/bin/boot.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -400,12 +401,146 @@ print("X" * 300000)
   }
 }
 
+function testStaleInProgressTurnDetection() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'alc-w2-stale-'));
+  const prevHome = process.env.CODEX_HOME;
+  const prevDisp = process.env.AGY_DISPATCH_STATE_DIR;
+  let cdb;
+  try {
+    const codexHome = path.join(tmp, 'codex');
+    const dispDir = path.join(tmp, 'disp');
+    const lockDir = path.join(codexHome, 'thread-writer-locks');
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.mkdirSync(dispDir, { recursive: true });
+    process.env.CODEX_HOME = codexHome;
+    process.env.AGY_DISPATCH_STATE_DIR = dispDir;
+
+    const nowMs = Date.now();
+    const staleMs = nowMs - STALE_IN_PROGRESS_MS - 120_000;
+    const staleSec = Math.floor(staleMs / 1000);
+    const freshMs = nowMs - 30_000;
+    const freshSec = Math.floor(freshMs / 1000);
+
+    // Dead PID that is guaranteed not to exist (use a high unused PID).
+    const deadPid = 2_000_000_000;
+    fs.writeFileSync(path.join(lockDir, '.coordination.lock'), '');
+    fs.writeFileSync(path.join(lockDir, 't-locked-live.lock'), `pid=${process.pid} started_at=${staleSec}\n`);
+    fs.writeFileSync(path.join(lockDir, 't-locked-dead.lock'), `pid=${deadPid} started_at=${staleSec}\n`);
+
+    const stateDb = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+        created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, cwd TEXT, title TEXT,
+        archived INTEGER DEFAULT 0
+      );
+      CREATE TABLE thread_spawn_edges (
+        parent_thread_id TEXT, child_thread_id TEXT, status TEXT
+      );
+    `);
+    const insThread = stateDb.prepare(`
+      INSERT INTO threads (id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms, source, cwd, title, archived)
+      VALUES (?, NULL, ?, ?, ?, ?, ?, '/tmp/repo', ?, ?)
+    `);
+    insThread.run('t-stale-orphan', staleSec, staleSec, staleMs, staleMs, 'exec', 'Stale review', 0);
+    insThread.run('t-fresh-live', freshSec, freshSec, freshMs, freshMs, 'exec', 'Fresh review', 0);
+    insThread.run('t-locked-live', staleSec, staleSec, staleMs, staleMs, 'exec', 'Long silent command', 0);
+    insThread.run('t-locked-dead', staleSec, staleSec, staleMs, staleMs, 'exec', 'Crashed lock', 0);
+    insThread.run('t-archived', freshSec, freshSec, freshMs, freshMs, 'exec', 'Archived thread', 1);
+    insThread.run('t-explicit-int', freshSec, freshSec, freshMs, freshMs, 'exec', 'Explicitly interrupted', 0);
+    insThread.run('t-dispatch-int', freshSec, freshSec, freshMs, freshMs, 'exec', 'Dispatch interrupted', 0);
+    insThread.run('t-dispatch-dead', freshSec, freshSec, freshMs, freshMs, 'exec', 'Dispatch dead pid', 0);
+    insThread.run('t-child-stale', staleSec, staleSec, staleMs, staleMs, '{"subagent":"review"}', 'Stale child', 0);
+    stateDb.prepare(`INSERT INTO thread_spawn_edges VALUES ('t-stale-orphan', 't-child-stale', 'running')`).run();
+    stateDb.close();
+
+    const histDb = new DatabaseSync(path.join(codexHome, 'thread_history_1.sqlite'));
+    histDb.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT,
+        error_json TEXT, started_at INTEGER, completed_at INTEGER, duration_ms INTEGER
+      );
+      CREATE TABLE thread_items (
+        thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER,
+        created_at_ms INTEGER, item_type TEXT, item_json TEXT
+      );
+    `);
+    const insTurn = histDb.prepare(`INSERT INTO thread_turns VALUES (?, 'turn-1', 1, ?, NULL, ?, NULL, NULL)`);
+    for (const [id, st, started] of [
+      ['t-stale-orphan', 'inProgress', staleSec],
+      ['t-fresh-live', 'inProgress', freshSec],
+      ['t-locked-live', 'inProgress', staleSec],
+      ['t-locked-dead', 'inProgress', staleSec],
+      ['t-archived', 'inProgress', freshSec],
+      ['t-explicit-int', 'interrupted', freshSec],
+      ['t-dispatch-int', 'inProgress', freshSec],
+      ['t-dispatch-dead', 'inProgress', freshSec],
+      ['t-child-stale', 'inProgress', staleSec],
+    ]) {
+      insTurn.run(id, st, started);
+    }
+    histDb.prepare(`INSERT INTO thread_items VALUES ('t-stale-orphan', 'turn-1', 'i-1', 1, ?, 'commandExecution', ?)`)
+      .run(staleMs, JSON.stringify({ command: 'git diff main', status: 'completed' }));
+    histDb.close();
+
+    fs.writeFileSync(path.join(dispDir, 'state.json'), JSON.stringify({
+      tasks: {
+        'disp-int': { task_id: 'disp-int', backend: 'codex', session_id: 't-dispatch-int', status: 'interrupted' },
+        'disp-dead': { task_id: 'disp-dead', backend: 'codex', session_id: 't-dispatch-dead', status: 'running', pid: deadPid },
+      },
+    }));
+
+    cdb = new ConsoleDB(path.join(tmp, 'data'));
+    const store = new CodexStore(cdb);
+    const snap = store.getSnapshot();
+    const byId = new Map(snap.tasks.map(t => [t.id, t]));
+
+    assert.equal(byId.get('t-stale-orphan').status.code, 'interrupted', 'stale orphan inProgress must not report running');
+    assert.equal(byId.get('t-fresh-live').status.code, 'running', 'fresh inProgress must remain running');
+    assert.equal(byId.get('t-locked-live').status.code, 'running', 'live writer lock must keep long-running turn active');
+    assert.equal(byId.get('t-locked-dead').status.code, 'interrupted', 'dead writer lock PID must not keep stale turn running');
+    assert.equal(byId.get('t-archived').status.code, 'archived', 'archived thread must never report running');
+    assert.equal(byId.get('t-explicit-int').status.code, 'interrupted', 'explicit interrupted turn must report interrupted');
+    assert.equal(byId.get('t-dispatch-int').status.code, 'interrupted', 'interrupted dispatch task must override inProgress turn');
+    assert.equal(byId.get('t-dispatch-dead').status.code, 'interrupted', 'dead dispatch PID must downgrade running task to interrupted');
+    assert.equal(snap.managedAgents.find(a => a.taskId === 'disp-dead').status, 'interrupted', 'managedAgents must also reflect dead dispatch PID');
+    assert.equal(snap.stats.runningCount, 2, 'only genuinely live threads should count toward runningCount');
+
+    const detail = withLocale('zh-CN', () => store.getThreadDetail('t-stale-orphan'));
+    assert.equal(detail.task.status.code, 'interrupted');
+    assert.equal(detail.task.status.label, '已中断');
+    assert.equal(detail.progress.statusCode, 'interrupted');
+    assert.equal(detail.progress.statusLabel, '已中断');
+    assert.equal(detail.progress.currentAction, null, 'stale interrupted thread must not show a live currentAction');
+    assert.equal(detail.childThreads[0].status.code, 'interrupted', 'stale child thread must also report interrupted');
+
+    // Direct unit check: active console op keeps stale turn running
+    assert.equal(
+      computeEffectiveStatus({
+        thread: { updated_at_ms: staleMs },
+        latestTurn: { status: 'inProgress', started_at: staleSec },
+        hasRunningOp: true,
+        nowMs,
+      }).code,
+      'running'
+    );
+  } finally {
+    if (cdb) cdb.close();
+    if (prevHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevHome;
+    if (prevDisp === undefined) delete process.env.AGY_DISPATCH_STATE_DIR;
+    else process.env.AGY_DISPATCH_STATE_DIR = prevDisp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testBootVersionFlagsAndMcpConfig();
   testAliasedEntrypoints();
   testHookConfigAndLauncherAndInstallSecurity();
   testEnvWhitelistAndRedaction();
   testSchemaDetectionAndOrderingStability();
+  testStaleInProgressTurnDetection();
   await testLeaderExitReleasesSlot();
   await testStopOpTimeoutConcurrencyAndHugeStdout();
   console.log('[PASS] Wave 2 security, process-control, schema, and cross-platform hardening tests passed.');

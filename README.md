@@ -2,7 +2,7 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.0-7c3aed.svg" alt="Release v2.0.0" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.1-7c3aed.svg" alt="Release v2.0.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI: Ubuntu, macOS, and Windows" /> Ubuntu · macOS · Windows</a>
 </p>
@@ -41,12 +41,12 @@ Download the tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.0.0.tar.gz
-cd antigravity-lead-codex-v2.0.0
+tar -xzf antigravity-lead-codex-v2.0.1.tar.gz
+cd antigravity-lead-codex-v2.0.1
 bash scripts/install.sh --console-only --no-build
 ```
 
-On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.0.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.0.0.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
+On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.1.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.0.1.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
 
 ## Core Highlights
 
@@ -55,6 +55,7 @@ On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-le
 - **Inline Diff & Send Review to Chat** — inspect changed files and send selected review context to your Antigravity chat.
 - **Managed Actions** — stop managed runs or background actions, clean worktrees, run code review, follow live event logs, and export redacted diagnostics. Use **Diagnostics** for read-only blocker analysis.
 - **English-first UI** — switch to Simplified Chinese (`zh-CN`) in settings without restarting.
+- **In-App Release Updates** — checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is out, verifies `SHA256SUMS.txt` on manual update, updates installed companion components, and prompts you to reopen the plugin.
 - **Pixel Violet Cat** — click the little cat in the toolbar to see it hop and show a “Meow~” bubble.
 
 ## Optional Power-User Add-ons

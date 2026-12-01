@@ -16,7 +16,10 @@ const pathError = () => consoleError('unsafe_path', 'The path is outside the reg
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
 const PAGE_BYTES = 64 * 1024;
+const LAZY_FILE_THRESHOLD = 20;
+const DIFF_CONCURRENCY = 6;
 const sensitiveFile = /(?:^|\/)(?:\.env(?:\..*)?|\.ssh|\.aws|\.kube|\.gnupg|\.docker|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json|(?:[^/]*(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)[^/]*)|id_(?:rsa|ed25519|dsa|ecdsa)[^/]*|[^/]+\.(?:pem|key|p12|pfx|jks|kdbx))(?=\/|$)/i;
+const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|avif|pdf|zip|gz|tar|tgz|bz2|xz|7z|rar|mp4|mov|avi|mkv|webm|mp3|wav|flac|ogg|woff2?|ttf|otf|eot|rgb|bin|exe|dll|so|dylib|sqlite3?|db|pyc|class|wasm)$/i;
 
 async function git(cwd, args, allowed = [0], maxBuffer = 4 * 1024 * 1024) {
   const opts = { cwd, env: buildExecEnv(), timeout: 15000, maxBuffer, encoding: 'buffer', windowsHide: true };
@@ -108,9 +111,38 @@ function readBytes(fd, position, size) {
   return bytes.subarray(0, count);
 }
 
-async function filePatch(dir, name, base, scratch) {
+function parsePorcelainStatus(bytes) {
+  const map = new Map();
+  const parts = bytes.toString('utf8').split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (entry.length < 4) continue;
+    const rawXy = entry.slice(0, 2);
+    const xy = rawXy.trim() || 'M';
+    const file = entry.slice(3);
+    if (file) map.set(file, xy);
+    if (rawXy[0] === 'R' || rawXy[0] === 'C') i++;
+  }
+  return map;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workerCount }, async (_, workerIdx) => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx, workerIdx);
+    }
+  }));
+  return results;
+}
+
+async function filePatch(dir, name, base, scratch, slot = 0) {
   if (sensitiveFile.test(name) || redactWorkspaceText(name) !== name) return { patch: '[REDACTED]' };
   if (/[\x00-\x1f\\]/.test(name) || path.isAbsolute(name) || name.split('/').includes('..')) throw pathError();
+  if (BINARY_EXT.test(name)) return { patch: msg('Binary file.'), binary: true };
   const file = path.join(dir, name);
   let current = null;
   const handle = openWorkspaceFile(dir, name);
@@ -132,12 +164,12 @@ async function filePatch(dir, name, base, scratch) {
       original = (await git(dir, ['cat-file', 'blob', blob[1]])).bytes;
     }
   }
-  if (current?.includes(0) || original?.includes(0)) return { patch: msg('Binary file.') };
+  if (current?.includes(0) || original?.includes(0)) return { patch: msg('Binary file.'), binary: true };
   const limited = current?.length > MAX_FILE_BYTES;
   // Redact before diffing so partial hunks cannot expose credentials from either side.
   const sides = [original, current].map((bytes, i) => {
     if (bytes === null) return process.platform === 'win32' ? 'NUL' : os.devNull;
-    const tmp = path.join(scratch, i ? 'after' : 'before');
+    const tmp = path.join(scratch, `${i ? 'after' : 'before'}-${slot}`);
     fs.writeFileSync(tmp, redactWorkspaceText(utf8Prefix(bytes, MAX_FILE_BYTES)), { mode: 0o600 });
     return tmp;
   });
@@ -150,34 +182,138 @@ async function filePatch(dir, name, base, scratch) {
   return { patch: lines.join('\n') + (hunk >= 0 ? raw.slice(hunk) : '\n'), truncated: Boolean(limited) };
 }
 
-export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 64000 } = {}) {
+export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 64000, summaryOnly, filePath } = {}) {
   const dir = workspace(ctx);
   const base = ctx.record?.base_sha || (await git(dir, ['rev-parse', '--verify', 'HEAD'], [0, 128])).bytes.toString().trim();
   if (base && !/^[a-f0-9]{4,64}$/i.test(base)) throw consoleError('invalid_diff_base', 'Diff base must be a Git commit SHA.');
-  const lists = await Promise.all([
+  const [tracked, untracked, statusRes] = await Promise.all([
     git(dir, base ? ['diff', '--relative', '--no-renames', '--name-only', '-z', base, '--', '.']
       : ['ls-files', '--cached', '-z', '--', '.']),
     git(dir, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.']),
+    git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.']),
   ]);
-  const names = [...new Set(lists.flatMap(list => list.bytes.toString().split('\0').filter(Boolean)))].sort();
+  const statusMap = parsePorcelainStatus(statusRes.bytes);
+
+  if (filePath) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'console-patch-'));
+    try {
+      const result = await filePatch(dir, filePath, base, scratch, 0);
+      const bytes = Buffer.from(result.patch);
+      const patch = utf8Prefix(bytes, maxPatchBytes);
+      const truncated = Boolean(result.truncated || bytes.length > maxPatchBytes);
+      return {
+        files: [{
+          path: redactWorkspaceText(filePath),
+          xy: statusMap.get(filePath) || 'M',
+          absPath: path.join(dir, filePath),
+          binary: Boolean(result.binary),
+          patch,
+          truncated,
+        }],
+        totalFiles: 1,
+        truncated,
+      };
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+
+  const names = [...new Set([tracked, untracked].flatMap(list => list.bytes.toString().split('\0').filter(Boolean)))].sort();
+  const slice = names.slice(0, maxFiles);
+  const useLazy = summaryOnly === true || (summaryOnly === undefined && names.length > LAZY_FILE_THRESHOLD);
+  if (useLazy) {
+    return {
+      files: slice.map(name => ({
+        path: redactWorkspaceText(name),
+        xy: statusMap.get(name) || 'M',
+        absPath: path.join(dir, name),
+        binary: BINARY_EXT.test(name),
+        lazy: true,
+        patch: '',
+        truncated: false,
+      })),
+      totalFiles: names.length,
+      lazy: true,
+      truncated: names.length > slice.length,
+    };
+  }
+
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'console-patch-'));
   const files = [];
   let remaining = MAX_TOTAL_BYTES;
   try {
-    for (const name of names.slice(0, maxFiles)) {
+    const rawResults = await mapWithConcurrency(
+      slice,
+      DIFF_CONCURRENCY,
+      (name, _idx, workerIdx) => filePatch(dir, name, base, scratch, workerIdx),
+    );
+    for (let i = 0; i < slice.length; i++) {
       if (!remaining) break;
-      const result = await filePatch(dir, name, base, scratch);
+      const name = slice[i];
+      const result = rawResults[i];
       const bytes = Buffer.from(result.patch);
       const limit = Math.min(maxPatchBytes, remaining);
       const patch = utf8Prefix(bytes, limit);
-      files.push({ path: redactWorkspaceText(name), patch, truncated: Boolean(result.truncated || bytes.length > limit) });
+      files.push({
+        path: redactWorkspaceText(name),
+        xy: statusMap.get(name) || 'M',
+        absPath: path.join(dir, name),
+        binary: Boolean(result.binary),
+        patch,
+        truncated: Boolean(result.truncated || bytes.length > limit),
+      });
       remaining -= Buffer.byteLength(patch);
     }
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
-  return { files, truncated: names.length > files.length || files.some(f => f.truncated) };
+  return { files, totalFiles: names.length, truncated: names.length > files.length || files.some(f => f.truncated) };
 }
 
-async function cleanWorktree(store, runner, ctx, confirm) {
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function stopVerifiedExternalDispatch(store, runner, record) {
+  if (process.platform === 'win32') return null;
+  if (!record || record.status !== 'running') return null;
+  const pid = Number(record.pid);
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  let cmdLine = '';
+  try {
+    const res = await exec('ps', ['-o', 'command=', '-p', String(pid)], { timeout: 2000, encoding: 'utf8' });
+    cmdLine = (res.stdout || '').trim();
+  } catch {
+    return null;
+  }
+  if (!cmdLine) return null;
+  const looksLikeWorker = /(?:^|[\/\s])codex(?:\s|$)|dispatch\.py\b/i.test(cmdLine);
+  const identifiers = [record.task_id, record.session_id, record.run_dir, record.worktree_path]
+    .filter(v => typeof v === 'string' && v.length >= 4);
+  const matchesTask = identifiers.some(token => cmdLine.includes(token));
+  if (!looksLikeWorker || !matchesTask) return null;
+
+  try { process.kill(-pid, 'SIGTERM'); } catch {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+  }
+  await new Promise(resolve => setTimeout(resolve, 250));
+  if (isPidAlive(pid)) {
+    try { process.kill(-pid, 'SIGKILL'); } catch {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+  updateDispatchTaskStatus({
+    dispatchFile: store.dispatchFile,
+    taskId: record.task_id,
+    status: 'stopped',
+    clearPid: true,
+    pythonBin: runner?.pythonBin,
+  });
+  return { stopped: true, alreadyFinished: false };
+}
+
+async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty = false) {
   const { record, task } = ctx;
   const id = managedId(record);
   const repo = directory(record.repo_root);
@@ -197,10 +333,11 @@ async function cleanWorktree(store, runner, ctx, confirm) {
   const sha = (await git(dir, ['rev-parse', '--verify', 'HEAD'])).bytes.toString().trim();
   const dirty = (await git(dir, ['status', '--porcelain=v1', '-z', '--ignored', '--untracked-files=all', '--ignore-submodules=none'])).bytes;
   const flags = (await git(dir, ['ls-files', '-v', '-z'])).bytes.toString().split('\0');
-  if (dirty.length || flags.some(row => /^[a-zS] /.test(row))) throw consoleError('WORKTREE_DIRTY', 'The worktree contains local files or changes.');
+  const isDirty = Boolean(dirty.length || flags.some(row => /^[a-zS] /.test(row)));
+  if (isDirty && !confirmDirty) throw consoleError('WORKTREE_DIRTY', 'The worktree contains local files or changes.');
   const merged = (await git(repo, ['merge-base', '--is-ancestor', sha, 'HEAD'], [0, 1])).code === 0;
-  if (!merged && !confirm) return { requiresConfirmation: true, branch };
-  await git(repo, ['worktree', 'remove', '--', dir]);
+  if (!merged && !confirmUnmerged) return { requiresConfirmation: true, branch, ...(isDirty ? { dirty: true } : {}) };
+  await git(repo, ['worktree', 'remove', ...(confirmDirty ? ['--force'] : []), '--', dir]);
   if ((await list()).some(row => row.includes('branch ' + ref))) throw pathError();
   // Delete only the revision inspected above, even if a competing writer moved the branch.
   await git(repo, ['update-ref', '-d', ref, sha]);
@@ -213,10 +350,45 @@ async function cleanWorktree(store, runner, ctx, confirm) {
   return { cleaned: true, branch };
 }
 
-function readEvents(store, record, cursor) {
+function resolveEventsDir(store, record) {
+  if (!record) return null;
   const id = managedId(record);
-  const dir = path.join(path.dirname(store.dispatchFile), 'runs', id);
-  if (!record.run_dir || !samePath(dir, record.run_dir)) throw pathError();
+  const baseDir = path.join(path.dirname(store.dispatchFile), 'runs', id);
+  if (!record.run_dir || !samePath(baseDir, record.run_dir)) throw pathError();
+  if (fs.existsSync(baseDir) && pathHasSymlink(baseDir)) throw pathError();
+  if (record.active_run_dir && typeof record.active_run_dir === 'string') {
+    if (samePath(baseDir, record.active_run_dir)) {
+      return { id, dir: baseDir, turnTag: 'root' };
+    }
+    if (pathWithin(baseDir, record.active_run_dir) && !pathHasSymlink(record.active_run_dir)) {
+      return { id, dir: record.active_run_dir, turnTag: path.relative(baseDir, record.active_run_dir) };
+    }
+  }
+  try {
+    const turns = fs.readdirSync(baseDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name.startsWith('turn-'))
+      .map(entry => ({ name: entry.name, full: path.join(baseDir, entry.name) }))
+      .filter(entry => !pathHasSymlink(entry.full))
+      .sort((a, b) => b.name.localeCompare(a.name));
+    if (turns.length) {
+      if (record.status === 'running') {
+        return { id, dir: turns[0].full, turnTag: turns[0].name };
+      }
+      const withEvents = turns.find(t => fs.existsSync(path.join(t.full, 'events.jsonl')));
+      if (withEvents) return { id, dir: withEvents.full, turnTag: withEvents.name };
+    }
+  } catch {
+    // Base directory not created yet; fall back cleanly.
+  }
+  return { id, dir: baseDir, turnTag: 'root' };
+}
+
+function readEvents(store, record, cursor) {
+  const target = resolveEventsDir(store, record);
+  if (!target) {
+    return { cursor: null, events: [], reset: Boolean(cursor), hasMore: false };
+  }
+  const { id, dir, turnTag } = target;
   const file = path.join(dir, 'events.jsonl');
   const handle = openWorkspaceFile(dir, 'events.jsonl');
   if (!handle) {
@@ -226,7 +398,7 @@ function readEvents(store, record, cursor) {
   try {
     const { fd, stat } = handle;
     const size = Number(stat.size);
-    const identity = [id, stat.dev, stat.ino, stat.birthtimeNs].join('/');
+    const identity = [id, turnTag, stat.dev, stat.ino, stat.birthtimeNs].join('/');
     const stamp = offset => createHash('sha256').update(identity).update(readBytes(fd, Math.max(0, offset - 128), Math.min(offset, 128))).digest('hex').slice(0, 24);
     let offset = cursor?.offset ?? 0;
     const reset = Boolean(cursor && (offset > size || cursor.stamp !== stamp(offset)));
@@ -277,6 +449,8 @@ async function diagnostics(store, runner, db) {
 export const diffLimits = {
   maxFiles: z.number().int().min(1).max(200).optional(),
   maxPatchBytes: z.number().int().min(1).max(MAX_FILE_BYTES).optional(),
+  summaryOnly: z.boolean().optional(),
+  filePath: z.string().min(1).max(512).optional(),
 };
 
 export function registerConsoleActions(server, { store, runner, consoleDb, guarded, ok, meta }) {
@@ -286,15 +460,21 @@ export function registerConsoleActions(server, { store, runner, consoleDb, guard
     server.registerTool(name, { title, inputSchema: z.object(shape).strict(), _meta: meta },
       guarded(async args => ok(msg(title), await handler(args))));
   }
-  register('console_diff', 'Workspace diff', thread, ({ threadId }) => collectGitDiff(taskContext(store, threadId)));
-  register('console_stop', 'Stop managed operation', thread, ({ threadId }) => {
+  register('console_diff', 'Workspace diff', { ...thread, ...diffLimits },
+    ({ threadId, ...opts }) => collectGitDiff(taskContext(store, threadId), opts));
+  register('console_stop', 'Stop managed operation', thread, async ({ threadId }) => {
     const { task, record } = taskContext(store, threadId);
     const result = runner.stopManagedTask({ threadId: task.id, taskId: record?.task_id });
-    if (!result.stopped && record?.status === 'running') throw consoleError('operation_not_owned', 'This runner does not own the active process.');
+    if (result.stopped) return { stopped: result.stopped, alreadyFinished: result.alreadyFinished };
+    if (record?.status === 'running') {
+      const external = await stopVerifiedExternalDispatch(store, runner, record);
+      if (external) return external;
+      throw consoleError('operation_not_owned', 'This runner does not own the active process.');
+    }
     return { stopped: result.stopped, alreadyFinished: result.alreadyFinished };
   });
-  register('console_clean_worktree', 'Clean managed worktree', { ...thread, confirmUnmerged: z.boolean().optional() },
-    ({ threadId, confirmUnmerged }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged));
+  register('console_clean_worktree', 'Clean managed worktree', { ...thread, confirmUnmerged: z.boolean().optional(), confirmDirty: z.boolean().optional() },
+    ({ threadId, confirmUnmerged, confirmDirty }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged, confirmDirty));
   register('console_review', 'Review workspace changes.', thread, ({ threadId }) => {
     const ctx = taskContext(store, threadId);
     return { op: runner.startReview({ threadId: ctx.task.id, taskId: ctx.record && managedId(ctx.record), cwd: workspace(ctx) }) };

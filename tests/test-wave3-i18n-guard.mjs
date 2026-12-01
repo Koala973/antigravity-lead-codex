@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import serverZh from '../plugins/codex-console/shared/server-zh.mjs';
+import { translate } from '../plugins/codex-console/shared/i18n.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const consoleRoot = path.join(root, 'plugins/codex-console');
@@ -22,4 +24,43 @@ for (const file of [...sources(path.join(consoleRoot, 'server')), ...sources(pat
 }
 assert.equal(failures.length, 0, `Use the shared translation catalog or locale-specific rules, not inline Chinese:\n${failures.join('\n')}`);
 assert.match(readFileSync(path.join(consoleRoot, 'ui/app.html'), 'utf8'), /<html\s+lang="en"/);
-console.log('English source and locale boundaries verified.');
+
+// Guard: every literal server message key must have a zh-CN translation in shared/server-zh.mjs
+const missingServerKeys = new Set();
+const serverCallRe = /\b(?:msg\(\s*(['"])((?:\\.|(?!\1).)+)\1|localeMessage\(\s*[^,]+,\s*(['"])((?:\\.|(?!\3).)+)\3|consoleError\(\s*['"][^'"]+['"]\s*,\s*(['"])((?:\\.|(?!\5).)+)\5)/g;
+for (const file of sources(path.join(consoleRoot, 'server'))) {
+  const src = readFileSync(file, 'utf8');
+  for (const m of src.matchAll(serverCallRe)) {
+    const quote = m[1] || m[3] || m[5];
+    const raw = m[2] || m[4] || m[6];
+    let key;
+    try { key = quote === '"' ? JSON.parse(`"${raw}"`) : raw.replace(/\\n/g, '\n').replace(/\\'/g, "'"); }
+    catch { key = raw; }
+    if (!Object.hasOwn(serverZh, key)) {
+      missingServerKeys.add(`${path.relative(root, file)}: ${JSON.stringify(key)}`);
+    }
+  }
+}
+assert.equal(
+  missingServerKeys.size,
+  0,
+  `Add missing zh-CN server translations to plugins/codex-console/shared/server-zh.mjs:\n${[...missingServerKeys].sort().join('\n')}`,
+);
+
+// Guard: every literal UI t('...') key must exist in plugins/codex-console/shared/i18n.mjs
+const missingUiKeys = new Set();
+const uiCallRe = /\bt\(\s*(['"])((?:\\.|(?!\1).)+)\1/g;
+const uiMain = readFileSync(path.join(consoleRoot, 'ui/main.js'), 'utf8');
+for (const m of uiMain.matchAll(uiCallRe)) {
+  const key = m[1] === '"' ? JSON.parse(`"${m[2]}"`) : m[2].replace(/\\'/g, "'");
+  if (translate('zh-CN', key) === key && /[A-Za-z]/.test(key)) {
+    missingUiKeys.add(JSON.stringify(key));
+  }
+}
+assert.equal(
+  missingUiKeys.size,
+  0,
+  `Add missing zh-CN UI translations to plugins/codex-console/shared/i18n.mjs:\n${[...missingUiKeys].sort().join('\n')}`,
+);
+
+console.log('English source, locale boundaries, and zh-CN catalog completeness verified.');

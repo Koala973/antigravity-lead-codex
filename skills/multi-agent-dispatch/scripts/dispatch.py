@@ -88,6 +88,14 @@ EXEC_ENV_WHITELIST = frozenset(
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "NODE_EXTRA_CA_CERTS",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
         "TZ",
         "CODEX_HOME",
         "CODEX_SQLITE_HOME",
@@ -219,6 +227,32 @@ def _write_private_text(path: Path, text: str) -> None:
     _chmod_safe(tmp_path, 0o600)
     tmp_path.replace(path)
     _chmod_safe(path, 0o600)
+
+
+def _open_private_log(path: Path) -> Any:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_safe(path.parent, 0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    _chmod_safe(path, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", buffering=1, newline="\n")
+
+
+def _ensure_log_persisted(path: Path, text: str) -> None:
+    if path.exists():
+        try:
+            if path.stat().st_size == len(text.encode("utf-8")):
+                return
+        except OSError:
+            pass
+    _write_private_text(path, text)
+
+
+def _emit_progress(message: str) -> None:
+    stamp = datetime.now().strftime("%H:%M:%S")
+    with contextlib.suppress(OSError):
+        sys.stderr.write(f"[dispatch] {stamp} {message}\n")
+        sys.stderr.flush()
 
 
 def ensure_state_dirs() -> None:
@@ -1019,7 +1053,9 @@ def parse_codex_events(events_text: str) -> dict[str, Any]:
         if ev_type in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message")
             if isinstance(msg, str) and msg.strip():
-                errors.append(msg.strip())
+                cleaned = msg.strip()
+                if cleaned not in errors:
+                    errors.append(cleaned)
 
         item = ev.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -1235,6 +1271,10 @@ def run_subprocess_with_timeout(
     timeout: int,
     env: dict[str, str] | None = None,
     cancelled: threading.Event | None = None,
+    stdout_log_path: Path | None = None,
+    stderr_log_path: Path | None = None,
+    on_start: Any = None,
+    on_stdout_line: Any = None,
 ) -> tuple[int, str, str, bool]:
     if cancelled is not None and cancelled.is_set():
         return 130, "", "CU host disconnected before the worker started.", False
@@ -1248,6 +1288,7 @@ def run_subprocess_with_timeout(
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
+        "bufsize": 1,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -1255,41 +1296,118 @@ def run_subprocess_with_timeout(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
-    try:
-        if cancelled is None:
-            out, err = proc.communicate(input=stdin_text, timeout=timeout)
-        else:
-            deadline = time.monotonic() + timeout
-            while True:
-                if cancelled.is_set():
-                    _terminate_process_tree(proc)
-                    try:
-                        out, err = proc.communicate(timeout=3)
-                    except (OSError, subprocess.TimeoutExpired):
-                        out, err = "", ""
-                    return 130, out or "", err or "", False
-                remaining = deadline - time.monotonic()
-                try:
-                    out, err = proc.communicate(input=stdin_text, timeout=max(0, min(remaining, 0.25)))
-                    break
-                except subprocess.TimeoutExpired:
-                    if remaining <= 0.25:
-                        raise
-                    stdin_text = None
-        if os.name != "nt" and _pgid_alive(proc.pid):
-            _terminate_process_tree(proc)
-        return proc.returncode, out or "", err or "", False
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_tree(proc)
+    if on_start is not None:
+        with contextlib.suppress(Exception):
+            on_start(proc.pid)
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    stdout_log_fh = _open_private_log(stdout_log_path) if stdout_log_path is not None else None
+    stderr_log_fh = _open_private_log(stderr_log_path) if stderr_log_path is not None else None
+
+    def _feed_stdin() -> None:
+        assert proc.stdin is not None
         try:
-            rem_out, rem_err = proc.communicate(timeout=3)
-        except (OSError, subprocess.TimeoutExpired):
-            rem_out, rem_err = "", ""
-        raw_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-        raw_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
-        out = (raw_out + (rem_out or "")).strip()
-        err = f"{raw_err}{rem_err or ''}\n[dispatcher] Timed out after {timeout}s (process tree terminated)".strip()
-        return 124, out, err, True
+            proc.stdin.write(stdin_text or "")
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                stdout_chunks.append(line)
+                if stdout_log_fh is not None:
+                    with contextlib.suppress(OSError):
+                        stdout_log_fh.write(line)
+                        stdout_log_fh.flush()
+                if on_stdout_line is not None:
+                    with contextlib.suppress(Exception):
+                        on_stdout_line(line)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            for line in iter(proc.stderr.readline, ""):
+                stderr_chunks.append(line)
+                if stderr_log_fh is not None:
+                    with contextlib.suppress(OSError):
+                        stderr_log_fh.write(line)
+                        stderr_log_fh.flush()
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True) if stdin_text is not None else None
+    stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    if stdin_thread is not None:
+        stdin_thread.start()
+    stdout_thread.start()
+    stderr_thread.start()
+
+    timed_out = False
+    was_cancelled = False
+    deadline = time.monotonic() + max(0, timeout)
+    try:
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                was_cancelled = True
+                _terminate_process_tree(proc)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process_tree(proc)
+                break
+            wait_slice = min(remaining, 0.2) if cancelled is not None else remaining
+            try:
+                proc.wait(timeout=wait_slice)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        if not timed_out and not was_cancelled and os.name != "nt" and _pgid_alive(proc.pid):
+            _terminate_process_tree(proc)
+
+        stdout_thread.join(timeout=3)
+        stderr_thread.join(timeout=3)
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=1)
+
+        out = "".join(stdout_chunks)
+        err = "".join(stderr_chunks)
+        if was_cancelled:
+            return 130, out, err, False
+        if timed_out:
+            timeout_note = f"[dispatcher] Timed out after {timeout}s (process tree terminated)"
+            if stderr_log_fh is not None:
+                with contextlib.suppress(OSError):
+                    if err and not err.endswith("\n"):
+                        stderr_log_fh.write("\n")
+                    stderr_log_fh.write(timeout_note + "\n")
+                    stderr_log_fh.flush()
+            return 124, out.strip(), f"{err}\n{timeout_note}".strip(), True
+        rc = proc.returncode if proc.returncode is not None else 1
+        return rc, out, err, False
+    finally:
+        if stdout_log_fh is not None:
+            with contextlib.suppress(OSError):
+                stdout_log_fh.close()
+        if stderr_log_fh is not None:
+            with contextlib.suppress(OSError):
+                stderr_log_fh.close()
 
 
 def prune_state_and_runs(
@@ -1640,9 +1758,12 @@ def execute_single_task(
         "session_id": None,
         "status": "running",
         "exit_code": None,
+        "pid": None,
+        "dispatcher_pid": os.getpid(),
         "created_at": started_at,
         "updated_at": started_at,
         "run_dir": str(run_dir),
+        "active_run_dir": str(run_dir),
     }
     if cu:
         running_record.update(cu_run_id=cu_run_id, cu_authorized_permissions={
@@ -1652,22 +1773,63 @@ def execute_single_task(
     with locked_state() as state:
         state["tasks"][tid] = running_record
 
+    linked_session_id: list[str] = []
+    t0 = time.monotonic()
+
+    def _on_start(child_pid: int) -> None:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(tid)
+                if rec and rec.get("status") == "running":
+                    rec["pid"] = child_pid
+                    rec["dispatcher_pid"] = os.getpid()
+                    rec["updated_at"] = utc_now()
+        _emit_progress(f"started task={tid} pid={child_pid} model={model_used} effort={effort_used}")
+
+    def _on_stdout_line(raw_line: str) -> None:
+        if linked_session_id:
+            return
+        stripped = raw_line.strip()
+        if not stripped or not stripped.startswith("{"):
+            return
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            return
+        sid = extract_session_id_from_obj(ev)
+        if not sid:
+            return
+        linked_session_id.append(sid)
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(tid)
+                if rec and not rec.get("session_id"):
+                    rec["session_id"] = sid
+                    rec["updated_at"] = utc_now()
+        _emit_progress(f"linked task={tid} session={sid}")
+
     stage = "write_prompt"
     try:
         _write_private_text(run_dir / "prompt.txt", worker_prompt)
         stage = "subprocess"
+        stream_kwargs = {
+            "stdout_log_path": run_dir / "events.jsonl",
+            "stderr_log_path": run_dir / "stderr.log",
+            "on_start": _on_start,
+            "on_stdout_line": _on_stdout_line,
+        }
         if cu:
             with cu_worker_grant(tid, cu_run_id, timeout, cmd) as worker_env:
                 rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout, env=worker_env
+                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout, env=worker_env, **stream_kwargs
                 )
         else:
             rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout
+                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout, **stream_kwargs
             )
         stage = "persist_logs"
-        _write_private_text(run_dir / "events.jsonl", stdout_text)
-        _write_private_text(run_dir / "stderr.log", stderr_text)
+        _ensure_log_persisted(run_dir / "events.jsonl", stdout_text)
+        _ensure_log_persisted(run_dir / "stderr.log", stderr_text)
         stage = "parse_report"
         parsed_events = parse_codex_events(stdout_text)
         report = parse_report_file(
@@ -1677,7 +1839,7 @@ def execute_single_task(
             rc,
             event_errors=parsed_events["errors"],
         )
-        session_id = parsed_events["session_id"]
+        session_id = parsed_events["session_id"] or (linked_session_id[0] if linked_session_id else None)
         usage = parsed_events["usage"]
 
         stage = "collect_git_truth"
@@ -1690,6 +1852,7 @@ def execute_single_task(
             "session_id": session_id,
             "status": final_status,
             "exit_code": rc,
+            "pid": None,
             "updated_at": now,
         }
 
@@ -1721,10 +1884,15 @@ def execute_single_task(
             _write_private_text(Path(result_file).resolve(), serialized)
         stage = "finalize_state"
         with locked_state() as state:
+            existing = state["tasks"].get(tid) or {}
+            if existing.get("status") == "stopped" and rc != 0:
+                task_record["status"] = "stopped"
+                final_status = "stopped"
             if cu:
-                task_record["cu_target"] = state["tasks"][tid]["cu_target"]
+                task_record["cu_target"] = existing["cu_target"]
             state["tasks"][tid] = task_record
             prune_state_and_runs(state)
+        _emit_progress(f"finished task={tid} status={final_status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
         return result
     except Exception as exc:
         with contextlib.suppress(Exception):
@@ -1734,6 +1902,7 @@ def execute_single_task(
                     rec.update(
                         status="failed",
                         exit_code=rec.get("exit_code") if rec.get("exit_code") is not None else -1,
+                        pid=None,
                         failed_stage=stage,
                         error=str(exc),
                         cleanable=True,
@@ -1810,6 +1979,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if result.get("dry_run") or result.get("exit_code", 1) == 0 else 1
 
 
+def _is_resume_manifest_item(item: dict[str, Any]) -> bool:
+    return item.get("resume") is True or item.get("mode") == "resume"
+
+
 def cmd_batch(args: argparse.Namespace) -> int:
     manifest_path = Path(args.manifest).resolve()
     items = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1822,8 +1995,17 @@ def cmd_batch(args: argparse.Namespace) -> int:
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"Manifest item #{idx} must be a JSON object.")
-        item_sandbox = item.get("sandbox", "workspace-write")
-        if item_sandbox not in VALID_SANDBOXES:
+        if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
+            raise ValueError(f"Manifest item #{idx} requires a non-empty prompt.")
+        is_resume_item = _is_resume_manifest_item(item)
+        if is_resume_item and not (item.get("task_id") or item.get("session_id")):
+            raise ValueError(f"Resume manifest item #{idx} requires 'task_id' or 'session_id'.")
+        if item.get("task_id") is not None:
+            raw_tid = item["task_id"]
+            if not isinstance(raw_tid, str) or Path(raw_tid).name != raw_tid or raw_tid in (".", ".."):
+                raise ValueError("Task ID must be a single path component.")
+        item_sandbox = item.get("sandbox") if is_resume_item else item.get("sandbox", "workspace-write")
+        if item_sandbox is not None and item_sandbox not in VALID_SANDBOXES:
             raise ValueError(f"Unsupported sandbox: {item_sandbox}")
         item_network = item.get("network", args.network)
         if not isinstance(item_network, bool):
@@ -1831,8 +2013,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
         item_network_approved = item.get("network_approved", args.network_approved)
         if not isinstance(item_network_approved, bool):
             raise ValueError("Manifest network_approved must be true or false.")
-        enforce_network_policy(item_sandbox, item_network, item_network_approved)
-        validate_approval_policy(item.get("approval_policy", args.approval_policy))
+        enforce_network_policy(item_sandbox or "workspace-write", item_network, item_network_approved)
+        if item.get("approval_policy") is not None:
+            validate_approval_policy(item["approval_policy"])
+        else:
+            validate_approval_policy(args.approval_policy)
         normalize_backend(item.get("backend", args.backend))
         if item.get("model") is not None:
             selected_model(item.get("model"))
@@ -1842,17 +2027,43 @@ def cmd_batch(args: argparse.Namespace) -> int:
     default_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
 
     def _run_item(idx: int, item: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        item_alt = item.get("alternate")
+        if item_alt is None and "no_alternate" in item:
+            item_alt = not bool(item["no_alternate"])
+        item_network = item.get("network", args.network)
+        item_network_approved = item.get("network_approved", args.network_approved)
+        if _is_resume_manifest_item(item):
+            with contextlib.ExitStack() as lifetime:
+                _rc, res = execute_resume_task(
+                    prompt_text=item["prompt"],
+                    task_id=item.get("task_id"),
+                    session_id=item.get("session_id"),
+                    cwd=item.get("cwd") or (str(default_cwd) if args.cwd else None),
+                    difficulty=item.get("difficulty", "auto"),
+                    quality=item.get("quality", args.quality),
+                    model=item.get("model"),
+                    effort=item.get("effort"),
+                    alternate=item_alt,
+                    prefer_wide=bool(item.get("prefer_wide", False)),
+                    sandbox=item.get("sandbox"),
+                    network=item_network if ("network" in item or args.network) else None,
+                    network_approved=item_network_approved,
+                    approval_policy=item.get("approval_policy"),
+                    timeout=int(item.get("timeout", args.timeout)),
+                    result_file=item.get("result_file"),
+                    dry_run=args.dry_run,
+                    cu_repair=None,
+                    cancelled=threading.Event(),
+                    lifetime=lifetime,
+                )
+            return idx, res
+
         item_cwd = Path(item.get("cwd", default_cwd)).resolve()
         item_sandbox = item.get("sandbox", "workspace-write")
         item_iso = item.get("isolation", "auto")
         # Enforce worktree isolation when multiple concurrent write tasks share a Git repo
         if len(items) > 1 and item_sandbox == "workspace-write" and item_iso == "auto":
             item_iso = "worktree"
-        item_alt = item.get("alternate")
-        if item_alt is None and "no_alternate" in item:
-            item_alt = not bool(item["no_alternate"])
-        item_network = item.get("network", args.network)
-        item_network_approved = item.get("network_approved", args.network_approved)
         item_policy = item.get("approval_policy", args.approval_policy)
         res = execute_single_task(
             prompt=item["prompt"],
@@ -1872,16 +2083,26 @@ def cmd_batch(args: argparse.Namespace) -> int:
             timeout=int(item.get("timeout", args.timeout)),
             files_hint=item.get("files"),
             task_id=item.get("task_id"),
+            result_file=item.get("result_file"),
             dry_run=args.dry_run,
         )
         return idx, res
 
     ordered: list[dict[str, Any] | None] = [None] * len(items)
+    completed_count = 0
+    if not args.dry_run:
+        _emit_progress(f"batch started total={len(items)} max_concurrency={max(1, args.max_concurrency)}")
     with ThreadPoolExecutor(max_workers=max(1, args.max_concurrency)) as pool:
         futures = [pool.submit(_run_item, i, item) for i, item in enumerate(items)]
         for fut in as_completed(futures):
             idx, res = fut.result()
             ordered[idx] = res
+            completed_count += 1
+            if not args.dry_run:
+                st = (res.get("report") or {}).get("status") or ("completed" if res.get("exit_code") == 0 else "failed")
+                _emit_progress(
+                    f"batch progress {completed_count}/{len(items)} task={res.get('task_id')} status={st} exit={res.get('exit_code')}"
+                )
 
     results = [r for r in ordered if r is not None]
     failed = [r for r in results if not r.get("dry_run") and r.get("exit_code", 1) != 0]
@@ -1907,114 +2128,110 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return _resume(args, cu_repair, lifetime)
 
 
-def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime: contextlib.ExitStack) -> int:
-    cancelled = threading.Event()
-    if cu_repair is not None:
-        if args.prompt != "-" or not args.task_id or not CU_TASK_ID.fullmatch(args.task_id):
-            raise ValueError("CU repair requires a task ID and a managed stdin channel.")
-        prompt_text = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
-        if not isinstance(prompt_text, str) or not prompt_text.strip():
-            raise ValueError("Invalid CU repair prompt.")
-
-        def _watch_host() -> None:
-            try:
-                os.read(sys.stdin.fileno(), 1)
-            except OSError:
-                pass
-            finally:
-                cancelled.set()
-
-        threading.Thread(target=_watch_host, daemon=True).start()
-    else:
-        prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
+def execute_resume_task(
+    *,
+    prompt_text: str,
+    task_id: str | None,
+    session_id: str | None,
+    cwd: str | None,
+    difficulty: str,
+    quality: str,
+    model: str | None,
+    effort: str | None,
+    alternate: bool | None,
+    prefer_wide: bool,
+    sandbox: str | None,
+    network: bool | None,
+    network_approved: bool,
+    approval_policy: str | None,
+    timeout: int,
+    result_file: str | None,
+    dry_run: bool,
+    cu_repair: dict[str, Any] | None,
+    cancelled: threading.Event,
+    lifetime: contextlib.ExitStack,
+) -> tuple[int, dict[str, Any]]:
     task_record: dict[str, Any] | None = None
-    if args.task_id:
+    if task_id:
         with locked_state() as state:
-            task_record = codex_tasks(state).get(args.task_id)
+            task_record = codex_tasks(state).get(task_id)
         if not task_record:
-            raise ValueError(f"Unknown task_id: {args.task_id}")
+            raise ValueError(f"Unknown task_id: {task_id}")
 
-    session_id = args.session_id or (task_record or {}).get("session_id")
-    if not session_id:
+    resolved_session_id = session_id or (task_record or {}).get("session_id")
+    if not resolved_session_id:
         raise ValueError("No session_id available to resume (pass --session-id or valid --task-id).")
-    if task_record and args.session_id and args.session_id != task_record.get("session_id"):
+    if task_record and session_id and session_id != task_record.get("session_id"):
         raise ValueError("The supplied session ID does not match the saved task.")
     if not task_record:
         with locked_state() as state:
             task_record = next((t for t in state["tasks"].values()
-                                if isinstance(t, dict) and t.get("session_id") == session_id), None)
+                                if isinstance(t, dict) and t.get("session_id") == resolved_session_id), None)
             if task_record and task_record.get("backend", SUPPORTED_BACKEND) not in _COMPAT_BACKENDS:
                 raise ValueError("The saved session does not belong to Codex.")
     original = task_record or {}
     backend = "codex"
-    workdir = Path(args.cwd or original.get("workdir") or ".").resolve()
+    workdir = Path(cwd or original.get("workdir") or ".").resolve()
     if not workdir.is_dir():
         raise ValueError(f"Workdir does not exist: {workdir}")
 
-    sandbox = args.sandbox or original.get("sandbox", "workspace-write")
+    eff_sandbox = sandbox or original.get("sandbox", "workspace-write")
     # Never silently inherit original["network"]=True on resume; network must be explicitly requested + approved.
-    network = bool(args.network) if args.network is not None else False
-    enforce_network_policy(sandbox, network, bool(args.network_approved))
+    eff_network = bool(network) if network is not None else False
+    enforce_network_policy(eff_sandbox, eff_network, bool(network_approved))
     policy = validate_approval_policy(
-        args.approval_policy or original.get("approval_policy") or DEFAULT_APPROVAL_POLICY
+        approval_policy or original.get("approval_policy") or DEFAULT_APPROVAL_POLICY
     )
     base_sha = original.get("base_sha")
     git_info = inspect_git(workdir)
     codex_bin = get_codex_bin()
-    if not codex_bin and not args.dry_run:
+    if not codex_bin and not dry_run:
         raise RuntimeError("codex CLI not found")
-    inherit = args.difficulty == "auto" and not args.prefer_wide and args.quality == "smart"
+    inherit = difficulty == "auto" and not prefer_wide and quality == "smart"
     routing = resolve_model_and_effort(
-        difficulty=args.difficulty,
+        difficulty=difficulty,
         prompt=prompt_text,
-        explicit_model=args.model or (original.get("model") if inherit else None),
-        explicit_effort=args.effort or (original.get("effort") if inherit else None),
-        quality=args.quality,
-        alternate=args.alternate,
-        prefer_wide=args.prefer_wide,
+        explicit_model=model or (original.get("model") if inherit else None),
+        explicit_effort=effort or (original.get("effort") if inherit else None),
+        quality=quality,
+        alternate=alternate,
+        prefer_wide=prefer_wide,
     )
     model_used = routing["model"]
     effort_used = routing["effort"]
-    resume_tid = args.task_id or original.get("task_id") or make_task_id("resume")
+    resume_tid = task_id or original.get("task_id") or make_task_id("resume")
     turn_id = make_task_id("turn")
     if cu_repair is not None:
         run_dir = RUNS_DIR / resume_tid / ("cu-" + cu_repair["run_id"])
     else:
         run_dir = Path(original.get("run_dir") or RUNS_DIR / resume_tid) / turn_id
     report_path = run_dir / "last_message.json"
-    worker_prompt = build_worker_prompt(prompt_text, sandbox=sandbox, network=network, is_resume=True)
+    worker_prompt = build_worker_prompt(prompt_text, sandbox=eff_sandbox, network=eff_network, is_resume=True)
 
     cmd = build_codex_resume_cmd(
         codex_bin=codex_bin or "codex",
-        session_id=session_id,
+        session_id=resolved_session_id,
         model=model_used,
         effort=effort_used,
-        sandbox=sandbox,
-        network=network,
+        sandbox=eff_sandbox,
+        network=eff_network,
         approval_policy=policy,
         report_path=report_path,
         is_git_repo=git_info["is_git_repo"],
     )
-    if args.dry_run:
-        print(
-            json.dumps(
-                {
-                    "dry_run": True,
-                    "task_id": resume_tid,
-                    "backend": backend,
-                    "session_id": session_id,
-                    "workdir": str(workdir),
-                    "sandbox": sandbox,
-                    "network": network,
-                    "approval_policy": policy,
-                    "routing": routing,
-                    "command": cmd,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
+    if dry_run:
+        return 0, {
+            "dry_run": True,
+            "task_id": resume_tid,
+            "backend": backend,
+            "session_id": resolved_session_id,
+            "workdir": str(workdir),
+            "sandbox": eff_sandbox,
+            "network": eff_network,
+            "approval_policy": policy,
+            "routing": routing,
+            "command": cmd,
+        }
 
     ensure_state_dirs()
 
@@ -2025,8 +2242,8 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
             if not rec:
                 raise ValueError("Unknown task_id for CU repair.")
             _validate_cu_repair_state(
-                rec, cu_repair, session_id=session_id, workdir=workdir, sandbox=sandbox,
-                network=network, policy=policy,
+                rec, cu_repair, session_id=resolved_session_id, workdir=workdir, sandbox=eff_sandbox,
+                network=eff_network, policy=policy,
             )
         elif rec and rec.get("status") == "running" and rec.get("cu_run_id"):
             raise ValueError("The managed CU task is already running.")
@@ -2044,10 +2261,16 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
                 effort=effort_used,
                 approval_policy=policy,
                 status="running",
+                exit_code=None,
+                error=None,
+                failed_stage=None,
+                pid=None,
+                dispatcher_pid=os.getpid(),
+                active_run_dir=str(run_dir),
                 updated_at=started_at,
             )
             if cu_repair is not None:
-                rec.update(cu_run_id=cu_repair["run_id"], sandbox=sandbox, network=network)
+                rec.update(cu_run_id=cu_repair["run_id"], sandbox=eff_sandbox, network=eff_network)
         else:
             state["tasks"][resume_tid] = {
                 "task_id": resume_tid,
@@ -2063,15 +2286,18 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
                 "worktree_path": None,
                 "branch": git_info["branch"],
                 "isolation": "inplace",
-                "sandbox": sandbox,
-                "network": network,
+                "sandbox": eff_sandbox,
+                "network": eff_network,
                 "approval_policy": policy,
-                "session_id": session_id,
+                "session_id": resolved_session_id,
                 "status": "running",
                 "exit_code": None,
+                "pid": None,
+                "dispatcher_pid": os.getpid(),
                 "created_at": started_at,
                 "updated_at": started_at,
                 "run_dir": str(run_dir.parent),
+                "active_run_dir": str(run_dir),
             }
 
     if cu_repair is not None:
@@ -2081,31 +2307,48 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
             with contextlib.suppress(ValueError, OSError, AttributeError):
                 signal.signal(sig, _cancel_repair)
 
+    t0 = time.monotonic()
+
+    def _on_start(child_pid: int) -> None:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(resume_tid)
+                if rec and rec.get("status") == "running":
+                    rec["pid"] = child_pid
+                    rec["dispatcher_pid"] = os.getpid()
+                    rec["updated_at"] = utc_now()
+        _emit_progress(f"resumed task={resume_tid} pid={child_pid} session={resolved_session_id} turn={turn_id}")
+
     stage = "subprocess"
     try:
+        stream_kwargs = {
+            "stdout_log_path": run_dir / "events.jsonl",
+            "stderr_log_path": run_dir / "stderr.log",
+            "on_start": _on_start,
+        }
         if cu_repair is not None:
             with cu_worker_grant(
-                resume_tid, cu_repair["run_id"], args.timeout, cmd,
+                resume_tid, cu_repair["run_id"], timeout, cmd,
                 expected_target=cu_repair.get("target"),
             ) as worker_env:
                 rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout,
-                    env=worker_env, cancelled=cancelled,
+                    cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout,
+                    env=worker_env, cancelled=cancelled, **stream_kwargs,
                 )
         else:
             rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=args.timeout
+                cmd, cwd=workdir, stdin_text=worker_prompt, timeout=timeout, **stream_kwargs
             )
         stage = "persist_logs"
-        _write_private_text(run_dir / "events.jsonl", stdout_text)
-        _write_private_text(run_dir / "stderr.log", stderr_text)
+        _ensure_log_persisted(run_dir / "events.jsonl", stdout_text)
+        _ensure_log_persisted(run_dir / "stderr.log", stderr_text)
         stage = "parse_report"
         parsed_events = parse_codex_events(stdout_text)
-        new_session_id = parsed_events["session_id"] or session_id
+        new_session_id = parsed_events["session_id"] or resolved_session_id
         if cu_repair is not None:
-            if new_session_id != session_id:
+            if new_session_id != resolved_session_id:
                 rc = rc or 1
-                new_session_id = session_id
+                new_session_id = resolved_session_id
             report = parse_cu_report(report_path, rc)
         else:
             report = parse_report_file(
@@ -2123,8 +2366,8 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
             "model_used": model_used,
             "effort_used": effort_used,
             "routing": routing,
-            "sandbox": sandbox,
-            "network": network,
+            "sandbox": eff_sandbox,
+            "network": eff_network,
             "approval_policy": policy,
             "workdir": str(workdir),
             "session_id": new_session_id,
@@ -2147,26 +2390,31 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
         stage = "write_result"
         serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
         _write_private_text(run_dir / "result.json", serialized)
-        if args.result_file:
-            _write_private_text(Path(args.result_file).resolve(), serialized)
+        if result_file:
+            _write_private_text(Path(result_file).resolve(), serialized)
 
         # Unconditionally persist effective sandbox, network, approval_policy, and session_id.
         stage = "finalize_state"
         with locked_state() as state:
             record = state["tasks"].get(resume_tid)
             if record:
+                final_status = "stopped" if (record.get("status") == "stopped" and rc != 0) else status
                 record.update(
                     model=model_used,
                     effort=effort_used,
                     session_id=new_session_id,
-                    sandbox=sandbox,
-                    network=network,
+                    sandbox=eff_sandbox,
+                    network=eff_network,
                     approval_policy=policy,
-                    status=status,
+                    status=final_status,
                     exit_code=rc,
+                    pid=None,
+                    active_run_dir=str(run_dir),
                     updated_at=utc_now(),
                 )
+                status = final_status
             prune_state_and_runs(state)
+        _emit_progress(f"finished resume task={resume_tid} status={status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
     except Exception as exc:
         with contextlib.suppress(Exception):
             with locked_state() as state:
@@ -2175,14 +2423,61 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
                     rec.update(
                         status="failed",
                         exit_code=-1,
+                        pid=None,
                         failed_stage=stage,
                         error=str(exc),
                         cleanable=True,
                         updated_at=utc_now(),
                     )
         raise
+    return (0 if rc == 0 else 1), result
+
+
+def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime: contextlib.ExitStack) -> int:
+    cancelled = threading.Event()
+    if cu_repair is not None:
+        if args.prompt != "-" or not args.task_id or not CU_TASK_ID.fullmatch(args.task_id):
+            raise ValueError("CU repair requires a task ID and a managed stdin channel.")
+        prompt_text = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
+        if not isinstance(prompt_text, str) or not prompt_text.strip():
+            raise ValueError("Invalid CU repair prompt.")
+
+        def _watch_host() -> None:
+            try:
+                os.read(sys.stdin.fileno(), 1)
+            except OSError:
+                pass
+            finally:
+                cancelled.set()
+
+        threading.Thread(target=_watch_host, daemon=True).start()
+    else:
+        prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
+
+    code, result = execute_resume_task(
+        prompt_text=prompt_text,
+        task_id=args.task_id,
+        session_id=args.session_id,
+        cwd=args.cwd,
+        difficulty=args.difficulty,
+        quality=args.quality,
+        model=args.model,
+        effort=args.effort,
+        alternate=args.alternate,
+        prefer_wide=args.prefer_wide,
+        sandbox=args.sandbox,
+        network=args.network,
+        network_approved=bool(args.network_approved),
+        approval_policy=args.approval_policy,
+        timeout=args.timeout,
+        result_file=args.result_file,
+        dry_run=args.dry_run,
+        cu_repair=cu_repair,
+        cancelled=cancelled,
+        lifetime=lifetime,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if rc == 0 else 1
+    return code
 
 
 def cmd_cu_recover(args: argparse.Namespace) -> int:
@@ -2306,20 +2601,59 @@ def cmd_review(args: argparse.Namespace) -> int:
         "is_git_repo": bool(git_truth.get("is_git")), "base_sha": base_sha, "original_cwd": str(workdir),
         "workdir": str(workdir), "worktree_path": None, "branch": None, "isolation": "inplace",
         "sandbox": "read-only", "network": False, "approval_policy": policy, "session_id": None,
-        "status": "running", "exit_code": None, "created_at": started_at, "updated_at": started_at,
-        "run_dir": str(run_dir),
+        "status": "running", "exit_code": None, "pid": None, "dispatcher_pid": os.getpid(),
+        "created_at": started_at, "updated_at": started_at,
+        "run_dir": str(run_dir), "active_run_dir": str(run_dir),
     }
     with locked_state() as state:
         state["tasks"][review_id] = review_record
 
+    linked_review_session: list[str] = []
+    t0 = time.monotonic()
+
+    def _on_review_start(child_pid: int) -> None:
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(review_id)
+                if rec and rec.get("status") == "running":
+                    rec["pid"] = child_pid
+                    rec["dispatcher_pid"] = os.getpid()
+                    rec["updated_at"] = utc_now()
+        _emit_progress(f"started review={review_id} pid={child_pid} model={review_model} effort={review_effort}")
+
+    def _on_review_stdout_line(raw_line: str) -> None:
+        if linked_review_session:
+            return
+        stripped = raw_line.strip()
+        if not stripped or not stripped.startswith("{"):
+            return
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            return
+        sid = extract_session_id_from_obj(ev)
+        if not sid:
+            return
+        linked_review_session.append(sid)
+        with contextlib.suppress(Exception):
+            with locked_state() as state:
+                rec = state["tasks"].get(review_id)
+                if rec and not rec.get("session_id"):
+                    rec["session_id"] = sid
+                    rec["updated_at"] = utc_now()
+
     stage = "subprocess"
     try:
         rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
-            cmd, cwd=workdir, stdin_text=stdin_prompt, timeout=args.timeout
+            cmd, cwd=workdir, stdin_text=stdin_prompt, timeout=args.timeout,
+            stdout_log_path=run_dir / "events.jsonl",
+            stderr_log_path=run_dir / "stderr.log",
+            on_start=_on_review_start,
+            on_stdout_line=_on_review_stdout_line,
         )
         stage = "persist_logs"
-        _write_private_text(run_dir / "events.jsonl", stdout_text)
-        _write_private_text(run_dir / "stderr.log", stderr_text)
+        _ensure_log_persisted(run_dir / "events.jsonl", stdout_text)
+        _ensure_log_persisted(run_dir / "stderr.log", stderr_text)
 
         stage = "parse_report"
         parsed_events = parse_codex_events(stdout_text)
@@ -2329,7 +2663,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             else (parsed_events["last_agent_text"] or "\n".join(stderr_text.splitlines()[-20:]))
         )
         usage = parsed_events["usage"]
-        session_id = parsed_events["session_id"]
+        session_id = parsed_events["session_id"] or (linked_review_session[0] if linked_review_session else None)
 
         payload = {
             "review_id": review_id,
@@ -2357,14 +2691,19 @@ def cmd_review(args: argparse.Namespace) -> int:
         _write_private_text(run_dir / "result.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         stage = "finalize_state"
         with locked_state() as state:
+            existing = state["tasks"].get(review_id) or {}
+            if existing.get("status") == "stopped" and rc != 0:
+                status = "stopped"
             state["tasks"][review_id] = {
                 **review_record,
                 "session_id": session_id,
                 "status": status,
                 "exit_code": rc,
+                "pid": None,
                 "updated_at": now,
             }
             prune_state_and_runs(state)
+        _emit_progress(f"finished review={review_id} status={status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
     except Exception as exc:
         with contextlib.suppress(Exception):
             with locked_state() as state:
@@ -2373,6 +2712,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                     rec.update(
                         status="failed",
                         exit_code=-1,
+                        pid=None,
                         failed_stage=stage,
                         error=str(exc),
                         cleanable=True,

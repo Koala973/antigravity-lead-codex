@@ -7,11 +7,11 @@ import { buildThreadProgress, unwrapStructuredReply } from './progress-summary.m
 import { stripExtendedPathPrefix } from './path-utils.mjs';
 
 const REQUIRED_STATE_COLUMNS = ['id', 'updated_at', 'cwd', 'source'];
-const DEFAULT_STALE_IN_PROGRESS_MS = 2 * 60 * 60 * 1000;
+export const STALE_IN_PROGRESS_MS = 15 * 60 * 1000;
 
 function staleInProgressThresholdMs() {
   const n = Number(process.env.CODEX_CONSOLE_STALE_TURN_MS);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_STALE_IN_PROGRESS_MS;
+  return Number.isFinite(n) && n > 0 ? n : STALE_IN_PROGRESS_MS;
 }
 
 function readRolloutTailOutcome(rolloutPath) {
@@ -53,30 +53,6 @@ function readRolloutTailOutcome(rolloutPath) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
   }
-}
-
-function resolveEffectiveTurnStatus(thread, latestTurn, latestReplyMeta, dispatchTask, threadOps) {
-  const raw = latestTurn?.status || null;
-  if (raw !== 'inProgress') return raw;
-  if (dispatchTask?.status === 'running') return 'inProgress';
-  if (threadOps?.some(op => op.status === 'running' && ['exec_resume', 'dispatch_resume', 'spawn_worker'].includes(op.opType))) {
-    return 'inProgress';
-  }
-  if (thread.archived) return 'interrupted';
-
-  const { mtimeMs: rolloutMtimeMs, outcome } = readRolloutTailOutcome(thread.rollout_path);
-  if (outcome) return outcome;
-
-  const updatedMs = Number(thread.updated_at_ms || (thread.updated_at ? thread.updated_at * 1000 : 0));
-  const startedMs = Number(latestTurn.started_at ? latestTurn.started_at * 1000 : 0);
-  const lastActivityMs = Math.max(updatedMs, startedMs, rolloutMtimeMs);
-  if (lastActivityMs > 0 && Date.now() - lastActivityMs > staleInProgressThresholdMs()) {
-    if (latestReplyMeta?.turnId && latestReplyMeta.turnId === latestTurn.turn_id && latestReplyMeta.isFinal) {
-      return 'completed';
-    }
-    return 'interrupted';
-  }
-  return 'inProgress';
 }
 
 function stateDir(configured, defaultDir) {
@@ -358,15 +334,215 @@ function readSubAgentItems(db, threadId) {
   }));
 }
 
-function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask, effectiveTurnStatus = null }) {
-  const turnStatus = effectiveTurnStatus ?? latestTurn?.status ?? null;
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readActiveWriterLockIds(codexHome, nowMs = Date.now()) {
+  const activeIds = new Set();
+  const lockDir = path.join(codexHome, 'thread-writer-locks');
+  let entries;
+  try {
+    entries = fs.readdirSync(lockDir, { withFileTypes: true });
+  } catch {
+    return activeIds;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    const threadId = entry.name.endsWith('.lock') ? entry.name.slice(0, -5) : entry.name;
+    if (!threadId) continue;
+    const fullPath = path.join(lockDir, entry.name);
+    try {
+      const text = fs.readFileSync(fullPath, 'utf8').slice(0, 256);
+      const match = text.match(/\bpid=(\d+)\b/);
+      if (match) {
+        if (isPidAlive(Number(match[1]))) activeIds.add(threadId);
+        continue;
+      }
+      const stat = fs.statSync(fullPath);
+      if (nowMs - stat.mtimeMs < staleInProgressThresholdMs()) activeIds.add(threadId);
+    } catch {
+      // Lock removed or unreadable while scanning; treat as inactive.
+    }
+  }
+  return activeIds;
+}
+
+function normalizeFsPath(p) {
+  const clean = stripExtendedPathPrefix(p);
+  if (!clean || typeof clean !== 'string') return '';
+  try {
+    const resolved = path.resolve(fs.realpathSync(clean));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  } catch {
+    const resolved = path.resolve(clean);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+}
+
+function parseTurnError(errorJson) {
+  if (!errorJson) return null;
+  const parsed = parseItemJson(errorJson);
+  if (!parsed || typeof parsed !== 'object') {
+    const text = String(errorJson).trim();
+    return text ? { message: text, code: null, details: null } : null;
+  }
+  const message = String(parsed.message || parsed.error?.message || '').trim();
+  const code = parsed.codexErrorInfo || parsed.code || parsed.error?.code || null;
+  const details = parsed.additionalDetails ? String(parsed.additionalDetails).trim() : null;
+  if (!message && !code) return null;
+  return { message: message || String(code), code: code ? String(code) : null, details };
+}
+
+function isUsageLimitError(errObj) {
+  if (!errObj) return false;
+  const code = String(errObj.code || '').toLowerCase();
+  const text = String(errObj.message || '').toLowerCase();
+  return code === 'usagelimitexceeded' || code === 'usage_limit_exceeded' ||
+    /usage limit|quota.*exceeded|rate limit/i.test(text);
+}
+
+function tokensFromUsage(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  const total = Number(usage.total_tokens || 0);
+  if (total > 0) return total;
+  return (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
+}
+
+function matchUnlinkedDispatchTask(row, unlinkedDispatchTasks) {
+  if (!unlinkedDispatchTasks?.length) return null;
+  const subMeta = parseSubagentMeta(row);
+  if (subMeta.isSubagent) return null;
+  const isExec = row.source === 'exec' || row.originator === 'codex_exec';
+  if (!isExec) return null;
+  const rowCwd = normalizeFsPath(row.cwd);
+  if (!rowCwd) return null;
+  const rowBranch = row.git_branch || '';
+  const rowCreatedMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : 0);
+  let best = null;
+  let bestTs = -1;
+  for (const task of unlinkedDispatchTasks) {
+    const taskDir = normalizeFsPath(task.worktree_path || task.workdir);
+    if (!taskDir || taskDir !== rowCwd) continue;
+    if (task.branch && rowBranch && task.branch !== rowBranch) continue;
+    if (!task.worktree_path && !task.branch) continue;
+    const taskCreatedMs = Date.parse(task.created_at || '') || 0;
+    if (rowCreatedMs && taskCreatedMs && rowCreatedMs < taskCreatedMs - 15_000) continue;
+    const ts = Date.parse(task.updated_at || task.created_at || '') || 0;
+    if (ts >= bestTs) {
+      bestTs = ts;
+      best = task;
+    }
+  }
+  return best;
+}
+
+function resolveTurnStatus({
+  thread,
+  latestTurn,
+  latestReplyMeta = null,
+  dispatchRunning = false,
+  dispatchPidDead = false,
+  hasRunningOp = false,
+  hasLiveWriterLock = false,
+  latestItemAtMs = 0,
+  rolloutMtimeMs = 0,
+  rolloutOutcome = null,
+  nowMs = Date.now(),
+}) {
+  const raw = latestTurn?.status || null;
+  if (raw !== 'inProgress') return raw;
+  if (dispatchRunning || hasRunningOp || hasLiveWriterLock) return 'inProgress';
+  if (thread?.archived || dispatchPidDead) return 'interrupted';
+  if (rolloutOutcome === 'completed' || rolloutOutcome === 'interrupted') return rolloutOutcome;
+  const lastActivityMs = Math.max(
+    Number(thread?.updated_at_ms || 0),
+    Number(thread?.updated_at ? thread.updated_at * 1000 : 0),
+    Number(latestTurn?.started_at ? latestTurn.started_at * 1000 : 0),
+    Number(latestItemAtMs || 0),
+    Number(rolloutMtimeMs || 0),
+  );
+  if (lastActivityMs > 0 && nowMs - lastActivityMs < staleInProgressThresholdMs()) {
+    return 'inProgress';
+  }
+  if (latestReplyMeta?.turnId && latestReplyMeta.turnId === latestTurn.turn_id && latestReplyMeta.isFinal) {
+    return 'completed';
+  }
+  return 'interrupted';
+}
+
+export function computeEffectiveStatus({
+  thread,
+  goal,
+  latestTurn,
+  latestReplyMeta = null,
+  dispatchTask,
+  dispatchErrorText = '',
+  hasRunningOp = false,
+  hasLiveWriterLock = false,
+  latestItemAtMs = 0,
+  rolloutMtimeMs = 0,
+  rolloutOutcome = null,
+  settled = false,
+  settledAt = null,
+  nowMs = Date.now(),
+}) {
   const dispatchTerminal =
     dispatchTask &&
-    ['completed', 'failed', 'cleaned', 'partial_cleaned', 'cancelled', 'timed_out', 'stopped', 'partial', 'blocked'].includes(
+    ['completed', 'failed', 'cleaned', 'partial_cleaned', 'cancelled', 'timed_out', 'stopped', 'interrupted', 'partial', 'blocked'].includes(
       dispatchTask.status
     );
 
-  if (dispatchTask?.status === 'running' || (!dispatchTerminal && !thread.archived && turnStatus === 'inProgress')) {
+  const dispatchPidDead =
+    dispatchTask?.status === 'running' &&
+    dispatchTask.pid != null &&
+    !hasRunningOp &&
+    !isPidAlive(dispatchTask.pid);
+  const dispatchRunning = dispatchTask?.status === 'running' && !dispatchPidDead;
+
+  const turnStatus = resolveTurnStatus({
+    thread,
+    latestTurn,
+    latestReplyMeta,
+    dispatchRunning,
+    dispatchPidDead,
+    hasRunningOp,
+    hasLiveWriterLock,
+    latestItemAtMs,
+    rolloutMtimeMs,
+    rolloutOutcome,
+    nowMs,
+  });
+  const turnInProgressLive = !thread?.archived && !dispatchTerminal && !dispatchPidDead && turnStatus === 'inProgress';
+
+  if (settled) {
+    const settledMs = Number(settledAt || 0);
+    const newerTurnLive = Boolean(
+      turnInProgressLive &&
+      settledMs > 0 &&
+      Math.max(
+        Number(latestTurn?.started_at ? latestTurn.started_at * 1000 : 0),
+        Number(latestItemAtMs || 0),
+      ) > settledMs + 1500
+    );
+    const newerDispatchLive = Boolean(
+      dispatchRunning &&
+      settledMs > 0 &&
+      (Date.parse(dispatchTask?.updated_at || '') || 0) > settledMs + 1500
+    );
+    if (!hasRunningOp && !newerTurnLive && !newerDispatchLive) {
+      return { code: 'settled', label: msg("Settled"), tone: 'muted' };
+    }
+  }
+
+  if (!thread?.archived && !dispatchTerminal && (dispatchRunning || turnInProgressLive)) {
     return { code: 'running', label: msg("Running"), tone: 'info' };
   }
   if (goal?.status === 'blocked') {
@@ -389,6 +565,11 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask, effect
     dispatchTask?.status === 'failed' ||
     dispatchTask?.status === 'timed_out'
   ) {
+    const latestTurnError = parseTurnError(latestTurn?.error_json);
+    const fallbackErr = dispatchErrorText || dispatchTask?.error || '';
+    if (isUsageLimitError(latestTurnError) || (fallbackErr && isUsageLimitError({ message: fallbackErr }))) {
+      return { code: 'limited', label: msg("Quota limited"), tone: 'danger' };
+    }
     return { code: 'failed', label: msg("Failed"), tone: 'danger' };
   }
   if (dispatchTask?.status === 'cleaned' || dispatchTask?.status === 'partial_cleaned') {
@@ -406,13 +587,16 @@ function computeEffectiveStatus({ thread, goal, latestTurn, dispatchTask, effect
   if (['stopped', 'cancelled'].includes(dispatchTask?.status)) {
     return { code: 'stopped', label: msg("Stopped"), tone: 'muted' };
   }
-  if (thread.archived) {
+  if (dispatchTask?.status === 'interrupted' || dispatchPidDead) {
+    return { code: 'interrupted', label: msg("Interrupted"), tone: 'muted' };
+  }
+  if (thread?.archived) {
     return { code: 'archived', label: msg("Archived"), tone: 'muted' };
   }
-  if (!dispatchTask && turnStatus === 'interrupted') {
-    return { code: 'stopped', label: msg("Stopped"), tone: 'muted' };
+  if (!dispatchTerminal && turnStatus === 'interrupted') {
+    return { code: 'interrupted', label: msg("Interrupted"), tone: 'muted' };
   }
-  if (thread.source === 'exec' || dispatchTask?.status === 'completed') {
+  if (thread?.source === 'exec' || dispatchTask?.status === 'completed') {
     return { code: 'exec_done', label: msg("CLI completed"), tone: 'success' };
   }
   if (turnStatus === 'completed') {
@@ -516,7 +700,8 @@ export class CodexStore {
     goal,
     dispatchTask,
     latestTurn,
-    latestReplyMeta,
+    latestReplyMeta = null,
+    latestItemAtMs = 0,
     durationMs,
     latestReplyText,
     spawnEdge,
@@ -526,6 +711,8 @@ export class CodexStore {
     queuedCount,
     threadBindings,
     threadOps,
+    hasLiveWriterLock = false,
+    nowMs = Date.now(),
   }) {
     const subMeta = parseSubagentMeta(row);
     const isSubagent = subMeta.isSubagent || Boolean(spawnEdge);
@@ -533,8 +720,44 @@ export class CodexStore {
     const cleanWorktree = stripExtendedPathPrefix(dispatchTask?.worktree_path || '');
     const projectName = deriveProjectName(row, projectsById, projectRoots, dispatchTask);
     const worktreeLabel = parseWorktreeLabel(cleanCwd || cleanWorktree);
-    const effectiveTurnStatus = resolveEffectiveTurnStatus(row, latestTurn, latestReplyMeta, dispatchTask, threadOps);
-    const status = computeEffectiveStatus({ thread: row, goal, latestTurn, dispatchTask, effectiveTurnStatus });
+    const runningOpsCount = threadOps.filter((o) => o.status === 'running').length;
+    const rolloutTail = latestTurn?.status === 'inProgress'
+      ? readRolloutTailOutcome(row.rollout_path)
+      : { mtimeMs: 0, outcome: null };
+    const dispatchPidDead =
+      dispatchTask?.status === 'running' &&
+      dispatchTask.pid != null &&
+      !runningOpsCount &&
+      !isPidAlive(dispatchTask.pid);
+    const dispatchRunning = dispatchTask?.status === 'running' && !dispatchPidDead;
+    const effectiveTurnStatus = resolveTurnStatus({
+      thread: row,
+      latestTurn,
+      latestReplyMeta,
+      dispatchRunning,
+      dispatchPidDead,
+      hasRunningOp: runningOpsCount > 0,
+      hasLiveWriterLock,
+      latestItemAtMs,
+      rolloutMtimeMs: rolloutTail.mtimeMs,
+      rolloutOutcome: rolloutTail.outcome,
+      nowMs,
+    });
+    const status = computeEffectiveStatus({
+      thread: row,
+      goal,
+      latestTurn,
+      latestReplyMeta,
+      dispatchTask,
+      hasRunningOp: runningOpsCount > 0,
+      hasLiveWriterLock,
+      latestItemAtMs,
+      rolloutMtimeMs: rolloutTail.mtimeMs,
+      rolloutOutcome: rolloutTail.outcome,
+      settled: Boolean(pref?.settled),
+      settledAt: pref?.settledAt || null,
+      nowMs,
+    });
     const updatedMs = row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0);
     const createdMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : updatedMs);
     const durationSec = goal?.time_used_seconds
@@ -554,7 +777,11 @@ export class CodexStore {
     });
 
     const latestReplyRaw = unwrapStructuredReply(latestReplyText || row.preview || '');
-    const latestReply = latestReplyRaw.replace(/\s+/g, ' ').trim().slice(0, 220);
+    const latestReply = latestReplyRaw
+      .replace(/\[([^\]]+)\]\([^)\s]+\)/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 220);
 
     const isManagedDispatch =
       Boolean(dispatchTask) ||
@@ -583,10 +810,13 @@ export class CodexStore {
       parentThreadId: subMeta.parentThreadId || spawnEdge?.parent_thread_id || null,
       childCount: childEdges.length,
       agentNickname: subMeta.nickname || row.agent_nickname || null,
+      agentPath: subMeta.agentPath || null,
       agentRole: row.agent_role || null,
       pinned,
       pinnedAt: pref?.pinnedAt || null,
       hidden: Boolean(pref?.hidden),
+      settled: status.code === 'settled',
+      settledAt: status.code === 'settled' ? (pref?.settledAt || null) : null,
       archived: Boolean(row.archived),
       tokensUsed: Number(goal?.tokens_used || row.tokens_used || 0),
       durationSec,
@@ -619,25 +849,41 @@ export class CodexStore {
             isolation: dispatchTask.isolation,
             sandbox: dispatchTask.sandbox,
             approvalPolicy: dispatchTask.approval_policy || null,
-            exitCode: dispatchTask.exit_code,
+            exitCode: status.code === 'running' ? null : dispatchTask.exit_code,
           }
         : null,
       bindingCount: threadBindings.length,
       changeKeys: threadBindings.map((b) => b.changeKey),
-      runningOpsCount: threadOps.filter((o) => o.status === 'running').length,
+      runningOpsCount,
     };
   }
 
-  _buildSyntheticDispatchCard(record, { pref, result, projectsById, projectRoots, threadBindings, threadOps }) {
+  _buildSyntheticDispatchCard(record, { pref, result, projectsById, projectRoots, threadBindings, threadOps, nowMs = Date.now() }) {
     const id = record.session_id || record.task_id;
     const cwd = stripExtendedPathPrefix(record.workdir || record.worktree_path || record.original_cwd || record.repo_root || '');
     const cleanWorktree = stripExtendedPathPrefix(record.worktree_path || '');
-    const summary = result?.report?.summary || result?.summary || record.report?.summary || record.summary || '';
+    const rawSummary = result?.report?.summary || result?.summary || record.report?.summary || record.summary || '';
     const model = record.model || result?.model_used || '';
     const updatedAtMs = Date.parse(record.updated_at || record.created_at) || 0;
     const createdAtMs = Date.parse(record.created_at) || updatedAtMs;
     const title = cleanDisplayTitle({ customTitle: pref?.customTitle, dispatchTask: record, rawTitle: record.title || record.prompt, id });
-    const status = computeEffectiveStatus({ thread: {}, dispatchTask: record });
+    const runningOpsCount = threadOps.filter(op => op.status === 'running').length;
+    const status = computeEffectiveStatus({
+      thread: {},
+      dispatchTask: record,
+      dispatchErrorText: record.status === 'failed' ? (record.error || rawSummary) : '',
+      hasRunningOp: runningOpsCount > 0,
+      settled: Boolean(pref?.settled),
+      settledAt: pref?.settledAt || null,
+      nowMs,
+    });
+    const isRunning = status.code === 'running';
+    const summary = isRunning ? '' : rawSummary;
+    const cleanReply = summary
+      .replace(/\[([^\]]+)\]\([^)\s]+\)/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 220);
     return {
       id, shortId: id.slice(0, 8), sessionId: record.session_id || null,
       title, customTitle: pref?.customTitle || null, rawTitle: record.title || title,
@@ -645,9 +891,11 @@ export class CodexStore {
       worktreeLabel: parseWorktreeLabel(cleanWorktree || cwd), model,
       reasoningEffort: record.effort || '', source: 'dispatch', originator: 'codex_exec',
       isExec: true, isManagedDispatch: true, isAgyDispatched: true, isSubagent: false, childCount: 0, parentThreadId: null,
-      pinned: Boolean(pref?.pinned), hidden: Boolean(pref?.hidden), pinnedAt: pref?.pinnedAt || null, archived: false,
-      tokensUsed: Number(result?.usage?.total_tokens || 0), durationSec: Math.max(0, Math.round((updatedAtMs - createdAtMs) / 1000)),
-      createdAtMs, updatedAtMs, status, goal: null, queuedCount: 0, summary, latestReply: summary.slice(0, 220),
+      pinned: Boolean(pref?.pinned), hidden: Boolean(pref?.hidden), pinnedAt: pref?.pinnedAt || null,
+      settled: status.code === 'settled', settledAt: status.code === 'settled' ? (pref?.settledAt || null) : null,
+      archived: false,
+      tokensUsed: tokensFromUsage(result?.usage), durationSec: Math.max(0, Math.round((updatedAtMs - createdAtMs) / 1000)),
+      createdAtMs, updatedAtMs, status, goal: null, queuedCount: 0, summary, latestReply: cleanReply,
       latestTurnStatus: record.status,
       dispatchTask: {
         taskId: record.task_id, status: record.status, difficulty: record.difficulty,
@@ -655,10 +903,10 @@ export class CodexStore {
         worktreeExists: cleanWorktree ? fs.existsSync(cleanWorktree) : false,
         repoRoot: stripExtendedPathPrefix(record.repo_root || ''),
         isolation: record.isolation, sandbox: record.sandbox, approvalPolicy: record.approval_policy || null,
-        exitCode: record.exit_code,
+        exitCode: isRunning ? null : record.exit_code,
       },
       bindingCount: threadBindings.length, changeKeys: threadBindings.map(b => b.changeKey),
-      runningOpsCount: threadOps.filter(op => op.status === 'running').length,
+      runningOpsCount,
     };
   }
 
@@ -757,7 +1005,9 @@ export class CodexStore {
     ) : new Map();
 
     // 4. Read latest turn + latest agent reply in thread_history_1.sqlite for loaded threads
-    const { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
+    const nowMs = Date.now();
+    const { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
+    const activeWriterLocks = readActiveWriterLockIds(this.codexHome, nowMs);
 
     // 5. Read console ops & collab bindings
     const recentOps = this.consoleDb.listOps({ limit: 80 });
@@ -779,13 +1029,27 @@ export class CodexStore {
     }
 
     // 6. Assemble Codex task cards
-    const tasks = stateData.threads.map((row) =>
-      this._buildTaskCard(row, {
+    const threadIdSet = new Set(stateData.threads.map(t => t.id));
+    const unlinkedDispatchTasks = dispatchTasksList.filter(t => !t.session_id || !threadIdSet.has(t.session_id));
+    const linkedDispatchTaskIds = new Set();
+    const threadByDispatchTaskId = new Map();
+
+    const tasks = stateData.threads.map((row) => {
+      let dispatchTask = dispatchBySession.get(row.id) || null;
+      if (!dispatchTask && unlinkedDispatchTasks.length) {
+        dispatchTask = matchUnlinkedDispatchTask(
+          row,
+          unlinkedDispatchTasks.filter(t => !linkedDispatchTaskIds.has(t.task_id))
+        );
+      }
+      if (dispatchTask) linkedDispatchTaskIds.add(dispatchTask.task_id);
+      const card = this._buildTaskCard(row, {
         pref: prefsMap.get(row.id) || null,
         goal: goalsMap.get(row.id) || null,
-        dispatchTask: dispatchBySession.get(row.id) || null,
+        dispatchTask,
         latestTurn: latestTurnMap.get(row.id) || null,
         latestReplyMeta: latestReplyMetaMap.get(row.id) || null,
+        latestItemAtMs: latestItemMsMap.get(row.id) || 0,
         durationMs: durationMap.get(row.id) || 0,
         latestReplyText: latestReplyMap.get(row.id) || '',
         spawnEdge: spawnByChild.get(row.id) || null,
@@ -795,8 +1059,12 @@ export class CodexStore {
         queuedCount: queueCountMap.get(row.id) || 0,
         threadBindings: bindingsByThread.get(row.id) || [],
         threadOps: opsByThread.get(row.id) || [],
-      })
-    );
+        hasLiveWriterLock: activeWriterLocks.has(row.id),
+        nowMs,
+      });
+      if (dispatchTask) threadByDispatchTaskId.set(dispatchTask.task_id, card);
+      return card;
+    });
 
     const byId = new Map(tasks.map(task => [task.id, task]));
     const results = new Map();
@@ -804,7 +1072,7 @@ export class CodexStore {
       const result = readDispatchRunResult(record.run_dir);
       results.set(record.task_id, result);
       const id = record.session_id || record.task_id;
-      if (byId.has(id)) continue;
+      if (byId.has(id) || linkedDispatchTaskIds.has(record.task_id)) continue;
       const card = this._buildSyntheticDispatchCard(record, {
         pref: prefsMap.get(id) || null,
         result,
@@ -812,8 +1080,10 @@ export class CodexStore {
         projectRoots,
         threadBindings: bindingsByThread.get(id) || [],
         threadOps: opsByThread.get(id) || [],
+        nowMs,
       });
       byId.set(id, card);
+      threadByDispatchTaskId.set(record.task_id, card);
       tasks.push(card);
     }
     tasks.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -821,9 +1091,25 @@ export class CodexStore {
     const managedAgents = dispatchTasksList
       .map((t) => {
         const result = results.get(t.task_id);
-        const linkedThread = byId.get(t.session_id || t.task_id);
+        const linkedThread = byId.get(t.session_id || t.task_id) || threadByDispatchTaskId.get(t.task_id);
         const cleanRepo = stripExtendedPathPrefix(t.repo_root || t.original_cwd || '');
         const cleanWt = stripExtendedPathPrefix(t.worktree_path || t.workdir || '');
+        const opList = opsByThread.get(linkedThread?.id || t.session_id || t.task_id) || [];
+        const hasRunningOp = opList.some((o) => o.status === 'running');
+        const effectiveStatus =
+          t.status === 'running' && t.pid != null && !hasRunningOp && !isPidAlive(t.pid)
+            ? 'interrupted'
+            : (t.status || linkedThread?.status?.code || 'unknown');
+        const isRunning = effectiveStatus === 'running';
+        const hasPendingActiveTurn = Boolean(
+          isRunning &&
+          t.active_run_dir &&
+          !fs.existsSync(path.join(stripExtendedPathPrefix(t.active_run_dir), 'result.json'))
+        );
+        const resultIsFailed = Boolean(
+          result && (result.report?.status === 'failed' || (result.exit_code != null && result.exit_code !== 0))
+        );
+        const hideStaleResult = isRunning && (hasPendingActiveTurn || resultIsFailed);
         return {
           kind: 'dispatch',
           id: t.task_id,
@@ -833,28 +1119,26 @@ export class CodexStore {
             linkedThread?.title ||
             `${path.basename(cleanRepo)} · ${t.task_id}`,
           projectName: cleanRepo ? path.basename(cleanRepo) : '',
-          status: t.status || linkedThread?.status?.code || 'unknown',
+          status: effectiveStatus,
           model: t.model || linkedThread?.model || '',
           effort: t.effort || '',
           difficulty: t.difficulty || '',
           branch: t.branch || '',
           worktreePath: cleanWt,
-          repoRoot: stripExtendedPathPrefix(t.repo_root || t.original_cwd || ''),
+          repoRoot: cleanRepo,
           isolation: t.isolation || '',
           sandbox: t.sandbox || '',
           approvalPolicy: t.approval_policy || null,
-          exitCode: t.exit_code ?? null,
+          exitCode: isRunning ? null : (t.exit_code ?? null),
           createdAt: t.created_at,
           updatedAt: t.updated_at,
-          tokensUsed: linkedThread?.tokensUsed || 0,
-          summary:
-            result?.report?.summary ||
-            result?.summary ||
-            linkedThread?.latestReply ||
-            '',
-          changedFiles: result?.report?.files_modified || result?.changed_files || [],
-          verificationPassed: Boolean(result?.report?.verification_passed),
-          risks: result?.report?.risks_or_followups || [],
+          tokensUsed: linkedThread?.tokensUsed || tokensFromUsage(result?.usage),
+          summary: hideStaleResult
+            ? (linkedThread?.latestReply || '')
+            : (result?.report?.summary || result?.summary || linkedThread?.latestReply || ''),
+          changedFiles: hideStaleResult ? [] : (result?.report?.files_modified || result?.changed_files || []),
+          verificationPassed: hideStaleResult ? false : Boolean(result?.report?.verification_passed),
+          risks: hideStaleResult ? [] : (result?.report?.risks_or_followups || []),
           worktreeExists: t.worktree_path ? fs.existsSync(stripExtendedPathPrefix(t.worktree_path)) : false,
         };
       })
@@ -879,8 +1163,8 @@ export class CodexStore {
       visibleThreads: nonSubagentTasks.filter(t => !t.hidden).length,
       agyCount: nonSubagentTasks.filter((t) => t.isAgyDispatched).length,
       execCount: tasks.filter((t) => t.isExec).length,
-      runningCount: tasks.filter((t) => t.status.code === 'running').length,
-      goalBlockedCount: tasks.filter((t) => t.status.code === 'blocked').length,
+      runningCount: nonSubagentTasks.filter((t) => !t.settled && t.status.code === 'running').length,
+      goalBlockedCount: tasks.filter((t) => !t.hidden && !t.settled && t.status.code === 'blocked').length,
       goalActiveCount: tasks.filter((t) => t.status.code === 'goal_active').length,
       pinnedCount: tasks.filter((t) => t.pinned).length,
       managedCount: managedAgents.length,
@@ -909,17 +1193,18 @@ export class CodexStore {
 
   _fetchThreadActivityBatch(threadIds, dbErrors) {
     const latestTurnMap = new Map();
+    const latestItemMsMap = new Map();
     const durationMap = new Map();
     const latestReplyMap = new Map();
     const latestReplyMetaMap = new Map();
-    if (!threadIds.length) return { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap };
+    if (!threadIds.length) return { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap };
 
     withReadOnlyDb(
       this.historyDbPath,
       (db) => {
         const placeholders = threadIds.map(() => '?').join(',');
         const turnRows = db.prepare(`
-          SELECT thread_id, turn_id, status, started_at, completed_at, duration_ms, rollout_ordinal
+          SELECT thread_id, turn_id, status, started_at, completed_at, duration_ms, rollout_ordinal, error_json
           FROM thread_turns
           WHERE thread_id IN (${placeholders})
           ORDER BY thread_id, rollout_ordinal DESC
@@ -931,6 +1216,22 @@ export class CodexStore {
           }
           if (row.duration_ms) {
             durationMap.set(row.thread_id, (durationMap.get(row.thread_id) || 0) + Number(row.duration_ms));
+          }
+        }
+
+        const inProgressIds = [...latestTurnMap.entries()]
+          .filter(([, row]) => row.status === 'inProgress')
+          .map(([id]) => id);
+        if (inProgressIds.length) {
+          const ipPh = inProgressIds.map(() => '?').join(',');
+          const itemRows = db.prepare(`
+            SELECT thread_id, MAX(created_at_ms) AS max_ms
+            FROM thread_items
+            WHERE thread_id IN (${ipPh})
+            GROUP BY thread_id
+          `).all(...inProgressIds);
+          for (const r of itemRows) {
+            if (r.max_ms) latestItemMsMap.set(r.thread_id, Number(r.max_ms));
           }
         }
 
@@ -960,7 +1261,7 @@ export class CodexStore {
       null, dbErrors
     );
 
-    return { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap };
+    return { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap };
   }
 
   /**
@@ -1008,7 +1309,10 @@ export class CodexStore {
     }
     if (stateMatch.matches.length === 1) {
       const row = stateMatch.matches[0];
-      const dispatchTask = dispatchTasksList.find(t => t.session_id === row.id || t.task_id === row.id) || null;
+      const dispatchTask =
+        dispatchTasksList.find(t => t.session_id === row.id || t.task_id === row.id) ||
+        matchUnlinkedDispatchTask(row, dispatchTasksList.filter(t => !t.session_id)) ||
+        null;
       const goal = withReadOnlyDb(
         this.goalsDbPath,
         db => db.prepare('SELECT * FROM thread_goals WHERE thread_id = ? LIMIT 1').get(row.id) || null,
@@ -1019,7 +1323,9 @@ export class CodexStore {
         db => db.prepare('SELECT COUNT(*) AS cnt FROM queued_items WHERE thread_id = ?').get(row.id)?.cnt || 0,
         0
       );
-      const { latestTurnMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch([row.id]);
+      const nowMs = Date.now();
+      const { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch([row.id]);
+      const activeWriterLocks = readActiveWriterLockIds(this.codexHome, nowMs);
       const ops = this.consoleDb.listOps({ threadId: row.id, limit: 25 });
       const bindings = this.consoleDb.listBindings({ threadId: row.id, limit: 20 });
       const task = this._buildTaskCard(row, {
@@ -1028,6 +1334,7 @@ export class CodexStore {
         dispatchTask,
         latestTurn: latestTurnMap.get(row.id) || null,
         latestReplyMeta: latestReplyMetaMap.get(row.id) || null,
+        latestItemAtMs: latestItemMsMap.get(row.id) || 0,
         durationMs: durationMap.get(row.id) || 0,
         latestReplyText: latestReplyMap.get(row.id) || '',
         spawnEdge: stateMatch.spawnEdge,
@@ -1037,11 +1344,13 @@ export class CodexStore {
         queuedCount,
         threadBindings: bindings,
         threadOps: ops,
+        hasLiveWriterLock: activeWriterLocks.has(row.id),
+        nowMs,
       });
       return { ambiguous: false, task, dispatchRecord: dispatchTask, childEdges: stateMatch.childEdges, ops, bindings };
     }
 
-    // Fallback: synthetic dispatch-only task (exact or prefix match)
+    // Fallback: dispatch task match (redirect to real thread in state_5.sqlite when linked!)
     const exactDispatch = dispatchTasksList.find(t => t.session_id === threadIdOrPrefix || t.task_id === threadIdOrPrefix);
     const dispatchMatches = exactDispatch
       ? [exactDispatch]
@@ -1051,6 +1360,29 @@ export class CodexStore {
     }
     if (dispatchMatches.length === 1) {
       const record = dispatchMatches[0];
+      if (record.session_id && record.session_id !== threadIdOrPrefix) {
+        const redirected = this.resolveThread(record.session_id);
+        if (redirected.task) return redirected;
+      }
+      if (!record.session_id && (record.worktree_path || record.workdir)) {
+        const liveMatchId = withReadOnlyDb(
+          this.stateDbPath,
+          (db) => {
+            const tables = tableNames(db);
+            if (!tables.has('threads')) return null;
+            const cols = tableColumns(db, 'threads');
+            const orderExpr = cols.has('updated_at_ms') ? 'COALESCE(updated_at_ms, updated_at * 1000)' : 'updated_at';
+            const candidates = db.prepare(`SELECT * FROM threads WHERE source = 'exec' ORDER BY ${orderExpr} DESC LIMIT 40`).all();
+            const found = candidates.find(r => matchUnlinkedDispatchTask(r, [record]) != null);
+            return found?.id || null;
+          },
+          null
+        );
+        if (liveMatchId && liveMatchId !== threadIdOrPrefix) {
+          const redirected = this.resolveThread(liveMatchId);
+          if (redirected.task) return redirected;
+        }
+      }
       const id = record.session_id || record.task_id;
       const ops = this.consoleDb.listOps({ threadId: id, limit: 25 });
       const bindings = this.consoleDb.listBindings({ threadId: id, limit: 20 });
@@ -1071,18 +1403,24 @@ export class CodexStore {
   getThreadDetail(threadId) {
     const resolved = this.resolveThread(threadId);
     const task = resolved.task;
-    if (!task) return { task: null, turns: [], messages: [], queuedItems: [], childThreads: [], ops: [], bindings: [] };
+    if (!task) return { task: null, turns: [], messages: [], latestError: null, queuedItems: [], childThreads: [], ops: [], bindings: [] };
     threadId = task.id;
 
     if (task.source === 'dispatch') {
       const record = resolved.dispatchRecord;
       const messages = dispatchMessages(record, task);
       const subAgentItems = task.sessionId ? withReadOnlyDb(this.historyDbPath, db => readSubAgentItems(db, threadId), []) : [];
+      const failedOrLimited = task.status.code === 'failed' || task.status.code === 'limited';
+      const errMsg = failedOrLimited ? (record?.error || task.summary || '') : '';
+      const latestError = errMsg
+        ? { message: errMsg, code: task.status.code === 'limited' ? 'usageLimitExceeded' : null, details: null, turnId: null }
+        : null;
       return {
         task,
         turns: [],
         messages,
-        progress: buildThreadProgress({ task, items: messages, subAgentItems }),
+        latestError,
+        progress: buildThreadProgress({ task, items: messages, subAgentItems, latestError }),
         queuedItems: [],
         childThreads: [],
         ops: resolved.ops,
@@ -1150,20 +1488,74 @@ export class CodexStore {
       []
     );
 
+    const latestTurn = history.turns[0] || null;
+    let latestError = null;
+    if (latestTurn?.status === 'failed') {
+      const parsed = parseTurnError(latestTurn.error_json);
+      if (parsed) latestError = { ...parsed, turnId: latestTurn.turn_id };
+    }
+    if (!latestError && (task.status.code === 'failed' || task.status.code === 'limited')) {
+      const rec = resolved.dispatchRecord;
+      const runResult = rec?.run_dir ? readDispatchRunResult(rec.run_dir) : null;
+      const fallbackMsg = rec?.error || (runResult?.report?.status === 'failed' ? runResult.report.summary : '') || '';
+      if (fallbackMsg) {
+        latestError = {
+          message: fallbackMsg,
+          code: task.status.code === 'limited' ? 'usageLimitExceeded' : null,
+          details: null,
+          turnId: latestTurn?.turn_id || null,
+        };
+      }
+    }
+
     const childIds = (resolved.childEdges || []).map(e => e.child_thread_id);
+    const childNowMs = Date.now();
+    const childActivity = childIds.length ? this._fetchThreadActivityBatch(childIds) : null;
+    const childWriterLocks = childIds.length ? readActiveWriterLockIds(this.codexHome, childNowMs) : new Set();
     const childThreads = childIds.length ? withReadOnlyDb(
       this.stateDbPath,
       (db) => {
         const ph = childIds.map(() => '?').join(',');
-        return db.prepare(`SELECT id, title, name, preview, updated_at, updated_at_ms, source, archived FROM threads WHERE id IN (${ph})`)
+        const cols = tableColumns(db, 'threads');
+        const selectCols = ['id', 'updated_at', 'source']
+          .concat(['title', 'name', 'preview', 'updated_at_ms', 'archived', 'rollout_path', 'agent_nickname', 'agent_path', 'agent_role', 'tokens_used', 'thread_source'].filter(c => cols.has(c)))
+          .join(', ');
+        return db.prepare(`SELECT ${selectCols} FROM threads WHERE id IN (${ph})`)
           .all(...childIds)
-          .map(row => ({
-            id: row.id,
-            shortId: row.id.slice(0, 8),
-            title: cleanDisplayTitle({ threadName: row.name, rawTitle: row.title, preview: row.preview, id: row.id }),
-            status: computeEffectiveStatus({ thread: row }),
-            updatedAtMs: row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0),
-          }));
+          .map(row => {
+            const subMeta = parseSubagentMeta(row);
+            const latestChildTurn = childActivity?.latestTurnMap.get(row.id) || null;
+            const childRolloutTail = latestChildTurn?.status === 'inProgress'
+              ? readRolloutTailOutcome(row.rollout_path)
+              : { mtimeMs: 0, outcome: null };
+            return {
+              id: row.id,
+              shortId: row.id.slice(0, 8),
+              title: cleanDisplayTitle({
+                threadName: row.name,
+                rawTitle: row.title,
+                preview: row.preview,
+                agentNickname: subMeta.nickname || row.agent_nickname,
+                agentPath: subMeta.agentPath,
+                id: row.id,
+              }),
+              agentNickname: subMeta.nickname || row.agent_nickname || null,
+              agentPath: subMeta.agentPath || null,
+              agentRole: row.agent_role || null,
+              tokensUsed: Number(row.tokens_used || 0),
+              status: computeEffectiveStatus({
+                thread: row,
+                latestTurn: latestChildTurn,
+                latestReplyMeta: childActivity?.latestReplyMetaMap.get(row.id) || null,
+                hasLiveWriterLock: childWriterLocks.has(row.id),
+                latestItemAtMs: childActivity?.latestItemMsMap.get(row.id) || 0,
+                rolloutMtimeMs: childRolloutTail.mtimeMs,
+                rolloutOutcome: childRolloutTail.outcome,
+                nowMs: childNowMs,
+              }),
+              updatedAtMs: row.updated_at_ms || (row.updated_at ? row.updated_at * 1000 : 0),
+            };
+          });
       },
       []
     ) : [];
@@ -1172,11 +1564,13 @@ export class CodexStore {
       task,
       turns: history.turns,
       messages: history.messages.map(m => m.text.length > 4000 ? { ...m, text: m.text.slice(0, 4000) + msg("\n…(truncated)") } : m),
+      latestError,
       progress: buildThreadProgress({
         task,
         turns: history.turns,
         items: history.progressItems,
         subAgentItems: history.subAgentItems,
+        latestError,
       }),
       queuedItems,
       childThreads,

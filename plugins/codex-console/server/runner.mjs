@@ -36,6 +36,14 @@ const EXEC_ENV_WHITELIST = new Set([
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
   'NODE_EXTRA_CA_CERTS',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
   'TZ',
   'CODEX_HOME',
   'CODEX_SQLITE_HOME',
@@ -121,7 +129,7 @@ function dispatchStateDir() {
   return path.resolve(expandHome(raw));
 }
 
-export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFrom = null, pythonBin = null }) {
+export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFrom = null, clearPid = false, pythonBin = null }) {
   if (!dispatchFile || !taskId || !status || !fs.existsSync(dispatchFile)) return false;
   let current;
   try {
@@ -140,7 +148,7 @@ export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFro
     const pyScript = [
       'import json, os, pathlib, sys, time',
       'sf, lf = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])',
-      'tid, nxt, only, now = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]',
+      'tid, nxt, only, now, clr = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1"',
       'lf.parent.mkdir(parents=True, exist_ok=True)',
       'with open(lf, "a+", encoding="utf-8") as lfh:',
       '  if os.name == "nt":',
@@ -160,6 +168,7 @@ export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFro
       '    t = (data.get("tasks") or {}).get(tid)',
       '    if not isinstance(t, dict) or (only and t.get("status") != only): raise SystemExit(2)',
       '    t["status"] = nxt; t["updated_at"] = now',
+      '    if clr: t["pid"] = None',
       '    tmp = sf.with_suffix(".tmp." + str(os.getpid()))',
       '    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")',
       '    tmp.replace(sf)',
@@ -167,7 +176,7 @@ export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFro
       '    if os.name == "nt": lfh.seek(0); msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)',
       '    else: fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)',
     ].join('\n');
-    const res = spawnSync(py, ['-c', pyScript, dispatchFile, lockFile, taskId, status, onlyFrom || '', nowIso], {
+    const res = spawnSync(py, ['-c', pyScript, dispatchFile, lockFile, taskId, status, onlyFrom || '', nowIso, clearPid ? '1' : '0'], {
       stdio: 'ignore', timeout: 4000, windowsHide: true,
     });
     if (res.status === 0) return true;
@@ -178,6 +187,7 @@ export function updateDispatchTaskStatus({ dispatchFile, taskId, status, onlyFro
     const task = latest?.tasks?.[taskId];
     if (!task || typeof task !== 'object' || (onlyFrom && task.status !== onlyFrom)) return false;
     task.status = status;
+    if (clearPid) task.pid = null;
     task.updated_at = nowIso;
     const tmp = `${dispatchFile}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(latest, null, 2) + '\n', { mode: 0o600 });
@@ -497,13 +507,15 @@ export class CodexRunner {
       this.activeOps.delete(opId);
 
       let status = code === 0 ? 'succeeded' : 'failed';
-      let errorText = startupError || stderr.trim() || (signal ? msg('Process terminated by {0}', signal) : code ? msg('Process exited with code {0}', code) : null);
+      let errorText = null;
       if (entry.stopping) {
         status = 'stopped';
         errorText = entry.stopReason || msg('Stopped manually');
       } else if (entry.timedOut) {
         status = 'timed_out';
         errorText = msg('Execution exceeded {0}s; the process group was terminated.', Math.round(timeoutMs / 1000)) + (stderr.trim() ? `\n${stderr.trim()}` : '');
+      } else if (code !== 0 || startupError) {
+        errorText = startupError || stderr.trim() || (signal ? msg('Process terminated by {0}', signal) : msg('Process exited with code {0}', code));
       }
 
       if (entry.syncDispatchState && entry.taskId && status !== 'succeeded') {
@@ -725,7 +737,7 @@ export class CodexRunner {
       });
       return this.consoleDb.finishOp(op.id, {
         status: 'succeeded', outputText: stdout.trim() || msg('Message queued and wake requested.'),
-        errorText: stderr.trim() || null, metaPatch: { exitCode: 0 },
+        errorText: null, metaPatch: { exitCode: 0 },
       });
     } catch (err) {
       return this.consoleDb.finishOp(op.id, {
@@ -936,14 +948,14 @@ export class CodexRunner {
     }
     try {
       const env = buildExecEnv();
-      const git = (args, globalArgs = []) => execFileAsync('git', safeGitArgs(args, globalArgs), { cwd, env, timeout: 5000, windowsHide: true });
+      const git = (args, globalArgs = []) => execFileAsync('git', safeGitArgs(args, globalArgs), { cwd, env, timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
       const [{ stdout: branch }, { stdout: status }, { stdout: diffStat }] = await Promise.all([
         git(['rev-parse', '--abbrev-ref', 'HEAD']),
-        git(['status', '--porcelain=v1', '-z'], ['-c', 'core.quotepath=false']),
+        git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], ['-c', 'core.quotepath=false']),
         git(['diff', '--stat']),
       ]);
       const tokens = status.split('\0');
-      const files = [];
+      const allFiles = [];
       const shortLines = [];
       for (let i = 0; i < tokens.length; i++) {
         const entry = tokens[i];
@@ -954,9 +966,10 @@ export class CodexRunner {
         const origPath = isRename ? (tokens[++i] || '') : '';
         const display = origPath ? `${origPath} -> ${filePath}` : filePath;
         const xy = rawXY.trim() || 'M';
-        files.push({ xy, file: display, absPath: path.join(cwd, filePath) });
-        shortLines.push(`${rawXY} ${display}`);
+        allFiles.push({ xy, file: display, absPath: path.join(cwd, filePath) });
+        if (shortLines.length < 80) shortLines.push(`${rawXY} ${display}`);
       }
+      const files = allFiles.slice(0, 400);
       return {
         isGit: true,
         cwd,
@@ -964,6 +977,7 @@ export class CodexRunner {
         statusShort: shortLines.join('\n'),
         diffStat: diffStat.trim(),
         files,
+        totalFiles: allFiles.length,
         hasBlackboard: Boolean(blackboardPath), blackboardPath, blackboardPreview,
       };
     } catch (err) {

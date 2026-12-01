@@ -13,4 +13,4 @@ Open `open_codex_console` with an optional `tab`, `threadId` or search `query`. 
 - Use `ask_codex_readonly` for a read-only question or blocker diagnosis. Use `send_codex_message` for an intentional message to the selected thread; inspect the target before delivery.
 - Use `spawn_codex_worker` for an approved managed task. Prefer an isolated Git worktree. Never silently switch to in-place editing.
 - Use `manage_collab_binding` to associate a change with a thread in `console.sqlite`. Set `ownerRole` to `codex`, `antigravity` or `shared`.
-- Use `console_ui_prefs` to read, save or reset appearance, pet, activity display and language settings. English is the default; choose Simplified Chinese in Settings to switch without reloading.
+- Use `console_ui_prefs` to read, save or reset appearance, pet, activity display, language and automatic update check settings. English is the default; choose Simplified Chinese in Settings to switch without reloading.

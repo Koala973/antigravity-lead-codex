@@ -297,6 +297,56 @@ test('managed actions over MCP stdio', async t => {
       git(repo, 'worktree', 'add', '-b', branch, wt);
       assert.equal((await clean({})).cleaned, true);
     });
+    await t.test('lazy diff, single-file diff, multi-turn events, verified external stop, and confirmDirty cleanup', async () => {
+      git(repo, 'worktree', 'add', '-b', branch, wt);
+      save({ status: 'completed', worktree_path: wt, branch, active_run_dir: null });
+      // Binary extension skips git diff --no-index and returns Binary file.
+      write(wt, 'shot.png', 'not-really-png-but-binary-ext');
+      write(wt, 'note.md', 'hello\n');
+      const singleBin = await data('console_diff', { threadId, filePath: 'shot.png' });
+      assert.equal(singleBin.files[0].binary, true);
+      assert.equal(singleBin.files[0].patch, 'Binary file.');
+      assert.equal(singleBin.files[0].xy, '??');
+      assert.ok(singleBin.files[0].absPath.endsWith('shot.png'));
+      // summaryOnly returns lazy entries with xy and absPath and zero patches
+      const lazy = await data('console_diff', { threadId, summaryOnly: true });
+      assert.equal(lazy.lazy, true);
+      assert.ok(lazy.files.every(f => f.lazy === true && f.patch === '' && Boolean(f.xy) && Boolean(f.absPath)));
+      const singleNote = await data('console_diff', { threadId, filePath: 'note.md' });
+      assert.match(singleNote.files[0].patch, /\+hello/);
+      // Multi-turn events reads latest turn-* directory instead of stale root events.jsonl
+      const turnDir = path.join(run, 'turn-20261201-010101-abcdef');
+      fs.mkdirSync(turnDir, { recursive: true });
+      fs.writeFileSync(path.join(run, 'events.jsonl'), JSON.stringify({ type: 'error', message: 'stale turn 1' }) + '\n');
+      fs.writeFileSync(path.join(turnDir, 'events.jsonl'), JSON.stringify({ type: 'turn.completed', text: 'fresh turn 2' }) + '\n');
+      save({ active_run_dir: turnDir, status: 'completed' });
+      const turnEv = await data('console_events', { threadId });
+      assert.equal(turnEv.events.length, 1);
+      assert.equal(turnEv.events[0].text, 'fresh turn 2');
+      // Verified external CLI worker stop (POSIX) terminates verified dispatch.py/codex command and updates state
+      if (process.platform !== 'win32') {
+        const fakeWorker = spawn(
+          process.execPath,
+          ['-e', 'setInterval(()=>{},1000)', 'dispatch.py', '--task-id', taskId, '--run-dir', run],
+          { detached: true, stdio: 'ignore' },
+        );
+        await once(fakeWorker, 'spawn');
+        save({ pid: fakeWorker.pid, status: 'running' });
+        const stopRes = await data('console_stop', { threadId });
+        assert.equal(stopRes.stopped, true);
+        const stAfterStop = JSON.parse(fs.readFileSync(path.join(state, 'state.json'), 'utf8'));
+        assert.equal(stAfterStop.tasks[taskId].status, 'stopped');
+        assert.equal(stAfterStop.tasks[taskId].pid, null);
+      }
+      // Dirty worktree force cleanup requires confirmDirty: true and updates state.json to cleaned
+      save({ status: 'completed' });
+      await error('console_clean_worktree', { threadId, confirmUnmerged: true }, 'WORKTREE_DIRTY');
+      const forceCleaned = await data('console_clean_worktree', { threadId, confirmUnmerged: true, confirmDirty: true });
+      assert.equal(forceCleaned.cleaned, true);
+      assert.ok(!fs.existsSync(wt));
+      const stAfterClean = JSON.parse(fs.readFileSync(path.join(state, 'state.json'), 'utf8'));
+      assert.equal(stAfterClean.tasks[taskId].status, 'cleaned');
+    });
   } finally {
     if (outsider && outsider.exitCode === null) outsider.kill();
     await client.close();

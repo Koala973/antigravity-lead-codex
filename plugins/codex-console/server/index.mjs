@@ -12,6 +12,7 @@ import { CodexStore } from './codex-store.mjs';
 import { CodexRunner, buildExecEnv } from './runner.mjs';
 import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
 import { QuotaTracker, localizeQuota } from './quota.mjs';
+import { PluginUpdater } from './updater.mjs';
 import { registerConsoleActions, collectGitDiff, inspectContext, diffLimits } from './console-actions.mjs';
 import { registerCuHost } from './cu-host.mjs';
 
@@ -45,6 +46,11 @@ const quotaTracker = new QuotaTracker({
   codexBin: runner.codexBin,
   env: buildExecEnv(),
   clientVersion: PLUGIN_VERSION,
+});
+const updater = new PluginUpdater({
+  pluginRoot: PLUGIN_ROOT,
+  currentVersion: PLUGIN_VERSION,
+  consoleDb,
 });
 
 const APP_URI = 'ui://codex-console/app.html';
@@ -191,7 +197,7 @@ server.registerTool(
     inputSchema: {
       query: z.string().optional().describe("Search by task, project, branch or path"),
       project: z.string().optional().describe("Filter by project"),
-      status: z.string().optional().describe("Filter by status code, e.g. running, blocked, goal_active, exec_done, failed or archived"),
+      status: z.string().optional().describe("Filter by status code, e.g. running, blocked, goal_active, exec_done, failed, interrupted or archived"),
       onlyExec: z.boolean().optional().describe("Show only CLI and worktree tasks"),
       includeSubagents: z.boolean().optional().describe("Include subagent threads"),
       limit: z.number().int().min(1).max(200).optional().describe("Maximum results (default 40)"),
@@ -224,7 +230,7 @@ server.registerTool(
     const sliced = list.slice(0, args.limit || 40);
     const lines = sliced.map(
       (t) =>
-        msg("- [{0}] {1} ({2}) | Project: {3} | Branch: {4} | Model: {5} | Tokens: {6}", t.status.label, t.title, t.shortId, t.projectName, t.branch || '-', t.model || '-', t.tokensUsed)
+        msg("- [{0}] {1} ({2}) | Project: {3} | Branch: {4} | Model: {5} | Tokens: {6}", t.status.label, t.title, t.id, t.projectName, t.branch || '-', t.model || '-', t.tokensUsed)
     );
     return ok(
       msg("Matched {0} Codex tasks (showing {1}):\n{2}", list.length, sliced.length, lines.join('\n')),
@@ -311,6 +317,9 @@ server.registerTool(
   guarded(async ({ threadId, message, mode = 'queue', allowDuplicate = false, network = false, networkApproved = false }) => {
     const match = resolveTask(threadId);
     ensureSession(match);
+    if (mode !== 'readonly' && consoleDb.getThreadPref(match.id)?.settled) {
+      consoleDb.setThreadPref(match.id, { settled: false });
+    }
 
     const op = await runner.sendMessage({
       threadId: match.id,
@@ -461,11 +470,13 @@ server.registerTool(
   },
   guarded(async ({ limit = 160 } = {}) => {
     const snap = store.getSnapshot({ limit });
+    const uiPrefs = consoleDb.getUiPrefs();
     const quota = localizeQuota(quotaTracker.getFastQuota(), currentLocale());
     return ok(msg("Snapshot loaded"), {
       ...snap,
       quota,
-      uiPrefs: consoleDb.getUiPrefs(),
+      uiPrefs,
+      updateInfo: updater.getCachedState({ autoEnabled: uiPrefs.autoCheckUpdates }),
       codexEnv: getCodexEnvironmentSnapshot(),
       runtime: runner.getRuntimeInfo(),
     });
@@ -486,6 +497,7 @@ server.registerTool(
         catLinkTaskStatus: z.boolean().optional(),
         progressCardEnabled: z.boolean().optional(),
         traceDisplayMode: z.enum(['grouped', 'expanded']).optional(),
+        autoCheckUpdates: z.boolean().optional(),
       }).strict().optional(),
     },
     _meta: BOTH_META,
@@ -496,6 +508,46 @@ server.registerTool(
       return ok(localeMessage(uiPrefs.locale, action === 'reset' ? 'Restored default preferences' : 'Saved preferences'), { uiPrefs });
     }
     return ok(msg("Console preferences"), { uiPrefs: consoleDb.getUiPrefs() });
+  })
+);
+
+server.registerTool(
+  'console_check_update',
+  {
+    title: 'Check Plugin Updates',
+    description: "Check GitHub Releases for a newer version of Antigravity Lead Codex (app only)",
+    inputSchema: z.object({
+      force: z.boolean().optional(),
+    }).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async ({ force = false } = {}) => {
+    const uiPrefs = consoleDb.getUiPrefs();
+    const updateInfo = await updater.checkForUpdates({ force, autoEnabled: uiPrefs.autoCheckUpdates });
+    const summary = updateInfo.restartRequired
+      ? msg("Update v{0} installed. Close and reopen the plugin.", updateInfo.installedVersion)
+      : updateInfo.hasUpdate
+        ? msg("New version available: v{0}", updateInfo.latestVersion)
+        : msg("Up to date (v{0})", updateInfo.currentVersion);
+    return ok(summary, { updateInfo });
+  })
+);
+
+server.registerTool(
+  'console_apply_update',
+  {
+    title: 'Install Latest Plugin Release',
+    description: "Download and verify the latest GitHub Release, update installed plugin components, and prompt for reopen (app only)",
+    inputSchema: z.object({}).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async () => {
+    const uiPrefs = consoleDb.getUiPrefs();
+    const result = await updater.applyUpdate({ autoEnabled: uiPrefs.autoCheckUpdates });
+    const summary = result.updated
+      ? msg("Updated to v{0}. Close and reopen the plugin to finish.", result.installedVersion)
+      : msg("Already on the latest version (v{0}).", result.installedVersion);
+    return ok(summary, result);
   })
 );
 
@@ -516,19 +568,33 @@ server.registerTool(
 server.registerTool(
   'console_toggle_pin',
   {
-    title: 'Toggle Pin / Hide / Rename Thread',
-    description: "Pin, hide or rename a session in the console database.",
+    title: 'Toggle Pin / Hide / Settle / Rename Thread',
+    description: "Pin, hide, settle/reopen or rename a session in the console database.",
     inputSchema: {
       threadId: z.string().min(4),
       pinned: z.boolean().optional(),
       hidden: z.boolean().optional(),
+      settled: z.boolean().optional(),
       customTitle: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  guarded(async ({ threadId, pinned, hidden, customTitle }) => {
-    const pref = consoleDb.setThreadPref(threadId, { pinned, hidden, customTitle });
-    return ok(msg("Task preference updated"), { pref });
+  guarded(async ({ threadId, pinned, hidden, settled, customTitle }) => {
+    let stoppedActive = false;
+    if (settled === true) {
+      try {
+        const resolved = store.resolveThread(threadId);
+        const stopRes = runner.stopManagedTask({
+          threadId: resolved?.task?.id || threadId,
+          taskId: resolved?.task?.dispatchTask?.taskId || null,
+        });
+        stoppedActive = Boolean(stopRes?.stopped);
+      } catch {
+        // External or already inactive thread; continue marking settled.
+      }
+    }
+    const pref = consoleDb.setThreadPref(threadId, { pinned, hidden, settled, customTitle });
+    return ok(msg("Task preference updated"), { pref, stoppedActive });
   })
 );
 

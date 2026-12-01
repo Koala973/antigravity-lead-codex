@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { renderPixelCat } from './cat-pet.js';
 import { diffKey, selectedPatch, splitPatch } from './diff.js';
 import { DEFAULT_LOCALE, normalizeLocale, translate } from '../shared/i18n.mjs';
+import { parseReleaseNotes } from '../shared/release-notes.mjs';
 import { version as APP_VERSION } from '../package.json';
 
 const app = new App({ name: 'Antigravity Lead Codex', version: APP_VERSION }, {});
@@ -18,6 +19,7 @@ const TRACE_LABELS = new Map([
 const DEFAULT_UI_PREFS = Object.freeze({
   uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false,
   progressCardEnabled: true, traceDisplayMode: 'grouped', locale: DEFAULT_LOCALE,
+  autoCheckUpdates: true,
 });
 document.documentElement.dataset.uiStyle = DEFAULT_UI_PREFS.uiStyle;
 
@@ -30,6 +32,10 @@ const MODE_TIPS = {
 
 const ICON_HIDE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3.5 6v6.5A1.5 1.5 0 0 0 5 14h6a1.5 1.5 0 0 0 1.5-1.5V6"/><path d="M6.5 9.5h3"/></svg>`;
 const ICON_RESTORE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a5 5 0 1 1 1.5 3.6"/><path d="M3 4.5V8h3.5"/></svg>`;
+const ICON_MORE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.2" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.8" cy="8" r="1.25"/></svg>`;
+const ICON_SETTLE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M5.4 8.2l1.8 1.8 3.5-3.8"/></svg>`;
+const ICON_RENAME = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.8a1.7 1.7 0 0 1 2.4 2.4L6.2 12.6 3 13.4l.8-3.2 7.4-7.4Z"/></svg>`;
+const ICON_COPY = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4"/><path d="M10.5 5.5V4a1.4 1.4 0 0 0-1.4-1.4H4A1.4 1.4 0 0 0 2.6 4v5.1A1.4 1.4 0 0 0 4 10.5h1.5"/></svg>`;
 
 const state = {
   connected: false,
@@ -53,6 +59,12 @@ const state = {
   health: null,
   codexEnv: null,
   uiPrefs: DEFAULT_UI_PREFS,
+  updateInfo: null,
+  checkingUpdate: false,
+  applyingUpdate: false,
+  updateError: '',
+  updateNotesOpen: false,
+  autoUpdateCheckedSession: false,
   savingPrefs: false,
   prefsRevision: 0,
   detailRequest: 0,
@@ -71,6 +83,7 @@ const state = {
   progressExpandedByThread: new Map(),
   openTraceGroups: new Set(),
   openTraceRows: new Set(),
+  openFinishedLogs: new Set(),
   showDesktopTasks: null,
   showHiddenDrawer: false,
 
@@ -99,6 +112,8 @@ const state = {
   openedAtMs: Date.now(),
 
   modal: null,
+  renameThreadId: null,
+  openMenu: null,
   toast: null,
   toastTimer: null,
   autoRefreshTimer: null,
@@ -127,7 +142,7 @@ const statuses = new Map([
   ['completed', 'Completed'], ['exec_done', 'Completed'], ['archived', 'Archived'],
   ['failed', 'Failed'], ['timed_out', 'Timed out'], ['partial', 'Partially completed'],
   ['cleaned', 'Cleaned'], ['partial_cleaned', 'Partially cleaned'], ['stopped', 'Stopped'],
-  ['interrupted', 'Interrupted'], ['cancelled', 'Cancelled'], ['idle', 'Ready'], ['active', 'Active'],
+  ['interrupted', 'Interrupted'], ['settled', 'Settled'], ['cancelled', 'Cancelled'], ['idle', 'Ready'], ['active', 'Active'],
   ['reviewing', 'Reviewing'], ['parse_error', 'Parse error'], ['unknown', 'Unknown'],
   ['queued', 'Queued'], ['pending', 'Pending'], ['success', 'Succeeded'],
 ]);
@@ -253,10 +268,45 @@ function renderMd(text) {
       inList = false;
     }
   };
-  const inline = (s) =>
-    esc(s)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  const formatTextSegment = (segment) => {
+    const parts = [];
+    const linkRe = /\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+    let last = 0;
+    let m;
+    while ((m = linkRe.exec(segment)) !== null) {
+      if (m.index > last) {
+        parts.push(esc(segment.slice(last, m.index)).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>'));
+      }
+      const label = esc(m[1]).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      const rawTarget = m[2];
+      if (rawTarget.startsWith('/') || rawTarget.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(rawTarget)) {
+        const cleanPath = rawTarget.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+        parts.push(`<button type="button" class="md-link" data-open-file="${esc(cleanPath)}" title="${esc(rawTarget)}">${label}</button>`);
+      } else if (/^https?:\/\//i.test(rawTarget)) {
+        parts.push(`<button type="button" class="md-link" data-open-url="${esc(rawTarget)}" title="${esc(rawTarget)}">${label}</button>`);
+      } else {
+        parts.push(`<span>${label}</span>`);
+      }
+      last = m.index + m[0].length;
+    }
+    if (last < segment.length) {
+      parts.push(esc(segment.slice(last)).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>'));
+    }
+    return parts.join('');
+  };
+  const inline = (s) => {
+    const parts = [];
+    const codeRe = /`([^`]+)`/g;
+    let last = 0;
+    let m;
+    while ((m = codeRe.exec(s)) !== null) {
+      if (m.index > last) parts.push(formatTextSegment(s.slice(last, m.index)));
+      parts.push(`<code>${esc(m[1])}</code>`);
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) parts.push(formatTextSegment(s.slice(last)));
+    return parts.join('');
+  };
 
   for (const line of lines) {
     if (line.trim().startsWith('```')) {
@@ -353,11 +403,29 @@ async function refreshSnapshot({ silent = false } = {}) {
     if (data.uiPrefs && !state.savingPrefs && prefsRevision === state.prefsRevision) {
       state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs, locale: normalizeLocale(data.uiPrefs.locale) };
     }
+    if (data.updateInfo && !state.applyingUpdate) {
+      state.updateInfo = data.updateInfo;
+    }
     if (state.stats.runningCount || state.stats.runningOpsCount || state.stats.goalBlockedCount) {
       state.lastCatWakeMs = Date.now();
     }
     if (data.quota) state.quota = data.quota;
 
+    if (
+      data.updateInfo?.autoCheckDue &&
+      state.uiPrefs.autoCheckUpdates &&
+      !state.autoUpdateCheckedSession &&
+      !state.checkingUpdate &&
+      !state.applyingUpdate
+    ) {
+      state.autoUpdateCheckedSession = true;
+      void checkPluginUpdates({ force: false, silent: true });
+    }
+
+    if (state.selectedThreadId && !state.tasks.some((t) => t.id === state.selectedThreadId)) {
+      const redirected = state.tasks.find((t) => t.dispatchTask?.taskId === state.selectedThreadId);
+      if (redirected) state.selectedThreadId = redirected.id;
+    }
     if (!state.selectedThreadId && state.tasks.length) {
       const visible = state.tasks.filter((t) => !t.isSubagent && !t.hidden);
       const pick =
@@ -428,6 +496,72 @@ async function refreshQuotaLive({ silent = false } = {}) {
   }
 }
 
+async function checkPluginUpdates({ force = true, silent = false } = {}) {
+  if (state.disposed || state.checkingUpdate || state.applyingUpdate) return;
+  state.checkingUpdate = true;
+  if (!silent) state.updateError = '';
+  render();
+  try {
+    const res = await callTool('console_check_update', { force });
+    if (res?.updateInfo) state.updateInfo = res.updateInfo;
+    state.updateError = '';
+    if (!silent) {
+      if (state.updateInfo?.restartRequired) {
+        showToast(t('Update installed — close and reopen the plugin'));
+      } else if (state.updateInfo?.hasUpdate) {
+        showToast(t('New version v{version} available', { version: state.updateInfo.latestVersion }));
+      } else {
+        showToast(t('Already on the latest version'));
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      state.updateError = err.message;
+      showToast(err.message, 'error');
+    }
+  } finally {
+    state.checkingUpdate = false;
+    render();
+  }
+}
+
+async function applyPluginUpdate() {
+  if (state.disposed || state.applyingUpdate || state.checkingUpdate) return;
+  state.applyingUpdate = true;
+  state.updateError = '';
+  render();
+  try {
+    const res = await callTool('console_apply_update', {});
+    if (res?.updateInfo) state.updateInfo = res.updateInfo;
+    state.updateError = '';
+    if (res?.updated) {
+      showToast(t('Updated to v{version}. Close and reopen the plugin.', { version: res.installedVersion }));
+    } else if (res?.alreadyUpToDate) {
+      showToast(t('Already on the latest version'));
+    }
+  } catch (err) {
+    state.updateError = err.message;
+    showToast(err.message, 'error');
+  } finally {
+    state.applyingUpdate = false;
+    render();
+  }
+}
+
+async function openExternalUrl(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) return;
+  if (state.capabilities?.openLinks) {
+    try {
+      const res = await app.openLink({ url });
+      if (!res?.isError) return;
+    } catch {
+      // fall back to clipboard copy
+    }
+  }
+  copyText(url);
+}
+
 async function loadThreadDetail(threadId, { silent = false } = {}) {
   if (state.disposed || !threadId) return;
   if (state.selectedThreadId !== threadId) {
@@ -437,21 +571,26 @@ async function loadThreadDetail(threadId, { silent = false } = {}) {
     render();
   }
   const request = ++state.detailRequest;
+  let resolvedId = threadId;
   try {
     const detail = await callTool('get_codex_task_detail', { threadId });
     if (request !== state.detailRequest || state.selectedThreadId !== threadId) return;
+    if (detail?.task?.id && detail.task.id !== state.selectedThreadId) {
+      state.selectedThreadId = detail.task.id;
+      resolvedId = detail.task.id;
+    }
     state.selectedDetail = detail;
   } catch (err) {
     if (!silent && request === state.detailRequest && state.selectedThreadId === threadId) showToast(err.message, 'error');
   } finally {
     render();
   }
-  if (state.selectedThreadId === threadId) requestVisibleData();
+  if (state.selectedThreadId === resolvedId) requestVisibleData();
 }
 
 async function updateThreadPref(threadId, patch, toastMsg = '') {
   try {
-    await callTool('console_toggle_pin', { threadId, ...patch });
+    const res = await callTool('console_toggle_pin', { threadId, ...patch });
     if (patch.hidden === true && state.selectedThreadId === threadId) {
       state.pendingCleanup = null;
       const next = state.tasks.find((t) => !t.isSubagent && !t.hidden && t.id !== threadId);
@@ -459,7 +598,8 @@ async function updateThreadPref(threadId, patch, toastMsg = '') {
       if (!next) state.selectedDetail = null;
     }
     await refreshSnapshot({ silent: true });
-    if (toastMsg) showToast(toastMsg);
+    const msgText = patch.settled === true && res?.stoppedActive ? t('Stopped and settled') : toastMsg;
+    if (msgText) showToast(msgText);
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -549,23 +689,50 @@ async function loadDiff(threadId, { force = false } = {}) {
   }
 }
 
+async function loadFileDiff(threadId, filePath) {
+  if (state.disposed || !threadId || !filePath) return;
+  const diff = state.diffs.get(threadId);
+  const entry = diff?.result?.files?.find(f => f.path === filePath);
+  if (!entry || !entry.lazy || entry._loading) return;
+  entry._loading = true;
+  entry._error = '';
+  render();
+  try {
+    const res = await callTool('console_diff', { threadId, filePath });
+    const loaded = res?.files?.[0];
+    if (loaded) {
+      Object.assign(entry, loaded, { lazy: false, _loading: false, _error: '' });
+    } else {
+      entry.lazy = false;
+      entry._loading = false;
+    }
+  } catch (err) {
+    entry._loading = false;
+    entry._error = err.message;
+  } finally {
+    render();
+  }
+}
+
 const TASK_ACTION_TOOLS = {
   stop: 'console_stop',
   clean: 'console_clean_worktree',
   review: 'console_review',
 };
 
-async function runTaskAction(action, threadId, confirmUnmerged = false) {
+async function runTaskAction(action, threadId, confirmUnmerged = false, confirmDirty = false) {
   const key = taskActionKey(action, threadId);
   if (state.taskActions.has(key)) return;
   state.taskActions.add(key);
-  if (confirmUnmerged) state.pendingCleanup = null;
+  if (confirmUnmerged || confirmDirty) state.pendingCleanup = null;
   render();
   try {
-    const args = action === 'clean' ? { threadId, confirmUnmerged } : { threadId };
+    const args = action === 'clean'
+      ? { threadId, confirmUnmerged, ...(confirmDirty ? { confirmDirty: true } : {}) }
+      : { threadId };
     const res = await callTool(TASK_ACTION_TOOLS[action], args);
     if (action === 'clean' && res.requiresConfirmation) {
-      state.pendingCleanup = { threadId, branch: res.branch };
+      state.pendingCleanup = { threadId, branch: res.branch, dirty: Boolean(res.dirty) };
       return;
     }
     if (action === 'review') {
@@ -580,7 +747,9 @@ async function runTaskAction(action, threadId, confirmUnmerged = false) {
       await refreshSnapshot({ silent: true });
     }
   } catch (err) {
-    if (action === 'clean' && !confirmUnmerged && err.code === 'WORKTREE_UNMERGED') {
+    if (action === 'clean' && !confirmDirty && err.code === 'WORKTREE_DIRTY') {
+      state.pendingCleanup = { threadId, dirty: true };
+    } else if (action === 'clean' && !confirmUnmerged && err.code === 'WORKTREE_UNMERGED') {
       state.pendingCleanup = { threadId };
     } else {
       showToast(err.message, 'error');
@@ -614,7 +783,7 @@ async function refreshLiveEvents() {
   const thread = liveThread();
   if (!thread) return;
   let log = state.liveEvents.get(thread.id);
-  if (!thread.running && (!log || log.finished)) return;
+  if (!thread.running && log?.finished) return;
   if (!log) {
     log = { cursor: undefined, events: [], pending: false, finished: false, error: '' };
     state.liveEvents.set(thread.id, log);
@@ -628,10 +797,11 @@ async function refreshLiveEvents() {
     if (result.reset) log.events = [];
     if (result.events?.length) log.events = [...log.events, ...result.events].slice(-MAX_LIVE_EVENTS);
     if (result.cursor !== undefined) log.cursor = result.cursor;
-    log.finished = !thread.running && !result.hasMore;
+    log.finished = !thread.running;
     log.error = '';
   } catch (err) {
     log.error = err.message;
+    if (!thread.running) log.finished = true;
   } finally {
     log.pending = false;
     render();
@@ -775,7 +945,15 @@ function selectedBinding() {
 
 function sortPriority(a, b) {
   const rank = (t) =>
-    t.status.code === 'running' ? 0 : t.status.code === 'blocked' ? 1 : t.isManagedDispatch ? 2 : 3;
+    t.settled || t.status.code === 'settled' || t.status.code === 'archived'
+      ? 4
+      : t.status.code === 'running'
+        ? 0
+        : t.status.code === 'blocked'
+          ? 1
+          : t.isManagedDispatch
+            ? 2
+            : 3;
   const d = rank(a) - rank(b);
   return d !== 0 ? d : (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
 }
@@ -877,10 +1055,11 @@ function renderQuotaWidget() {
 
 function renderTaskRow(task, inHiddenDrawer = false) {
   const sel = task.id === state.selectedThreadId;
+  const menuOpen = state.openMenu?.threadId === task.id && state.openMenu?.source === 'row';
   const snippet = task.latestReply || task.branch || task.projectName;
   const subMeta = [task.projectName, task.branch].filter(Boolean).join(' · ');
   return `
-    <div class="task-row ${sel ? 'selected' : ''}" data-select-thread="${esc(task.id)}">
+    <div class="task-row ${sel ? 'selected' : ''} ${task.settled ? 'settled' : ''} ${menuOpen ? 'menu-open' : ''}" data-select-thread="${esc(task.id)}">
       <div class="task-row-top">
         <span class="status-dot ${dotClass(task.status.code)}"></span>
         <span class="task-row-title" title="${esc(task.title)}">${esc(task.title)}</span>
@@ -888,22 +1067,36 @@ function renderTaskRow(task, inHiddenDrawer = false) {
       </div>
       ${subMeta ? `<div class="task-row-meta">${esc(subMeta)}</div>` : ''}
       <div class="task-row-sub">
-        <span class="task-row-snippet ${task.status.code === 'blocked' ? 'warn' : ''}">${esc(snippet)}</span>
+        <span class="task-row-snippet ${!task.settled && task.status.code === 'blocked' ? 'warn' : ''}">${esc(snippet)}</span>
         <span class="row-actions">
           ${!inHiddenDrawer ? `
             <button
+              type="button"
               class="row-micro-btn ${task.pinned ? 'pinned' : ''} tip-trigger tip-top-right"
               data-pin-thread="${esc(task.id)}"
               data-pinned="${task.pinned ? '1' : '0'}"
               data-tip="${task.pinned ? t('Unpin') : t('Pin to top')}"
+              aria-label="${task.pinned ? t('Unpin') : t('Pin to top')}"
             >${task.pinned ? '★' : '☆'}</button>
           ` : ''}
           <button
+            type="button"
             class="row-micro-btn tip-trigger tip-top-right"
             data-hide-thread="${esc(task.id)}"
             data-hidden="${inHiddenDrawer ? '1' : '0'}"
             data-tip="${inHiddenDrawer ? t('Restore hidden task') : t('Move to hidden tasks')}"
+            aria-label="${inHiddenDrawer ? t('Restore hidden task') : t('Move to hidden tasks')}"
           >${inHiddenDrawer ? ICON_RESTORE : ICON_HIDE}</button>
+          <button
+            type="button"
+            class="row-micro-btn ${menuOpen ? 'active' : ''} tip-trigger tip-top-right"
+            data-thread-menu="${esc(task.id)}"
+            data-menu-source="row"
+            data-tip="${t('More actions')}"
+            aria-label="${t('More actions')}"
+            aria-haspopup="menu"
+            aria-expanded="${menuOpen ? 'true' : 'false'}"
+          >${ICON_MORE}</button>
         </span>
       </div>
     </div>
@@ -1111,7 +1304,16 @@ function renderTraceGroup(items, threadId, before, after) {
 
 function renderHistory(detail, task) {
   const msgs = detail?.messages || [];
-  if (!msgs.length) return `<div class="detail-empty">${t('No activity yet')}</div>`;
+  const errBanner = detail?.latestError?.message
+    ? `<section class="turn-error-banner" role="alert">
+        <div class="turn-error-head">
+          <span class="status-dot failed"></span>
+          <strong>${esc(task.status?.code === 'limited' ? t('Quota limit reached') : t('Run failed'))}</strong>
+        </div>
+        <p>${esc(detail.latestError.message)}</p>
+      </section>`
+    : '';
+  if (!msgs.length && !errBanner) return `<div class="detail-empty">${t('No activity yet')}</div>`;
   const ordered = state.historyNewestFirst ? [...msgs].reverse() : msgs;
   const canSend = Boolean(state.capabilities?.message);
   const latestMessage = msgs.findLast(m => !TRACE_LABELS.has(m.type));
@@ -1146,7 +1348,7 @@ function renderHistory(detail, task) {
         <div class="msg-body">${isUser ? esc(m.text) : renderMd(m.text)}</div>
       </article>`);
   }
-  return `<div class="feed-inner" data-history-order="${state.historyNewestFirst}">${entries.join('')}</div>`;
+  return `<div class="feed-inner" data-history-order="${state.historyNewestFirst}">${errBanner}${entries.join('')}</div>`;
 }
 
 function renderOps(detail, task) {
@@ -1213,18 +1415,19 @@ function renderGit(git, task) {
   const rows = [...files.values()].map(file => {
     const key = diffKey(file.path);
     const encoded = esc(key);
-    const { header, hunks } = splitPatch(file.patch);
+    const isLazy = Boolean(file.lazy && !file.patch);
+    const { header, hunks } = file.patch ? splitPatch(file.patch) : { header: [], hunks: [] };
     const isSelected = diff?.selected.has(key);
     return `<article class="diff-file">
       <div class="git-row">
         <div class="diff-file-title">
           ${canSend && file.patch ? `<input type="checkbox" id="diff-check-${encoded}" data-review-selection="${encoded}" aria-label="${t('Select file for review')} ${esc(file.path)}" ${isSelected ? 'checked' : ''}>` : ''}
-          <span><span class="git-xy">${esc(file.xy)}</span>${esc(file.path)}</span>
+          <span><span class="git-xy">${esc(file.xy || 'M')}</span>${esc(file.path)}</span>
         </div>
         ${file.absPath ? `<button class="text-btn violet" data-open-file="${esc(file.absPath)}">${t('Open')}</button>` : ''}
       </div>
       ${file.patch ? `
-        <details class="diff-patch" data-diff-file="${encoded}" id="diff-file-${encoded}" ${diff.open.has(key) ? 'open' : ''}>
+        <details class="diff-patch" data-diff-file="${encoded}" data-diff-path="${esc(file.path)}" id="diff-file-${encoded}" ${diff?.open.has(key) ? 'open' : ''}>
           <summary id="diff-head-${encoded}">${t('Show diff')}${file.truncated ? ` · ${t('Patch truncated')}` : ''}</summary>
           <pre class="diff-code">${renderPatchLines(header)}</pre>
           ${hunks.map((lines, index) => {
@@ -1235,6 +1438,12 @@ function renderGit(git, task) {
               <pre class="diff-code"><span class="diff-line diff-hunk-head">${esc(lines[0])}</span>${renderPatchLines(lines.slice(1))}</pre>
             </div>`;
           }).join('')}
+        </details>` : isLazy ? `
+        <details class="diff-patch" data-diff-file="${encoded}" data-diff-path="${esc(file.path)}" data-diff-lazy="1" id="diff-file-${encoded}" ${diff?.open.has(key) ? 'open' : ''}>
+          <summary id="diff-head-${encoded}">${t('Show diff')}${file.binary ? ` · ${t('Binary file')}` : ''}</summary>
+          ${file._loading ? `<div class="detail-empty">${t('Loading diff…')}</div>`
+            : file._error ? `<div class="op-err">${esc(file._error)}</div>`
+            : `<div class="detail-empty">${t('Click to load diff')}</div>`}
         </details>` : ''}
     </article>`;
   }).join('');
@@ -1257,10 +1466,13 @@ function renderTaskActions(threadId, status, worktree) {
 
 function renderCleanupConfirmation(threadId) {
   if (state.pendingCleanup?.threadId !== threadId) return '';
+  const isDirty = Boolean(state.pendingCleanup.dirty);
   return `<section class="cleanup-confirmation" role="alert" aria-labelledby="cleanupHeading">
-    <strong id="cleanupHeading">${t('Clean unmerged worktree?')}</strong>
-    <p>${t('This worktree contains changes that are not merged. Cleaning can discard those changes.')}</p>
-    <button type="button" class="text-btn danger" id="btnConfirmCleanup" data-task-thread="${esc(threadId)}">${t('Confirm cleanup')}</button>
+    <strong id="cleanupHeading">${isDirty ? t('Clean dirty worktree?') : t('Clean unmerged worktree?')}</strong>
+    <p>${isDirty
+      ? t('This worktree contains uncommitted or untracked files. Force cleaning will permanently delete them.')
+      : t('This worktree contains changes that are not merged. Cleaning can discard those changes.')}</p>
+    <button type="button" class="text-btn danger" id="btnConfirmCleanup" data-task-thread="${esc(threadId)}" ${isDirty ? 'data-confirm-dirty="1"' : ''}>${isDirty ? t('Force clean') : t('Confirm cleanup')}</button>
     <button type="button" class="text-btn" id="btnCancelCleanup">${t('Cancel')}</button>
   </section>`;
 }
@@ -1268,16 +1480,39 @@ function renderCleanupConfirmation(threadId) {
 function renderLiveEvents(threadId, running) {
   const log = state.liveEvents.get(threadId);
   if (!running && !log?.events.length) return '';
+  const listHtml = log?.events.length ? `<ol>${log.events.map(event => {
+    const item = event.item || {};
+    const text = event.text || event.message || event.error?.message || item.text || item.command || item.aggregated_output || '';
+    const type = EVENT_LABELS.get(event.type);
+    return `<li><strong>${esc(type ? t(type) : event.type || t('Item updated'))}</strong>${text ? `<span>${esc(String(text).slice(0, 3000))}</span>` : ''}</li>`;
+  }).join('')}</ol>` : `<p>${t('Waiting for new events…')}</p>`;
+  if (!running) {
+    return `<details class="live-logs collapsed-log" data-finished-log="${esc(threadId)}" ${state.openFinishedLogs.has(threadId) ? 'open' : ''}>
+      <summary class="detail-section-title">${t('Run log ({count})', { count: log.events.length })}</summary>
+      ${log?.error ? `<p class="op-err">${t('Log temporarily unavailable')}</p>` : ''}
+      ${listHtml}
+    </details>`;
+  }
   return `<section class="live-logs" aria-label="${t('Live run log')}">
-    <header class="detail-section-title"><span class="status-dot ${running ? 'running' : ''}"></span>${t('Live run log')}</header>
+    <header class="detail-section-title"><span class="status-dot running"></span>${t('Live run log')}</header>
     ${log?.error ? `<p class="op-err">${t('Log temporarily unavailable')}</p>` : ''}
-    ${log?.events.length ? `<ol>${log.events.map(event => {
-      const item = event.item || {};
-      const text = event.text || event.message || event.error?.message || item.text || item.command || item.aggregated_output || '';
-      const type = EVENT_LABELS.get(event.type);
-      return `<li><strong>${esc(type ? t(type) : event.type || t('Item updated'))}</strong>${text ? `<span>${esc(String(text).slice(0, 3000))}</span>` : ''}</li>`;
-    }).join('')}</ol>` : `<p>${t('Waiting for new events…')}</p>`}
+    ${listHtml}
   </section>`;
+}
+
+function renderChildThreadsStrip(childThreads) {
+  if (!childThreads?.length) return '';
+  return `<div class="child-threads-strip" aria-label="${t('Subagents')}">
+    <span class="child-strip-label">${t('Subagents')} (${childThreads.length})</span>
+    <div class="child-chips">
+      ${childThreads.map(child => `
+        <button type="button" class="child-chip" data-select-thread="${esc(child.id)}" title="${esc(child.title)}">
+          <span class="status-dot ${dotClass(child.status?.code)}"></span>
+          <span class="child-chip-name">${esc(child.title)}</span>
+          ${child.tokensUsed ? `<span class="child-chip-meta">${esc(fmtTokens(child.tokensUsed))}</span>` : ''}
+        </button>`).join('')}
+    </div>
+  </div>`;
 }
 
 function renderTaskDetailPane() {
@@ -1296,6 +1531,7 @@ function renderTaskDetailPane() {
   const cleanup = renderCleanupConfirmation(task.id);
   const modeTip = t(MODE_TIPS[mode] || MODE_TIPS.queue);
   const runningOp = detail?.ops?.find((o) => o.status === 'running') || null;
+  const changesCount = git?.totalFiles || git?.files?.length || 0;
 
   return `
     <main class="detail-pane">
@@ -1309,13 +1545,17 @@ function renderTaskDetailPane() {
             <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="${t('Ask a custom question in a read-only fork')}">${t('Read-only')}</button>
             <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? t('Unpin') : t('Pin this task')}">${task.pinned ? '★' : '☆'}</button>
             <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailHide" data-tip="${task.hidden ? t('Restore hidden task') : t('Move to hidden tasks')}">${task.hidden ? ICON_RESTORE : ICON_HIDE}</button>
+            <button type="button" class="icon-btn tip-trigger tip-bottom-right ${state.openMenu?.threadId === task.id && state.openMenu?.source === 'detail' ? 'active' : ''}" id="btnDetailMore" data-thread-menu="${esc(task.id)}" data-menu-source="detail" data-tip="${t('More actions')}" aria-label="${t('More actions')}" aria-haspopup="menu" aria-expanded="${state.openMenu?.threadId === task.id && state.openMenu?.source === 'detail' ? 'true' : 'false'}">${ICON_MORE}</button>
           </div>
         </div>
         <div class="doc-meta">
+          ${task.isSubagent && task.parentThreadId ? `<button type="button" class="text-btn violet parent-back-btn" data-select-thread="${esc(task.parentThreadId)}">← ${t('Back to parent')}</button><span class="meta-sep">·</span>` : ''}
           <span class="meta-mono tip-trigger" id="btnCopyThreadId" data-tip="${t('Copy the full thread ID')}">${esc(task.shortId)}</span>
+          ${task.settled ? `<span class="meta-pill settled">${t('Settled')}</span>` : ''}
           ${metaParts.map((p) => `<span class="meta-sep">·</span><span>${esc(p)}</span>`).join('')}
           ${git?.hasBlackboard ? `<span class="meta-sep">·</span><button class="text-btn violet" style="padding:0 4px" data-open-file="${esc(git.blackboardPath)}">BLACKBOARD</button>` : ''}
         </div>
+        ${renderChildThreadsStrip(detail?.childThreads)}
       </header>
       ${cleanup}
 
@@ -1323,7 +1563,7 @@ function renderTaskDetailPane() {
         <div class="sub-nav-tabs">
           <button class="sub-tab-btn ${state.detailSubTab === 'history' ? 'active' : ''}" data-subtab="history">${t('Activity')}</button>
           <button class="sub-tab-btn ${state.detailSubTab === 'ops' ? 'active' : ''}" data-subtab="ops">${t('Diagnostics')}${detail?.ops?.length ? ` (${detail.ops.length})` : ''}</button>
-          <button class="sub-tab-btn ${state.detailSubTab === 'git' ? 'active' : ''}" data-subtab="git">${t('Changes')}${git?.files?.length ? ` (${git.files.length})` : ''}</button>
+          <button class="sub-tab-btn ${state.detailSubTab === 'git' ? 'active' : ''}" data-subtab="git">${t('Changes')}${changesCount ? ` (${changesCount})` : ''}</button>
         </div>
         ${state.detailSubTab === 'history' ? `<div class="sub-nav-actions">
           <button type="button" class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnToggleTraceMode"
@@ -1488,6 +1728,143 @@ function renderCollabDetailPane() {
   `;
 }
 
+function effectiveUpdateStatus() {
+  if (state.applyingUpdate) return 'updating';
+  if (state.checkingUpdate) return 'checking';
+  if (state.updateInfo?.restartRequired || state.updateInfo?.status === 'restart_required') return 'restart_required';
+  if (state.updateError) return 'error';
+  if (state.updateInfo?.hasUpdate || state.updateInfo?.status === 'update_available') return 'update_available';
+  if (state.updateInfo?.status === 'up_to_date') return 'up_to_date';
+  return 'idle';
+}
+
+function formatComponentList(components) {
+  const list = Array.isArray(components) && components.length ? components : ['codex-console'];
+  const labels = list.map((id) => {
+    if (id === 'codex-console') return t('Console plugin');
+    if (id === 'codex-auto-router') return t('Auto router');
+    if (id === 'multi-agent-dispatch') return t('Dispatch skill');
+    return id;
+  });
+  return labels.join(state.uiPrefs.locale === 'zh-CN' ? ' / ' : ', ');
+}
+
+function formatReleaseDate(iso) {
+  if (!iso) return '';
+  const m = String(iso).match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
+}
+
+function renderInlineNoteTokens(tokens) {
+  return (tokens || []).map((tok) => {
+    if (tok.type === 'strong') return `<strong>${esc(tok.text)}</strong>`;
+    if (tok.type === 'code') return `<code class="rn-code">${esc(tok.text)}</code>`;
+    return esc(tok.text);
+  }).join('');
+}
+
+function renderReleaseNotesBlocks(rawNotes) {
+  const blocks = parseReleaseNotes(rawNotes, state.uiPrefs.locale);
+  if (!blocks.length) return '';
+  return `<div class="rn-content">${blocks.map((block) => {
+    if (block.type === 'heading') {
+      return `<h4 class="rn-heading">${esc(block.text)}</h4>`;
+    }
+    if (block.type === 'list') {
+      return `<ul class="rn-list">${block.items.map((tokens) => `<li>${renderInlineNoteTokens(tokens)}</li>`).join('')}</ul>`;
+    }
+    return `<p class="rn-para">${renderInlineNoteTokens(block.tokens)}</p>`;
+  }).join('')}</div>`;
+}
+
+function renderUpdateCard() {
+  const info = state.updateInfo;
+  const status = effectiveUpdateStatus();
+  const currentVersion = info?.currentVersion || APP_VERSION;
+  const installedVersion = info?.installedVersion || currentVersion;
+  const latestVersion = info?.latestVersion || '';
+  const busy = state.checkingUpdate || state.applyingUpdate;
+  const disabled = state.savingPrefs ? 'disabled' : '';
+  const autoCheckUpdates = state.uiPrefs.autoCheckUpdates !== false;
+
+  const pillMap = {
+    updating: ['busy', t('Updating')],
+    checking: ['busy', t('Checking')],
+    restart_required: ['restart', t('Restart needed')],
+    update_available: ['available', t('Update ready')],
+    error: ['error', t('Check failed')],
+    up_to_date: ['ok', t('Up to date')],
+    idle: ['idle', t('Not checked')],
+  };
+  const [tone, pillLabel] = pillMap[status] || pillMap.idle;
+
+  let summaryHtml = '';
+  if (status === 'updating') {
+    summaryHtml = `<p class="update-summary">${t('Downloading release and updating installed components…')}</p>`;
+  } else if (status === 'checking') {
+    summaryHtml = `<p class="update-summary">${t('Checking GitHub Releases…')}</p>`;
+  } else if (status === 'restart_required') {
+    summaryHtml = `<p class="update-summary">${t('Installed v{version}', { version: esc(installedVersion) })}</p>`;
+  } else if (status === 'error') {
+    summaryHtml = `<p class="update-summary error" role="alert">${esc(state.updateError)}</p>`;
+  } else if (status === 'update_available') {
+    const pubDate = formatReleaseDate(info?.publishedAt);
+    summaryHtml = `<p class="update-summary">${pubDate
+      ? t('Latest release v{version} · {date}', { version: esc(latestVersion), date: esc(pubDate) })
+      : t('Latest release v{version}', { version: esc(latestVersion) })}</p>`;
+  } else if (status === 'up_to_date') {
+    const checkedRel = info?.checkedAtMs ? relTime(info.checkedAtMs) : '';
+    summaryHtml = `<p class="update-summary">${checkedRel
+      ? t('Up to date · Checked {time}', { time: esc(checkedRel) })
+      : t('Already on the latest version')}</p>`;
+  } else {
+    summaryHtml = `<p class="update-summary">${t('Check GitHub Releases for newer plugin versions.')}</p>`;
+  }
+
+  const showCheckBtn = status !== 'restart_required';
+  const showApplyBtn = status === 'update_available' || state.applyingUpdate;
+  const hasNotes = Boolean(latestVersion && (info?.releaseNotes || info?.releaseUrl));
+  const restartComponents = formatComponentList(info?.updatedComponents || info?.installedComponents);
+
+  return `
+    <section class="settings-card update-card status-${esc(status)}" aria-labelledby="updateCardHeading">
+      <div class="settings-head update-head">
+        <div class="update-identity">
+          <h2 id="updateCardHeading">Antigravity Lead Codex</h2>
+          <span class="update-version">v${esc(currentVersion)}</span>
+        </div>
+        <span class="update-pill tone-${esc(tone)}" id="updateStatusPill">${esc(pillLabel)}</span>
+      </div>
+      <div class="update-row">
+        <div class="update-meta">${summaryHtml}</div>
+        <div class="update-actions">
+          ${showCheckBtn ? `<button type="button" class="outline-btn" id="btnCheckUpdate" ${busy ? 'disabled' : ''}>${state.checkingUpdate ? t('Checking…') : t('Check for updates')}</button>` : ''}
+          ${showApplyBtn ? `<button type="button" class="solid-btn" id="btnApplyUpdate" ${busy ? 'disabled' : ''}>${state.applyingUpdate ? t('Updating…') : t('Update now')}</button>` : ''}
+        </div>
+      </div>
+      ${status === 'restart_required' ? `
+        <div class="update-restart-banner" id="updateRestartBanner" role="status">
+          <strong>${t('Update complete — close and reopen the plugin')}</strong>
+          <p>${t('Version v{version} has been installed ({components}). Close this panel and open Antigravity Lead Codex again from the plugins menu to load the new version.', { version: esc(installedVersion), components: esc(restartComponents) })}</p>
+        </div>` : ''}
+      ${hasNotes ? `
+        <details class="update-notes" id="updateNotesDetails" ${state.updateNotesOpen ? 'open' : ''}>
+          <summary>${t('Release notes · v{version}', { version: esc(latestVersion) })}</summary>
+          <div class="update-notes-body">
+            ${info.releaseNotes ? renderReleaseNotesBlocks(info.releaseNotes) : ''}
+            ${info.releaseUrl ? `<div class="update-notes-foot"><button type="button" class="text-btn violet" id="btnOpenRelease" data-url="${esc(info.releaseUrl)}">${t('View release on GitHub ↗')}</button></div>` : ''}
+          </div>
+        </details>` : ''}
+      <div class="update-auto-row">
+        <label class="setting-toggle">
+          ${t('Check for updates automatically')}
+          <input type="checkbox" role="switch" id="autoCheckUpdates" ${autoCheckUpdates ? 'checked' : ''} ${disabled}>
+        </label>
+        <p class="settings-hint">${t('Checks GitHub Releases at most once every 6 hours. Updates are only installed when you click Update now.')}</p>
+      </div>
+    </section>`;
+}
+
 function renderSettingsWorkspace() {
   const { uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode, locale } = state.uiPrefs;
   const env = state.codexEnv;
@@ -1502,6 +1879,7 @@ function renderSettingsWorkspace() {
   return `
     <main class="settings-scroll" aria-label="${t('Settings')}">
       <div class="settings-content">
+        ${renderUpdateCard()}
         <section class="settings-card">
           <label class="setting-toggle" for="uiLocale">
             ${t('Language')}
@@ -1647,16 +2025,40 @@ function renderModal() {
   }
 
   if (state.modal === 'rename') {
+    const target = state.tasks.find((item) => item.id === (state.renameThreadId || state.selectedThreadId)) || task;
     return `
       <div class="modal-backdrop" data-close-modal="1">
         <form class="modal" id="renameForm" role="dialog" aria-modal="true">
           <div class="modal-head"><span>${t('Rename task')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
-          <div class="field"><input id="mRenameInput" value="${esc(task?.customTitle || task?.title || '')}" /></div>
+          <div class="field"><input id="mRenameInput" value="${esc(target?.customTitle || target?.title || '')}" /></div>
           <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitRename">${t('Save')}</button></div>
         </form>
       </div>`;
   }
   return '';
+}
+
+function renderThreadMenu() {
+  if (!state.openMenu?.threadId) return '';
+  const target = state.tasks.find((item) => item.id === state.openMenu.threadId);
+  if (!target) return '';
+  const settled = Boolean(target.settled || target.status?.code === 'settled');
+  const running = !settled && target.status?.code === 'running';
+  const settleLabel = settled ? t('Reopen') : running ? t('Stop & settle') : t('Settle');
+  const settleIcon = settled ? ICON_RESTORE : ICON_SETTLE;
+  return `
+    <div class="thread-menu" id="threadActionMenu" role="menu"
+      style="top:${Number(state.openMenu.top) || 0}px;left:${Number(state.openMenu.left) || 0}px">
+      <button type="button" class="thread-menu-item ${running ? 'warn' : ''}" role="menuitem" id="menuActionSettle" data-menu-action="settle" data-menu-thread="${esc(target.id)}">
+        <span class="thread-menu-icon">${settleIcon}</span><span>${esc(settleLabel)}</span>
+      </button>
+      <button type="button" class="thread-menu-item" role="menuitem" id="menuActionRename" data-menu-action="rename" data-menu-thread="${esc(target.id)}">
+        <span class="thread-menu-icon">${ICON_RENAME}</span><span>${t('Rename')}</span>
+      </button>
+      <button type="button" class="thread-menu-item" role="menuitem" id="menuActionCopyId" data-menu-action="copy_id" data-menu-thread="${esc(target.id)}">
+        <span class="thread-menu-icon">${ICON_COPY}</span><span>${t('Copy session ID')}</span>
+      </button>
+    </div>`;
 }
 
 // ---------------- Main Render & Event Binding ----------------
@@ -1839,6 +2241,7 @@ function render() {
           </header>
           <div id="healthBannerSlot"></div>
           <div class="workspace"></div>
+          <div id="menuSlot"></div>
           <div id="modalSlot"></div>
           <div id="toastSlot" aria-live="polite"></div>
         </div>
@@ -1854,6 +2257,8 @@ function render() {
   // A poll can replace the workspace before the browser delivers its queued toggle event.
   feed?.querySelectorAll('details').forEach(rememberTrace);
   captureDiffOpen(root);
+  const openNotes = root.querySelector('#updateNotesDetails');
+  if (openNotes) state.updateNotesOpen = openNotes.open;
   const workspace = root.querySelector('.workspace');
   const view = state.activeTab;
   const detailScope = view === 'tasks' ? JSON.stringify([state.selectedThreadId, state.detailSubTab])
@@ -1868,17 +2273,25 @@ function render() {
   document.documentElement.dataset.uiStyle = state.uiPrefs.uiStyle;
   root.querySelector('.app-shell').dataset.uiStyle = state.uiPrefs.uiStyle;
 
+  const updStatus = effectiveUpdateStatus();
+  const settingsDot = updStatus === 'restart_required' ? 'restart' : updStatus === 'update_available' ? 'available' : null;
+  const settingsTip = updStatus === 'restart_required'
+    ? t('Update installed — close and reopen the plugin')
+    : updStatus === 'update_available' && state.updateInfo?.latestVersion
+      ? t('New version v{version} available', { version: state.updateInfo.latestVersion })
+      : '';
   const tabs = [
-    ['tasks', t('Tasks'), state.stats.visibleThreads],
-    ['subagents', t('Subagents'), state.stats.managedCount],
-    ['collab', t('Collaboration'), state.stats.collabCount],
-    ['settings', t('Settings')],
+    ['tasks', t('Tasks'), state.stats.visibleThreads, null, ''],
+    ['subagents', t('Subagents'), state.stats.managedCount, null, ''],
+    ['collab', t('Collaboration'), state.stats.collabCount, null, ''],
+    ['settings', t('Settings'), null, settingsDot, settingsTip],
   ];
   const nav = root.querySelector('.nav-seg');
   nav.setAttribute('aria-label', t('Workspace'));
-  const navChanged = setRegionHtml(nav, tabs.map(([id, label, count]) => `
+  const navChanged = setRegionHtml(nav, tabs.map(([id, label, count, dot, tip]) => `
     <button class="nav-btn ${state.activeTab === id ? 'active' : ''}" id="tab-${id}" data-tab="${id}"
-      ${state.activeTab === id ? 'aria-current="page"' : ''}>${label}${count != null ? `<span class="nav-num">${esc(count)}</span>` : ''}</button>
+      ${tip ? `title="${esc(tip)}" aria-label="${esc(`${label} · ${tip}`)}"` : ''}
+      ${state.activeTab === id ? 'aria-current="page"' : ''}>${label}${count != null ? `<span class="nav-num">${esc(count)}</span>` : ''}${dot ? `<span class="nav-dot ${esc(dot)}" aria-hidden="true"></span>` : ''}</button>
   `).join(''));
   updateCat();
   const toolsChanged = setRegionHtml(root.querySelector('.topbar-tools'), `
@@ -1898,6 +2311,7 @@ function render() {
   else workspaceHtml = renderTasksLeftRail() + renderTaskDetailPane();
   const workspaceChanged = updateWorkspace(workspace, workspaceHtml);
 
+  const menuChanged = setRegionHtml(document.getElementById('menuSlot'), renderThreadMenu());
   const modalSlot = document.getElementById('modalSlot');
   if (modalSlot.dataset.modal !== (state.modal || '')) {
     modalSlot.dataset.modal = state.modal || '';
@@ -1906,7 +2320,7 @@ function render() {
   }
   setRegionHtml(document.getElementById('toastSlot'), state.toast
     ? `<div class="toast ${esc(state.toast.kind)}">${esc(state.toast.text)}</div>` : '');
-  if (navChanged || toolsChanged || bannerChanged || workspaceChanged) bindEvents();
+  if (navChanged || toolsChanged || bannerChanged || workspaceChanged || menuChanged) bindEvents();
   scrollSelectors.forEach((selector, i) => {
     const el = root.querySelector(selector);
     if (el) el.scrollTop = (sameDetail || (sameView && ['.task-list', '.hidden-drawer-body'].includes(selector))) ? scrollPositions[i] : 0;
@@ -1935,6 +2349,15 @@ function bindEvents() {
   listen(document.getElementById('btnQuotaRing'), 'click', () => refreshQuotaLive());
   listen(document.getElementById('btnQuotaRefresh'), 'click', () => refreshQuotaLive());
   listen(document.getElementById('btnDetect'), 'click', () => refreshSnapshot());
+  listen(document.getElementById('btnCheckUpdate'), 'click', () => checkPluginUpdates({ force: true, silent: false }));
+  listen(document.getElementById('btnApplyUpdate'), 'click', () => applyPluginUpdate());
+  listen(document.getElementById('btnOpenRelease'), 'click', (e) => openExternalUrl(e.currentTarget.dataset.url));
+  listen(document.getElementById('updateNotesDetails'), 'toggle', (e) => {
+    state.updateNotesOpen = e.currentTarget.open;
+  });
+  listen(document.getElementById('autoCheckUpdates'), 'change', (e) =>
+    saveUiPrefs({ autoCheckUpdates: e.target.checked })
+  );
   listen(document.getElementById('btnRetryHealth'), 'click', () => refreshSnapshot());
   document.querySelectorAll('[data-stop-op]').forEach((el) =>
     listen(el, 'click', () => stopRunningOp(el.dataset.stopOp))
@@ -1976,13 +2399,37 @@ function bindEvents() {
   document.querySelectorAll('[data-task-action]').forEach(el =>
     listen(el, 'click', () => runTaskAction(el.dataset.taskAction, el.dataset.taskThread))
   );
-  listen(document.getElementById('btnConfirmCleanup'), 'click', event =>
-    runTaskAction('clean', event.currentTarget.dataset.taskThread, true)
-  );
+  listen(document.getElementById('btnConfirmCleanup'), 'click', event => {
+    const isDirty = event.currentTarget.dataset.confirmDirty === '1';
+    runTaskAction('clean', event.currentTarget.dataset.taskThread, true, isDirty);
+  });
   listen(document.getElementById('btnCancelCleanup'), 'click', () => {
     state.pendingCleanup = null;
     render();
   });
+  listen(document.querySelector('[data-diff-thread]'), 'toggle', event => {
+    const details = event.target;
+    if (!details?.dataset?.diffFile) return;
+    const panel = details.closest('[data-diff-thread]');
+    const threadId = panel?.dataset?.diffThread;
+    const diff = state.diffs.get(threadId);
+    if (!diff) return;
+    if (details.open) {
+      diff.open.add(details.dataset.diffFile);
+      if (details.dataset.diffLazy === '1' && details.dataset.diffPath) {
+        void loadFileDiff(threadId, details.dataset.diffPath);
+      }
+    } else {
+      diff.open.delete(details.dataset.diffFile);
+    }
+  }, true);
+  document.querySelectorAll('[data-finished-log]').forEach(el =>
+    listen(el, 'toggle', () => {
+      const id = el.dataset.finishedLog;
+      if (el.open) state.openFinishedLogs.add(id);
+      else state.openFinishedLogs.delete(id);
+    })
+  );
 
 
   const openSpawn = () => {
@@ -2004,6 +2451,7 @@ function bindEvents() {
     listen(el, 'click', () => {
       state.activeTab = el.dataset.tab;
       state.pendingCleanup = null;
+      state.openMenu = null;
       render();
       requestVisibleData();
     })
@@ -2046,7 +2494,10 @@ function bindEvents() {
   }, true);
 
   document.querySelectorAll('[data-select-thread]').forEach((el) =>
-    listen(el, 'click', () => loadThreadDetail(el.dataset.selectThread))
+    listen(el, 'click', () => {
+      state.openMenu = null;
+      loadThreadDetail(el.dataset.selectThread);
+    })
   );
   document.querySelectorAll('[data-select-agent]').forEach((el) =>
     listen(el, 'click', () => {
@@ -2066,6 +2517,7 @@ function bindEvents() {
   document.querySelectorAll('[data-pin-thread]').forEach((el) =>
     listen(el, 'click', (e) => {
       e.stopPropagation();
+      state.openMenu = null;
       const pinned = el.dataset.pinned === '1';
       updateThreadPref(el.dataset.pinThread, { pinned: !pinned }, !pinned ? t('Pinned') : t('Unpinned'));
     })
@@ -2074,6 +2526,7 @@ function bindEvents() {
     listen(el, 'click', (e) => {
       e.stopPropagation();
       const isHidden = el.dataset.hidden === '1';
+      state.openMenu = null;
       updateThreadPref(
         el.dataset.hideThread,
         { hidden: !isHidden },
@@ -2081,6 +2534,75 @@ function bindEvents() {
       );
     })
   );
+
+  document.querySelectorAll('[data-thread-menu]').forEach((el) =>
+    listen(el, 'click', (e) => {
+      e.stopPropagation();
+      const threadId = el.dataset.threadMenu;
+      const source = el.dataset.menuSource || 'row';
+      if (state.openMenu?.threadId === threadId && state.openMenu?.source === source) {
+        state.openMenu = null;
+        render();
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth || 900;
+      const vh = window.innerHeight || 700;
+      const menuW = 168;
+      const menuH = 114;
+      const left = Math.max(8, Math.min(vw - menuW - 8, (rect.right || menuW + 8) - menuW));
+      const top = rect.bottom + menuH + 10 > vh && rect.top - menuH - 6 > 8
+        ? rect.top - menuH - 4
+        : (rect.bottom || 40) + 4;
+      state.openMenu = { threadId, source, top: Math.round(top), left: Math.round(left) };
+      render();
+    })
+  );
+
+  document.querySelectorAll('[data-menu-action]').forEach((el) =>
+    listen(el, 'click', (e) => {
+      e.stopPropagation();
+      const action = el.dataset.menuAction;
+      const threadId = el.dataset.menuThread;
+      const target = state.tasks.find((item) => item.id === threadId);
+      state.openMenu = null;
+      if (!target) {
+        render();
+        return;
+      }
+      if (action === 'settle') {
+        const nextSettled = !(target.settled || target.status?.code === 'settled');
+        render();
+        updateThreadPref(threadId, { settled: nextSettled }, nextSettled ? t('Settled') : t('Reopened'));
+      } else if (action === 'rename') {
+        state.renameThreadId = threadId;
+        state.modal = 'rename';
+        render();
+      } else if (action === 'copy_id') {
+        render();
+        copyText(threadId);
+      }
+    })
+  );
+
+  if (state.openMenu) {
+    listen(document, 'click', (e) => {
+      if (!e.target?.closest?.('.thread-menu') && !e.target?.closest?.('[data-thread-menu]')) {
+        state.openMenu = null;
+        render();
+      }
+    });
+    listen(document, 'keydown', (e) => {
+      if (e.key === 'Escape') {
+        state.openMenu = null;
+        render();
+      }
+    });
+    listen(document.querySelector('.task-list'), 'scroll', () => {
+      state.openMenu = null;
+      render();
+    });
+  }
 
   const task = selectedTask();
   listen(document.getElementById('btnDetailPin'), 'click', () => {
@@ -2097,6 +2619,7 @@ function bindEvents() {
   });
   listen(document.getElementById('btnCopyThreadId'), 'click', () => task && copyText(task.id));
   listen(document.getElementById('btnRenameTask'), 'click', () => {
+    state.renameThreadId = task?.id || null;
     state.modal = 'rename';
     render();
   });
@@ -2133,6 +2656,9 @@ function bindEvents() {
   document.querySelectorAll('[data-open-file]').forEach((el) =>
     listen(el, 'click', () => openFile(el.dataset.openFile))
   );
+  document.querySelectorAll('[data-open-url]').forEach((el) =>
+    listen(el, 'click', () => openExternalUrl(el.dataset.openUrl))
+  );
   document.querySelectorAll('[data-jump-thread]').forEach((el) =>
     listen(el, 'click', () => {
       state.activeTab = 'tasks';
@@ -2160,6 +2686,7 @@ function closeModal() {
   modalListeners?.abort();
   modalListeners = null;
   if (state.modal === 'diagnostics') state.diagnostics = null;
+  state.renameThreadId = null;
   state.modal = null;
   render();
 }
@@ -2274,14 +2801,16 @@ function bindModalEvents() {
 
   document.getElementById('renameForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!task) return;
+    const targetId = state.renameThreadId || task?.id;
+    if (!targetId) return;
+    const target = state.tasks.find((item) => item.id === targetId) || task;
     const submit = event.currentTarget.querySelector('[type="submit"]');
     if (submit?.disabled) return;
     if (submit) submit.disabled = true;
     try {
       await updateThreadPref(
-        task.id,
-        { customTitle: document.getElementById('mRenameInput')?.value ?? '', ...(task.pinned ? { pinned: true } : {}) },
+        targetId,
+        { customTitle: document.getElementById('mRenameInput')?.value ?? '', ...(target?.pinned ? { pinned: true } : {}) },
         t('Renamed')
       );
       closeModal();
@@ -2344,7 +2873,7 @@ app.ontoolresult = (result) => {
   if (sc) {
     if (sc.initialTab) state.activeTab = sc.initialTab;
     if (sc.initialThreadId) state.selectedThreadId = sc.initialThreadId;
-    if (sc.initialQuery) state.searchQuery = sc.initialQuery;
+    if (sc.initialQuery) setSearchQuery(sc.initialQuery);
     if (sc.stats) state.stats = sc.stats;
     if (sc.connected !== undefined) state.connected = sc.connected;
   }
