@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { buildExecEnv, openWorkspaceFile, redactWorkspaceText, updateDispatchTaskStatus } from './runner.mjs';
+import { buildExecEnv, openWorkspaceFile, redactWorkspaceText, resolvePythonBin, updateDispatchTaskStatus } from './runner.mjs';
 import { redactSensitiveText } from './console-db.mjs';
 import { safeGitArgs } from './git-args.mjs';
 import { pathHasSymlink, pathWithin, realPath, samePath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
@@ -749,46 +749,99 @@ async function listWorkspacePorts(workspaceDir) {
       return { cwd: realDir, ports };
     }
     if (!winListeners.size) return { cwd: realDir, ports };
-    try {
-      const winEnv = { ...env };
-      for (const k of ['SYSTEMDRIVE', 'COMPUTERNAME', 'ALLUSERSPROFILE', 'PSModulePath']) {
-        if (process.env[k]) winEnv[k] = process.env[k];
-      }
-      const psScript = [
-        '$list = @()',
-        "foreach ($p in ([wmisearcher]'SELECT ProcessId,Name,CommandLine FROM Win32_Process').Get()) {",
-        '  if ($p.CommandLine) { $list += [pscustomobject]@{ ProcessId = [int]$p.ProcessId; Name = [string]$p.Name; CommandLine = [string]$p.CommandLine } }',
-        '}',
-        'ConvertTo-Json -InputObject $list -Compress',
-      ].join('\n');
-      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-      const res = await execNoStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', encoded], {
-        env: winEnv, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
-      });
-      const rawJson = String(res.stdout || '').trim();
-      const parsed = rawJson ? JSON.parse(rawJson) : [];
-      const rows = Array.isArray(parsed) ? parsed : [parsed];
-      const needles = [...new Set([realDir, stripExtendedPathPrefix(workspaceDir)].filter(Boolean).map(p => p.replace(/\//g, '\\').toLowerCase()))];
-      for (const row of rows) {
-        const pid = Number(row?.ProcessId);
-        const cmd = String(row?.CommandLine || '');
-        const normCmd = cmd.replace(/\//g, '\\').toLowerCase();
-        if (!Number.isInteger(pid) || !winListeners.has(pid)) continue;
-        if (!needles.some(n => normCmd.includes(n))) continue;
-        for (const item of winListeners.get(pid)) {
-          ports.push({
-            pid,
-            port: item.port,
-            host: item.host,
-            command: redactSensitiveText(String(row.Name || cmd).slice(0, 120)),
-            cwd: realDir,
+    let rows = [];
+    const pidList = [...winListeners.keys()].filter(p => Number.isInteger(p) && p > 4);
+    if (pidList.length) {
+      // Fast path (~35ms, zero WMI/PowerShell): query ProcessCommandLineInformation (class 60) via native Win32 API
+      const py = resolvePythonBin();
+      if (py) {
+        try {
+          const pyScript = [
+            'import ctypes, json, os, sys',
+            'from ctypes import wintypes',
+            'k32 = ctypes.windll.kernel32',
+            'nt = ctypes.windll.ntdll',
+            'k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]',
+            'k32.OpenProcess.restype = wintypes.HANDLE',
+            'k32.CloseHandle.argtypes = [wintypes.HANDLE]',
+            'k32.CloseHandle.restype = wintypes.BOOL',
+            'nt.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]',
+            'nt.NtQueryInformationProcess.restype = ctypes.c_long',
+            'class UNICODE_STRING(ctypes.Structure):',
+            '  _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort), ("Buffer", ctypes.c_void_p)]',
+            'out = []',
+            'for raw in sys.argv[1:]:',
+            '  pid = int(raw)',
+            '  h = k32.OpenProcess(0x1000, False, pid)',
+            '  if not h: continue',
+            '  try:',
+            '    ret = ctypes.c_ulong(0)',
+            '    buf = ctypes.create_string_buffer(65552)',
+            '    st = nt.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(ret))',
+            '    if st != 0 and ret.value > len(buf) and ret.value <= 262144:',
+            '      buf = ctypes.create_string_buffer(ret.value)',
+            '      st = nt.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(ret))',
+            '    if st == 0:',
+            '      us = UNICODE_STRING.from_buffer(buf)',
+            '      if us.Length and us.Buffer:',
+            '        cmd = ctypes.wstring_at(us.Buffer, us.Length // 2)',
+            '        out.append({"ProcessId": pid, "Name": "", "CommandLine": cmd})',
+            '  finally:',
+            '    k32.CloseHandle(h)',
+            'print(json.dumps(out))',
+          ].join('\n');
+          const res = await execNoStdin(py, ['-c', pyScript, ...pidList.map(String)], {
+            env, timeout: 5000, maxBuffer: 4 * 1024 * 1024,
           });
+          const rawJson = String(res.stdout || '').trim();
+          const parsed = rawJson ? JSON.parse(rawJson) : [];
+          if (Array.isArray(parsed)) rows = parsed;
+        } catch { /* fall through to PowerShell fallback */ }
+      }
+      // Fallback for console-only Windows installs without Python
+      if (!rows.length) {
+        try {
+          const winEnv = { ...env };
+          for (const k of ['SYSTEMDRIVE', 'COMPUTERNAME', 'ALLUSERSPROFILE', 'PSModulePath']) {
+            if (process.env[k]) winEnv[k] = process.env[k];
+          }
+          const psScript = [
+            '$list = @()',
+            "foreach ($p in ([wmisearcher]'SELECT ProcessId,Name,CommandLine FROM Win32_Process').Get()) {",
+            '  if ($p.CommandLine) { $list += [pscustomobject]@{ ProcessId = [int]$p.ProcessId; Name = [string]$p.Name; CommandLine = [string]$p.CommandLine } }',
+            '}',
+            'ConvertTo-Json -InputObject $list -Compress',
+          ].join('\n');
+          const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+          const res = await execNoStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', encoded], {
+            env: winEnv, timeout: 25_000, maxBuffer: 4 * 1024 * 1024,
+          });
+          const rawJson = String(res.stdout || '').trim();
+          const parsed = rawJson ? JSON.parse(rawJson) : [];
+          rows = Array.isArray(parsed) ? parsed : [parsed];
+        } catch {
+          // Port metadata inspection unavailable on this host
         }
       }
-      ports.sort((a, b) => a.port - b.port);
-    } catch {
-      // Port metadata inspection unavailable on this host
     }
+    const needles = [...new Set([realDir, stripExtendedPathPrefix(workspaceDir)].filter(Boolean).map(p => p.replace(/\//g, '\\').toLowerCase()))];
+    for (const row of rows) {
+      const pid = Number(row?.ProcessId);
+      const cmd = String(row?.CommandLine || '');
+      const normCmd = cmd.replace(/\//g, '\\').toLowerCase();
+      if (!Number.isInteger(pid) || !winListeners.has(pid)) continue;
+      if (!needles.some(n => normCmd.includes(n))) continue;
+      for (const item of winListeners.get(pid)) {
+        ports.push({
+          pid,
+          port: item.port,
+          host: item.host,
+          command: redactSensitiveText(String(row.Name || cmd).slice(0, 120)),
+          cwd: realDir,
+        });
+      }
+    }
+    ports.sort((a, b) => a.port - b.port);
     return { cwd: realDir, ports };
   }
 
