@@ -682,37 +682,66 @@ async function listWorkspacePorts(workspaceDir) {
   const ports = [];
 
   if (process.platform === 'win32') {
+    const winListeners = new Map(); // pid -> [{ port, host }]
     try {
-      const psScript = [
-        '$conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess;',
-        '$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,CommandLine;',
-        '$map = @{}; foreach ($p in $procs) { $map[$p.ProcessId] = $p };',
-        '$out = foreach ($c in $conns) { $p = $map[$c.OwningProcess]; if ($p) { [pscustomobject]@{ pid = $c.OwningProcess; port = $c.LocalPort; host = $c.LocalAddress; name = $p.Name; cmd = $p.CommandLine } } };',
-        '$out | ConvertTo-Json -Compress',
-      ].join(' ');
-      const res = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-        env, timeout: 6000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+      const ns = await exec('netstat.exe', ['-ano'], {
+        env, timeout: 5000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
       });
-      const parsed = JSON.parse((res.stdout || '[]').trim() || '[]');
-      const rows = Array.isArray(parsed) ? parsed : [parsed];
-      const needle = realDir.toLowerCase();
-      for (const row of rows) {
-        const pid = Number(row?.pid);
-        const port = Number(row?.port);
-        const cmd = String(row?.cmd || '');
-        if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(port) || port <= 0) continue;
+      for (const rawLine of String(ns.stdout || '').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line.startsWith('TCP')) continue;
+        const parts = line.split(/\s+/);
+        if (parts.length < 5) continue;
+        const isListening = parts[3].toUpperCase() === 'LISTENING' || parts[2] === '0.0.0.0:0' || parts[2] === '[::]:0';
+        if (!isListening) continue;
+        const m = parts[1].match(/^(.*):(\d+)$/);
+        if (!m) continue;
+        const host = m[1].replace(/^\[|\]$/g, '') || '127.0.0.1';
+        const port = Number(m[2]);
+        const pid = Number(parts[4]);
+        if (!Number.isInteger(pid) || pid <= 4 || !Number.isInteger(port) || port <= 0) continue;
         if (pid === process.pid || pid === process.ppid) continue;
-        if (!cmd.toLowerCase().includes(needle)) continue;
-        ports.push({
-          pid,
-          port,
-          host: String(row.host || '127.0.0.1'),
-          command: redactSensitiveText(String(row.name || cmd).slice(0, 120)),
-          cwd: realDir,
-        });
+        const list = winListeners.get(pid) || [];
+        if (!list.some(item => item.port === port)) {
+          list.push({ port, host });
+          winListeners.set(pid, list);
+        }
       }
     } catch {
-      // Port inspection unavailable on this host
+      return { cwd: realDir, ports };
+    }
+    if (!winListeners.size) return { cwd: realDir, ports };
+    try {
+      const pidList = [...winListeners.keys()].filter(p => Number.isInteger(p) && p > 4);
+      const where = pidList.map(p => `ProcessId=${p}`).join(' OR ');
+      const psScript = `Get-CimInstance -Query 'SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE ${where}' -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      const res = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+        env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+      });
+      const rawJson = String(res.stdout || '').trim();
+      const parsed = rawJson ? JSON.parse(rawJson) : [];
+      const rows = Array.isArray(parsed) ? parsed : [parsed];
+      const needles = [...new Set([realDir, stripExtendedPathPrefix(workspaceDir)].filter(Boolean).map(p => p.replace(/\//g, '\\').toLowerCase()))];
+      for (const row of rows) {
+        const pid = Number(row?.ProcessId);
+        const cmd = String(row?.CommandLine || '');
+        const normCmd = cmd.replace(/\//g, '\\').toLowerCase();
+        if (!Number.isInteger(pid) || !winListeners.has(pid)) continue;
+        if (!needles.some(n => normCmd.includes(n))) continue;
+        for (const item of winListeners.get(pid)) {
+          ports.push({
+            pid,
+            port: item.port,
+            host: item.host,
+            command: redactSensitiveText(String(row.Name || cmd).slice(0, 120)),
+            cwd: realDir,
+          });
+        }
+      }
+      ports.sort((a, b) => a.port - b.port);
+    } catch {
+      // Port metadata inspection unavailable on this host
     }
     return { cwd: realDir, ports };
   }
