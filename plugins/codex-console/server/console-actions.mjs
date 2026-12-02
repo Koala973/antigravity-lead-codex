@@ -18,14 +18,16 @@ function execNoStdin(bin, args, { env, timeout = 15_000, maxBuffer = 2 * 1024 * 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const chunks = [];
+    const errChunks = [];
     let total = 0;
+    let errTotal = 0;
     let settled = false;
-    const done = (err, stdout = '') => {
+    const done = (err, stdout = '', stderr = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) reject(err);
-      else resolve({ stdout });
+      else resolve({ stdout, stderr });
     };
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -36,10 +38,16 @@ function execNoStdin(bin, args, { env, timeout = 15_000, maxBuffer = 2 * 1024 * 
       total += chunk.length;
       if (total <= maxBuffer) chunks.push(chunk);
     });
+    child.stderr.on('data', chunk => {
+      errTotal += chunk.length;
+      if (errTotal <= 65536) errChunks.push(chunk);
+    });
     child.on('error', err => done(err));
     child.on('close', code => {
-      if (code === 0) done(null, Buffer.concat(chunks).toString('utf8'));
-      else done(new Error(`${bin} exited with code ${code}`));
+      const out = Buffer.concat(chunks).toString('utf8');
+      const errOut = Buffer.concat(errChunks).toString('utf8');
+      if (code === 0) done(null, out, errOut);
+      else done(new Error(`${bin} exited with code ${code}: ${errOut.slice(0, 300)}`));
     });
   });
 }
@@ -714,8 +722,8 @@ async function listWorkspacePorts(workspaceDir) {
   if (process.platform === 'win32') {
     const winListeners = new Map(); // pid -> [{ port, host }]
     try {
-      const ns = await exec('netstat.exe', ['-ano'], {
-        env, timeout: 5000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+      const ns = await execNoStdin('netstat.exe', ['-ano'], {
+        env, timeout: 5000, maxBuffer: 2 * 1024 * 1024,
       });
       for (const rawLine of String(ns.stdout || '').split(/\r?\n/)) {
         const line = rawLine.trim();
@@ -742,12 +750,20 @@ async function listWorkspacePorts(workspaceDir) {
     }
     if (!winListeners.size) return { cwd: realDir, ports };
     try {
-      const pidList = [...winListeners.keys()].filter(p => Number.isInteger(p) && p > 4);
-      const where = pidList.map(p => `ProcessId=${p}`).join(' OR ');
-      const psScript = `Get-CimInstance -Query 'SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE ${where}' -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+      const winEnv = { ...env };
+      for (const k of ['SYSTEMDRIVE', 'COMPUTERNAME', 'ALLUSERSPROFILE', 'PSModulePath']) {
+        if (process.env[k]) winEnv[k] = process.env[k];
+      }
+      const psScript = [
+        '$list = @()',
+        "foreach ($p in ([wmisearcher]'SELECT ProcessId,Name,CommandLine FROM Win32_Process').Get()) {",
+        '  if ($p.CommandLine) { $list += [pscustomobject]@{ ProcessId = [int]$p.ProcessId; Name = [string]$p.Name; CommandLine = [string]$p.CommandLine } }',
+        '}',
+        'ConvertTo-Json -InputObject $list -Compress',
+      ].join('\n');
       const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
       const res = await execNoStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', encoded], {
-        env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
+        env: winEnv, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
       });
       const rawJson = String(res.stdout || '').trim();
       const parsed = rawJson ? JSON.parse(rawJson) : [];

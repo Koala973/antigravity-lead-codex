@@ -83,8 +83,13 @@ test('O6 console_list_ports detects workspace-scoped server and console_stop_por
     assert.equal(stopped.port, insidePort);
     if (insideProc.exitCode === null && insideProc.signalCode === null) await once(insideProc, 'exit');
   } finally {
-    if (insideProc.exitCode === null && insideProc.signalCode === null) insideProc.kill('SIGKILL');
-    if (outsideProc.exitCode === null && outsideProc.signalCode === null) outsideProc.kill('SIGKILL');
-    fs.rmSync(tmp, { recursive: true, force: true });
+    const stopAndWait = async (child) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        await Promise.race([once(child, 'exit').catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
+      }
+    };
+    await Promise.all([stopAndWait(insideProc), stopAndWait(outsideProc)]);
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
