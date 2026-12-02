@@ -824,13 +824,29 @@ async function listWorkspacePorts(workspaceDir) {
         }
       }
     }
-    const needles = [...new Set([realDir, stripExtendedPathPrefix(workspaceDir)].filter(Boolean).map(p => p.replace(/\//g, '\\').toLowerCase()))];
+    const cmdMatchesWorkspace = (cmdLine) => {
+      if (!cmdLine) return false;
+      const normCmd = cmdLine.replace(/\//g, '\\').toLowerCase();
+      const normDir = realDir.replace(/\//g, '\\').toLowerCase();
+      const dirBoundary = normDir.endsWith('\\') ? normDir : `${normDir}\\`;
+      if (normCmd.includes(dirBoundary) || normCmd.endsWith(normDir)) return true;
+      // Extract quoted or unquoted Windows path tokens and resolve 8.3 short names (e.g. RUNNER~1)
+      const tokenRe = /"([^"]+)"|(\S+)/g;
+      let tm;
+      while ((tm = tokenRe.exec(cmdLine)) !== null) {
+        const rawTok = (tm[1] || tm[2] || '').trim();
+        if (!/^[A-Za-z]:[\\/]/.test(rawTok)) continue;
+        try {
+          if (fs.existsSync(rawTok) && pathWithin(realDir, realPath(rawTok))) return true;
+        } catch { /* ignore unreadable token */ }
+      }
+      return false;
+    };
     for (const row of rows) {
       const pid = Number(row?.ProcessId);
       const cmd = String(row?.CommandLine || '');
-      const normCmd = cmd.replace(/\//g, '\\').toLowerCase();
       if (!Number.isInteger(pid) || !winListeners.has(pid)) continue;
-      if (!needles.some(n => normCmd.includes(n))) continue;
+      if (!cmdMatchesWorkspace(cmd)) continue;
       for (const item of winListeners.get(pid)) {
         ports.push({
           pid,
