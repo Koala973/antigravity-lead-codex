@@ -22,6 +22,7 @@ function makeGitEnv() {
   git(repo, 'config', 'user.name', 'Test');
   git(repo, 'config', 'user.email', 'test@example.invalid');
   git(repo, 'config', 'commit.gpgsign', 'false');
+  git(repo, 'config', 'core.autocrlf', 'false');
   fs.writeFileSync(path.join(repo, 'app.js'), 'const a = 1;\nconst b = 2;\n');
   git(repo, 'add', '.');
   git(repo, 'commit', '-qm', 'base');
@@ -70,7 +71,7 @@ test('O5 console_revert_file enforces confirmRevert, blocks path traversal/symli
     const resTracked = await revert({ threadId: 'th-o5', filePath: 'app.js', confirmRevert: true });
     assert.equal(resTracked.reverted, true);
     assert.equal(resTracked.tracked, true);
-    assert.equal(fs.readFileSync(path.join(wt, 'app.js'), 'utf8'), 'const a = 1;\nconst b = 2;\n');
+    assert.equal(fs.readFileSync(path.join(wt, 'app.js'), 'utf8').replace(/\r\n/g, '\n'), 'const a = 1;\nconst b = 2;\n');
 
     // Revert untracked file removes it safely inside workspace
     const resUntracked = await revert({ threadId: 'th-o5', filePath: 'scratch.tmp', confirmRevert: true });
@@ -107,7 +108,7 @@ test('O5 console_merge_branch and console_create_pr enforce explicit confirmatio
     assert.equal(merged.merged, true);
     assert.equal(merged.branch, branch);
     assert.equal(merged.targetBranch, 'main');
-    assert.equal(fs.readFileSync(path.join(repo, 'feature.txt'), 'utf8'), 'hello from worker\n');
+    assert.equal(fs.readFileSync(path.join(repo, 'feature.txt'), 'utf8').replace(/\r\n/g, '\n'), 'hello from worker\n');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

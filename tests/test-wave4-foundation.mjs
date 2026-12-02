@@ -278,6 +278,7 @@ test('cleanWorktree exempts warmup.json paths from WORKTREE_DIRTY and detaches s
     git(repo, 'config', 'user.name', 'Test');
     git(repo, 'config', 'user.email', 'test@example.invalid');
     git(repo, 'config', 'commit.gpgsign', 'false');
+    git(repo, 'config', 'core.autocrlf', 'false');
     fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
     fs.writeFileSync(path.join(repo, 'a.txt'), 'hi\n');
     git(repo, 'add', '.');
