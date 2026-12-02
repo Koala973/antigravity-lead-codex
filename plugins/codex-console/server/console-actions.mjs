@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +13,36 @@ import { pathHasSymlink, pathWithin, realPath, samePath, sameResolvedPath, strip
 import { consoleError, msg } from '../shared/server-messages.mjs';
 
 const exec = promisify(execFile);
+
+function execNoStdin(bin, args, { env, timeout = 15_000, maxBuffer = 2 * 1024 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const done = (err, stdout = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve({ stdout });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      done(new Error(`timeout executing ${bin}`));
+    }, timeout);
+    timer.unref?.();
+    child.stdout.on('data', chunk => {
+      total += chunk.length;
+      if (total <= maxBuffer) chunks.push(chunk);
+    });
+    child.on('error', err => done(err));
+    child.on('close', code => {
+      if (code === 0) done(null, Buffer.concat(chunks).toString('utf8'));
+      else done(new Error(`${bin} exited with code ${code}`));
+    });
+  });
+}
 const pathError = () => consoleError('unsafe_path', 'The path is outside the registered workspace or is unsafe.');
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
@@ -716,8 +746,8 @@ async function listWorkspacePorts(workspaceDir) {
       const where = pidList.map(p => `ProcessId=${p}`).join(' OR ');
       const psScript = `Get-CimInstance -Query 'SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE ${where}' -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
       const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-      const res = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-        env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+      const res = await execNoStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', encoded], {
+        env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
       });
       const rawJson = String(res.stdout || '').trim();
       const parsed = rawJson ? JSON.parse(rawJson) : [];
