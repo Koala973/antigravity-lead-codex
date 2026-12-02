@@ -61,7 +61,7 @@ trap 'rm -rf "$TMP_STAGE"' EXIT
 STAGE="$TMP_STAGE/$PKG_NAME"
 mkdir -p "$STAGE"
 
-for f in LICENSE README.md README_ZH.md CHANGELOG.md CONTRIBUTING.md SECURITY.md; do
+for f in LICENSE README.md README_ZH.md INSTALL_SKILL.md CHANGELOG.md CONTRIBUTING.md SECURITY.md; do
   [[ -f "$ROOT_DIR/$f" ]] && cp "$ROOT_DIR/$f" "$STAGE/"
 done
 cp -R "$ROOT_DIR/docs" "$ROOT_DIR/img" "$ROOT_DIR/scripts" "$STAGE/"

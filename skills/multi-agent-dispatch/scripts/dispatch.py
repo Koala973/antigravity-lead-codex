@@ -64,6 +64,15 @@ VALID_SANDBOXES = ("read-only", "workspace-write")
 VALID_ISOLATIONS = ("auto", "worktree", "inplace")
 VALID_APPROVAL_POLICIES = ("on-request", "on-failure", "never")
 DEFAULT_APPROVAL_POLICY = "on-failure"
+VALID_WARMUP_MODES = ("auto", "copy", "symlink", "off")
+DEFAULT_WARMUP_PATHS = ("node_modules", ".venv", "venv", ".env.local", ".env.development.local")
+VALID_SERVICE_TIERS = ("auto", "standard", "fast", "priority", "flex")
+ADVERSARIAL_REVIEW_PROMPT = (
+    "Run a strict adversarial code review. Challenge assumptions, architecture, concurrency/race "
+    "conditions, edge cases, input validation, path/permission boundaries, error handling, and "
+    "untested regressions. Group findings by severity (Critical / High / Medium / Low) with exact "
+    "file paths and concrete fixes. Do not pad with generic praise. Stay strictly read-only."
+)
 
 DEFAULT_MAX_TASKS = 200
 DEFAULT_RETENTION_DAYS = 30
@@ -753,6 +762,183 @@ def validate_approval_policy(value: str) -> str:
     return value
 
 
+def normalize_service_tier(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = str(value).strip().lower()
+    if cleaned not in VALID_SERVICE_TIERS:
+        raise ValueError(f"Unsupported service tier: {value}")
+    if cleaned in ("auto", "standard"):
+        return None
+    if cleaned == "fast":
+        return "priority"
+    return cleaned
+
+
+def normalize_warmup_mode(value: str | None) -> str:
+    raw = (value or os.environ.get("AGY_WORKTREE_WARMUP_MODE") or "auto").strip().lower()
+    if raw not in VALID_WARMUP_MODES:
+        raise ValueError(f"Unsupported warmup mode: {raw}")
+    return raw
+
+
+def parse_warmup_paths(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if raw is None:
+        items: list[str] = list(DEFAULT_WARMUP_PATHS)
+    elif isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in raw if str(part).strip()]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = item.replace("\\", "/").strip("/")
+        if not norm or norm in seen:
+            continue
+        if "\x00" in norm or "\n" in norm or "\r" in norm or norm.startswith("/"):
+            continue
+        parts = [p for p in norm.split("/") if p]
+        if not parts or any(p in (".", "..", ".git") for p in parts):
+            continue
+        rel = "/".join(parts)
+        seen.add(rel)
+        cleaned.append(rel)
+    return cleaned
+
+
+def _copy_dir_cow_or_fallback(src: Path, dst: Path, *, allow_symlink: bool) -> str | None:
+    """Populate a worktree directory via copy-on-write clone, symlink/junction, or copy."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["cp", "-cR", str(src), str(dst)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if res.returncode == 0 and dst.exists():
+            return "cow_clone"
+        with contextlib.suppress(OSError):
+            if dst.exists():
+                shutil.rmtree(dst)
+    elif os.name != "nt":
+        res = subprocess.run(
+            ["cp", "-a", "--reflink=always", str(src), str(dst)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if res.returncode == 0 and dst.exists():
+            return "reflink"
+        with contextlib.suppress(OSError):
+            if dst.exists():
+                shutil.rmtree(dst)
+
+    if allow_symlink:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            if res.returncode == 0 and dst.exists():
+                return "junction"
+        else:
+            os.symlink(str(src), str(dst), target_is_directory=True)
+            return "symlink"
+
+    shutil.copytree(src, dst, symlinks=True)
+    return "copy"
+
+
+def warmup_worktree(
+    repo_root: str,
+    wt_path: Path,
+    run_dir: Path,
+    *,
+    mode: str = "auto",
+    paths: list[str] | None = None,
+) -> dict[str, Any]:
+    eff_mode = normalize_warmup_mode(mode)
+    candidates = parse_warmup_paths(paths)
+    report: dict[str, Any] = {"mode": eff_mode, "warmed": [], "skipped": []}
+    if eff_mode == "off" or not candidates:
+        return report
+
+    root_real = Path(os.path.realpath(repo_root))
+    wt_real = Path(os.path.realpath(str(wt_path)))
+    git_bin = get_git_bin()
+    for rel in candidates:
+        src = root_real / rel
+        dst = wt_real / rel
+        if not src.exists() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            src_real = Path(os.path.realpath(str(src)))
+            src_real.relative_to(root_real)
+        except ValueError:
+            report["skipped"].append({"path": rel, "reason": "outside_repo"})
+            continue
+
+        if git_bin:
+            tracked = run_git([git_bin, "-C", str(root_real), "ls-files", "--error-unmatch", "--", rel], timeout=10)
+            if tracked.returncode == 0:
+                report["skipped"].append({"path": rel, "reason": "tracked"})
+                continue
+
+        try:
+            if src.is_file() and not src.is_symlink():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(src), str(dst))
+                report["warmed"].append({"path": rel, "strategy": "file_copy"})
+            elif src.is_dir():
+                if eff_mode == "symlink":
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if os.name == "nt":
+                        res = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(dst), str(src_real)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                        )
+                        strategy = "junction" if res.returncode == 0 else None
+                    else:
+                        os.symlink(str(src_real), str(dst), target_is_directory=True)
+                        strategy = "symlink"
+                else:
+                    strategy = _copy_dir_cow_or_fallback(
+                        src_real, dst, allow_symlink=(eff_mode == "auto")
+                    )
+                if strategy:
+                    report["warmed"].append({"path": rel, "strategy": strategy})
+        except (OSError, subprocess.SubprocessError) as exc:
+            report["skipped"].append({"path": rel, "reason": str(exc)[:160]})
+
+    if report["warmed"]:
+        _write_private_text(run_dir / "warmup.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    return report
+
+
+def cleanup_warmup_links(worktree_path: str | None, run_dir: str | None) -> None:
+    """Safely detach symlink/junction warmup entries before removing a worktree."""
+    if not worktree_path or not run_dir:
+        return
+    manifest = Path(run_dir) / "warmup.json"
+    if not manifest.is_file():
+        return
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    wt = Path(worktree_path)
+    for item in data.get("warmed") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = item.get("path")
+        strat = item.get("strategy")
+        if not isinstance(rel, str) or strat not in ("symlink", "junction"):
+            continue
+        target = wt / rel
+        with contextlib.suppress(OSError):
+            if target.is_symlink():
+                target.unlink()
+            elif os.name == "nt" and strat == "junction" and target.exists():
+                os.rmdir(target)
+
+
 def enforce_network_policy(sandbox: str, network: bool, network_approved: bool) -> None:
     if not network:
         return
@@ -877,10 +1063,12 @@ def remove_worktree(
     *,
     delete_branch: bool = False,
     force: bool = False,
+    run_dir: str | None = None,
 ) -> dict[str, Any]:
     git_bin = get_git_bin()
     if not git_bin:
         raise RuntimeError("git executable not found")
+    cleanup_warmup_links(worktree_path, run_dir)
     details: dict[str, Any] = {
         "worktree_removed": False,
         "branch_deleted": False,
@@ -985,15 +1173,22 @@ def build_worker_prompt(
     network: bool = False,
     is_resume: bool = False,
     files_hint: list[str] | None = None,
+    timeout_sec: int | None = None,
 ) -> str:
     scope_line = f"- Priority files/paths: {', '.join(files_hint)}\n" if files_hint else ""
     net_note = " (network_access=true; keep external actions strictly scoped)" if network else ""
+    budget_line = (
+        f"- Time budget: {int(timeout_sec)}s total; wrap up and emit the final structured report before ~{int(timeout_sec * 0.8)}s so progress is never lost.\n"
+        if isinstance(timeout_sec, int) and timeout_sec >= 60
+        else ""
+    )
     if is_resume:
         return (
             f"{user_prompt.strip()}\n\n"
             "[Execution Contract]\n"
             f"- Sandbox: {sandbox}{net_note}. Do not merge or switch outside this worktree.\n"
             f"{scope_line}"
+            f"{budget_line}"
             "- Run the relevant verification checks/tests before finishing and report exact outcomes concisely.\n"
         )
     return (
@@ -1001,6 +1196,7 @@ def build_worker_prompt(
         "[Execution Contract]\n"
         f"- Sandbox: {sandbox}{net_note}. Keep changes scoped to this task and never auto-merge.\n"
         f"{scope_line}"
+        f"{budget_line}"
         "- Before finishing, run appropriate verification (tests/lint/build/typecheck) and summarize facts concisely.\n"
     )
 
@@ -1136,6 +1332,7 @@ def build_codex_exec_cmd(
     sandbox: str,
     network: bool = False,
     approval_policy: str = DEFAULT_APPROVAL_POLICY,
+    service_tier: str | None = None,
     report_path: Path,
     is_git_repo: bool,
 ) -> list[str]:
@@ -1144,6 +1341,7 @@ def build_codex_exec_cmd(
     if network and sandbox != "workspace-write":
         raise ValueError("--network requires --sandbox workspace-write.")
     policy = validate_approval_policy(approval_policy)
+    eff_tier = normalize_service_tier(service_tier)
     cmd = [
         codex_bin,
         "exec",
@@ -1154,6 +1352,8 @@ def build_codex_exec_cmd(
         cmd.extend(["-m", validate_model(model)])
     if effort:
         cmd.extend(["-c", f'model_reasoning_effort="{validate_effort(effort)}"'])
+    if eff_tier:
+        cmd.extend(["-c", f'service_tier="{eff_tier}"'])
     cmd.extend([
         "-s",
         sandbox,
@@ -1184,6 +1384,7 @@ def build_codex_resume_cmd(
     sandbox: str,
     network: bool = False,
     approval_policy: str = DEFAULT_APPROVAL_POLICY,
+    service_tier: str | None = None,
     report_path: Path,
     is_git_repo: bool,
 ) -> list[str]:
@@ -1192,6 +1393,7 @@ def build_codex_resume_cmd(
     if network and sandbox != "workspace-write":
         raise ValueError("--network requires --sandbox workspace-write.")
     policy = validate_approval_policy(approval_policy)
+    eff_tier = normalize_service_tier(service_tier)
     cmd = [
         codex_bin,
         "exec",
@@ -1201,6 +1403,8 @@ def build_codex_resume_cmd(
         cmd.extend(["-m", validate_model(model)])
     if effort:
         cmd.extend(["-c", f'model_reasoning_effort="{validate_effort(effort)}"'])
+    if eff_tier:
+        cmd.extend(["-c", f'service_tier="{eff_tier}"'])
     cmd.extend([
         "-c",
         f'sandbox_mode="{sandbox}"',
@@ -1269,6 +1473,8 @@ def run_subprocess_with_timeout(
     cwd: Path,
     stdin_text: str | None,
     timeout: int,
+    idle_timeout: int = 0,
+    soft_timeout_ratio: float = 0.8,
     env: dict[str, str] | None = None,
     cancelled: threading.Event | None = None,
     stdout_log_path: Path | None = None,
@@ -1304,6 +1510,18 @@ def run_subprocess_with_timeout(
     stderr_chunks: list[str] = []
     stdout_log_fh = _open_private_log(stdout_log_path) if stdout_log_path is not None else None
     stderr_log_fh = _open_private_log(stderr_log_path) if stderr_log_path is not None else None
+    log_lock = threading.Lock()
+    start_mono = time.monotonic()
+    last_activity = [start_mono]
+
+    def _emit_watchdog_event(payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with log_lock:
+            stdout_chunks.append(line)
+            if stdout_log_fh is not None:
+                with contextlib.suppress(OSError):
+                    stdout_log_fh.write(line)
+                    stdout_log_fh.flush()
 
     def _feed_stdin() -> None:
         assert proc.stdin is not None
@@ -1320,11 +1538,13 @@ def run_subprocess_with_timeout(
         assert proc.stdout is not None
         try:
             for line in iter(proc.stdout.readline, ""):
-                stdout_chunks.append(line)
-                if stdout_log_fh is not None:
-                    with contextlib.suppress(OSError):
-                        stdout_log_fh.write(line)
-                        stdout_log_fh.flush()
+                last_activity[0] = time.monotonic()
+                with log_lock:
+                    stdout_chunks.append(line)
+                    if stdout_log_fh is not None:
+                        with contextlib.suppress(OSError):
+                            stdout_log_fh.write(line)
+                            stdout_log_fh.flush()
                 if on_stdout_line is not None:
                     with contextlib.suppress(Exception):
                         on_stdout_line(line)
@@ -1338,6 +1558,7 @@ def run_subprocess_with_timeout(
         assert proc.stderr is not None
         try:
             for line in iter(proc.stderr.readline, ""):
+                last_activity[0] = time.monotonic()
                 stderr_chunks.append(line)
                 if stderr_log_fh is not None:
                     with contextlib.suppress(OSError):
@@ -1358,20 +1579,47 @@ def run_subprocess_with_timeout(
     stderr_thread.start()
 
     timed_out = False
+    idle_timed_out = False
+    soft_warned = False
     was_cancelled = False
-    deadline = time.monotonic() + max(0, timeout)
+    eff_idle = max(0, int(idle_timeout or 0))
+    deadline = start_mono + max(0, timeout)
+    soft_deadline = start_mono + timeout * soft_timeout_ratio if timeout >= 30 and 0 < soft_timeout_ratio < 1 else None
     try:
         while True:
             if cancelled is not None and cancelled.is_set():
                 was_cancelled = True
                 _terminate_process_tree(proc)
                 break
-            remaining = deadline - time.monotonic()
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0:
                 timed_out = True
                 _terminate_process_tree(proc)
                 break
-            wait_slice = min(remaining, 0.2) if cancelled is not None else remaining
+            if soft_deadline is not None and not soft_warned and now_mono >= soft_deadline:
+                soft_warned = True
+                elapsed_s = int(now_mono - start_mono)
+                rem_s = max(1, int(remaining))
+                _emit_watchdog_event({
+                    "type": "dispatcher.soft_timeout_warning",
+                    "elapsed_s": elapsed_s,
+                    "remaining_s": rem_s,
+                    "message": f"Reached 80% time budget ({elapsed_s}s elapsed, {rem_s}s remaining).",
+                })
+                _emit_progress(f"soft-timeout warning: {elapsed_s}s elapsed, {rem_s}s remaining")
+            if eff_idle > 0 and (now_mono - last_activity[0]) >= eff_idle:
+                idle_timed_out = True
+                timed_out = True
+                _emit_watchdog_event({
+                    "type": "dispatcher.idle_timeout",
+                    "idle_s": int(now_mono - last_activity[0]),
+                    "message": f"No output received for {eff_idle}s; terminating stalled process tree.",
+                })
+                _terminate_process_tree(proc)
+                break
+            poll_cap = 0.2 if (cancelled is not None or eff_idle > 0) else 1.0
+            wait_slice = min(remaining, poll_cap)
             try:
                 proc.wait(timeout=wait_slice)
                 break
@@ -1390,6 +1638,15 @@ def run_subprocess_with_timeout(
         err = "".join(stderr_chunks)
         if was_cancelled:
             return 130, out, err, False
+        if idle_timed_out:
+            idle_note = f"[dispatcher] Idle timeout after {eff_idle}s without output (process tree terminated)"
+            if stderr_log_fh is not None:
+                with contextlib.suppress(OSError):
+                    if err and not err.endswith("\n"):
+                        stderr_log_fh.write("\n")
+                    stderr_log_fh.write(idle_note + "\n")
+                    stderr_log_fh.flush()
+            return 125, out.strip(), f"{err}\n{idle_note}".strip(), True
         if timed_out:
             timeout_note = f"[dispatcher] Timed out after {timeout}s (process tree terminated)"
             if stderr_log_fh is not None:
@@ -1649,8 +1906,12 @@ def execute_single_task(
     network: bool = False,
     network_approved: bool = False,
     approval_policy: str = DEFAULT_APPROVAL_POLICY,
+    service_tier: str | None = None,
     isolation: str,
+    warmup_mode: str = "auto",
+    warmup_paths: str | list[str] | None = None,
     timeout: int,
+    idle_timeout: int = 0,
     files_hint: list[str] | None,
     task_id: str | None,
     result_file: str | None = None,
@@ -1663,6 +1924,9 @@ def execute_single_task(
         raise ValueError(f"Unsupported sandbox: {sandbox}")
     enforce_network_policy(sandbox, network, network_approved)
     policy = validate_approval_policy(approval_policy)
+    eff_service_tier = normalize_service_tier(service_tier)
+    eff_warmup_mode = normalize_warmup_mode(warmup_mode)
+    parsed_warmup_paths = parse_warmup_paths(warmup_paths)
 
     backend = normalize_backend(backend)
     selected_model(model)
@@ -1697,11 +1961,14 @@ def execute_single_task(
 
     run_dir = RUNS_DIR / tid
     report_path = run_dir / "last_message.json"
-    worker_prompt = build_worker_prompt(prompt, sandbox=sandbox, network=network, is_resume=False, files_hint=files_hint)
+    worker_prompt = build_worker_prompt(
+        prompt, sandbox=sandbox, network=network, is_resume=False, files_hint=files_hint, timeout_sec=timeout
+    )
 
     workdir = cwd
     worktree_path = None
     branch_name = None
+    warmup_report: dict[str, Any] = {"mode": eff_warmup_mode, "warmed": [], "skipped": []}
     if not dry_run:
         ensure_state_dirs()
         run_dir.mkdir(parents=True, exist_ok=False)
@@ -1712,6 +1979,9 @@ def execute_single_task(
         else:
             try:
                 workdir, branch_name = create_worktree(git_info["repo_root"], tid, git_info["head_sha"])
+                warmup_report = warmup_worktree(
+                    git_info["repo_root"], workdir, run_dir, mode=eff_warmup_mode, paths=parsed_warmup_paths
+                )
             except (OSError, RuntimeError):
                 with contextlib.suppress(OSError):
                     run_dir.rmdir()
@@ -1726,6 +1996,7 @@ def execute_single_task(
         sandbox=sandbox,
         network=network,
         approval_policy=policy,
+        service_tier=eff_service_tier,
         report_path=report_path,
         is_git_repo=git_info["is_git_repo"],
     )
@@ -1733,7 +2004,9 @@ def execute_single_task(
         return {
             "dry_run": True, "task_id": tid, "backend": backend, "routing": routing,
             "isolation": eff_isolation, "isolation_reason": isolation_reason, "sandbox": sandbox,
-            "network": network, "approval_policy": policy, "git": git_info,
+            "network": network, "approval_policy": policy, "service_tier": eff_service_tier,
+            "warmup_mode": eff_warmup_mode, "warmup_paths": parsed_warmup_paths,
+            "idle_timeout": max(0, int(idle_timeout or 0)), "git": git_info,
             "preview_workdir": str(workdir), "command": cmd,
         }
 
@@ -1743,6 +2016,7 @@ def execute_single_task(
         "backend": backend,
         "model": model_used,
         "effort": effort_used,
+        "service_tier": eff_service_tier,
         "difficulty": routing["effective_difficulty"],
         "repo_root": git_info["repo_root"],
         "is_git_repo": git_info["is_git_repo"],
@@ -1752,6 +2026,7 @@ def execute_single_task(
         "worktree_path": worktree_path,
         "branch": branch_name,
         "isolation": eff_isolation,
+        "warmup": warmup_report if warmup_report["warmed"] else None,
         "sandbox": sandbox,
         "network": network,
         "approval_policy": policy,
@@ -1815,6 +2090,7 @@ def execute_single_task(
         stream_kwargs = {
             "stdout_log_path": run_dir / "events.jsonl",
             "stderr_log_path": run_dir / "stderr.log",
+            "idle_timeout": idle_timeout,
             "on_start": _on_start,
             "on_stdout_line": _on_stdout_line,
         }
@@ -1967,8 +2243,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         network=args.network,
         network_approved=args.network_approved,
         approval_policy=args.approval_policy,
+        service_tier=args.service_tier,
         isolation=args.isolation,
+        warmup_mode=args.warmup_mode,
+        warmup_paths=args.warmup_paths,
         timeout=args.timeout,
+        idle_timeout=args.idle_timeout,
         files_hint=args.files,
         task_id=args.task_id,
         result_file=args.result_file,
@@ -2144,7 +2424,9 @@ def execute_resume_task(
     network: bool | None,
     network_approved: bool,
     approval_policy: str | None,
+    service_tier: str | None = None,
     timeout: int,
+    idle_timeout: int = 0,
     result_file: str | None,
     dry_run: bool,
     cu_repair: dict[str, Any] | None,
@@ -2206,7 +2488,10 @@ def execute_resume_task(
     else:
         run_dir = Path(original.get("run_dir") or RUNS_DIR / resume_tid) / turn_id
     report_path = run_dir / "last_message.json"
-    worker_prompt = build_worker_prompt(prompt_text, sandbox=eff_sandbox, network=eff_network, is_resume=True)
+    eff_service_tier = normalize_service_tier(service_tier)
+    worker_prompt = build_worker_prompt(
+        prompt_text, sandbox=eff_sandbox, network=eff_network, is_resume=True, timeout_sec=timeout
+    )
 
     cmd = build_codex_resume_cmd(
         codex_bin=codex_bin or "codex",
@@ -2216,6 +2501,7 @@ def execute_resume_task(
         sandbox=eff_sandbox,
         network=eff_network,
         approval_policy=policy,
+        service_tier=eff_service_tier,
         report_path=report_path,
         is_git_repo=git_info["is_git_repo"],
     )
@@ -2324,6 +2610,7 @@ def execute_resume_task(
         stream_kwargs = {
             "stdout_log_path": run_dir / "events.jsonl",
             "stderr_log_path": run_dir / "stderr.log",
+            "idle_timeout": idle_timeout,
             "on_start": _on_start,
         }
         if cu_repair is not None:
@@ -2469,7 +2756,9 @@ def _resume(args: argparse.Namespace, cu_repair: dict[str, Any] | None, lifetime
         network=args.network,
         network_approved=bool(args.network_approved),
         approval_policy=args.approval_policy,
+        service_tier=args.service_tier,
         timeout=args.timeout,
+        idle_timeout=args.idle_timeout,
         result_file=args.result_file,
         dry_run=args.dry_run,
         cu_repair=cu_repair,
@@ -2541,6 +2830,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     review_out = run_dir / "review_output.txt"
 
     policy = validate_approval_policy(args.approval_policy)
+    eff_service_tier = normalize_service_tier(getattr(args, "service_tier", None))
     cmd = [
         codex_bin or "codex",
         "exec",
@@ -2550,6 +2840,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         cmd.extend(["-m", review_model])
     if review_effort:
         cmd.extend(["-c", f'model_reasoning_effort="{review_effort}"'])
+    if eff_service_tier:
+        cmd.extend(["-c", f'service_tier="{eff_service_tier}"'])
     cmd.extend([
         "-c",
         'sandbox_mode="read-only"',
@@ -2564,6 +2856,8 @@ def cmd_review(args: argparse.Namespace) -> int:
              else "the staged, unstaged, and untracked changes in the working tree")
     # Codex review accepts a scope flag OR a custom stdin prompt. Keep the scope and exclusions together.
     stdin_prompt = f"Review {scope}. Focus on source changes and ignore dist/ and node_modules/."
+    if getattr(args, "adversarial", False):
+        stdin_prompt += "\n\n" + ADVERSARIAL_REVIEW_PROMPT
     if args.prompt:
         stdin_prompt += "\n\n" + args.prompt
     if not git_truth.get("is_git"):
@@ -2646,6 +2940,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     try:
         rc, stdout_text, stderr_text, timed_out = run_subprocess_with_timeout(
             cmd, cwd=workdir, stdin_text=stdin_prompt, timeout=args.timeout,
+            idle_timeout=getattr(args, "idle_timeout", 0),
             stdout_log_path=run_dir / "events.jsonl",
             stderr_log_path=run_dir / "stderr.log",
             on_start=_on_review_start,
@@ -2780,6 +3075,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         rec.get("branch"),
         delete_branch=args.delete_branch,
         force=args.force,
+        run_dir=rec.get("run_dir"),
     )
     next_status = (
         "partial_cleaned"
@@ -2832,8 +3128,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--network", action="store_true", help="Enable sandbox_workspace_write.network_access=true (requires --network-approved).")
     p_run.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
     p_run.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY, help="Codex CLI approval_policy override (default: on-failure).")
+    p_run.add_argument("--service-tier", choices=VALID_SERVICE_TIERS, default="auto", help="Optional Codex service tier override (fast/priority for high-speed execution).")
     p_run.add_argument("--isolation", choices=VALID_ISOLATIONS, default="auto")
+    p_run.add_argument("--warmup-mode", choices=VALID_WARMUP_MODES, default="auto", help="Worktree dependency warmup mode: auto (CoW/symlink), copy, symlink, or off.")
+    p_run.add_argument("--warmup-paths", default=None, help="Comma-separated relative untracked paths to warm into isolated worktrees.")
     p_run.add_argument("--timeout", type=int, default=600)
+    p_run.add_argument("--idle-timeout", type=int, default=0, help="Terminate if no stdout/stderr output arrives for N seconds (0 disables).")
     p_run.add_argument("--files", nargs="*", default=None, help="Optional target file hints.")
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--result-file", default=None, help="Optional file path to also write the full structured JSON result.")
@@ -2870,7 +3170,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--no-network", dest="network", action="store_false", help="Disable workspace-write network access on resume.")
     p_res.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
     p_res.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=None)
+    p_res.add_argument("--service-tier", choices=VALID_SERVICE_TIERS, default="auto")
     p_res.add_argument("--timeout", type=int, default=600)
+    p_res.add_argument("--idle-timeout", type=int, default=0)
     p_res.add_argument("--result-file", default=None)
     p_res.add_argument("--cu-repair", default=None, help="Resume as a host-authorized CU repair with the JSON reservation context.")
     p_res.add_argument("--dry-run", action="store_true")
@@ -2883,10 +3185,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--model", type=validate_model, default=None)
     p_rev.add_argument("--effort", choices=VALID_EFFORTS, default=None)
     p_rev.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY)
+    p_rev.add_argument("--service-tier", choices=VALID_SERVICE_TIERS, default="auto")
+    p_rev.add_argument("--adversarial", action="store_true", help="Run a strict adversarial review challenging architecture, edge cases, and security.")
     p_rev.add_argument("--base", default=None, help="Base Git branch or SHA.")
     p_rev.add_argument("--uncommitted", action="store_true")
     p_rev.add_argument("--prompt", default=None)
     p_rev.add_argument("--timeout", type=int, default=300)
+    p_rev.add_argument("--idle-timeout", type=int, default=0)
     p_rev.add_argument("--dry-run", action="store_true")
 
     p_st = sub.add_parser("status", help="Inspect tracked task metadata and round-robin state.")

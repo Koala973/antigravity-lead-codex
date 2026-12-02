@@ -33,6 +33,34 @@ const zh = {
   'Clean managed worktree': '清理受管工作树',
   'Task events': '任务事件',
   'Diagnostics bundle': '诊断包',
+  'Adversarial review of workspace changes.': '对工作区变更发起对抗式审查',
+  'Rescue stalled task.': '发起卡壳救援任务',
+  'Updated to v{0}. Deferred reload while {1} active task(s) are running.': '已更新到 v{0}。当前有 {1} 个受管任务正在运行，已推迟热重载，待任务结束后重启生效。',
+  'Revert file changes': '撤回单文件变更',
+  'Merge managed branch': '合并受管分支',
+  'Create Pull Request': '创建 Pull Request',
+  'List listening ports': '扫描工作区监听端口',
+  'Stop port process': '关闭端口占用进程',
+  'Steer active Codex turn': '运行中实时纠偏',
+  'Respond to Codex approval': '响应 Codex 审批请求',
+  'Start interactive Codex session': '启动双向交互会话',
+  'File revert requires explicit confirmation (confirmRevert: true).': '撤回单文件改动需要显式二次确认（confirmRevert: true）。',
+  'Merging a managed branch requires explicit confirmation (confirmMerge: true).': '合并受管分支需要显式二次确认（confirmMerge: true）。',
+  'Creating a pull request pushes the branch and requires explicit confirmation (confirmPushPr: true).': '创建 PR 会推送分支到远端，需要显式二次确认（confirmPushPr: true）。',
+  'Invalid file path for revert.': '撤回目标文件路径无效。',
+  'Cannot revert a file outside the registered workspace.': '不能撤回登记工作区以外的文件。',
+  'Reverted {0}.': '已撤回文件 {0}。',
+  'Main repository has uncommitted changes; commit or stash before merging.': '主仓库存在未提交改动，请先提交或暂存后再合并。',
+  'Merged {0} into {1}.': '已将分支 {0} 合并到 {1}。',
+  'GitHub CLI (gh) is not installed or not authenticated.': '未检测到已登录的 GitHub CLI（gh）。',
+  'Created Pull Request: {0}': '已创建 Pull Request：{0}',
+  'No active bidirectional app-server session for {0}.': '会话 {0} 当前未连接双向 app-server 控制通道。',
+  'No pending approval request matches ID {0}.': '未找到编号为 {0} 的待处理审批请求。',
+  'Sent steer instruction to active turn.': '已向运行中轮次发送实时纠偏指令。',
+  'Submitted approval decision ({0}).': '已提交审批决定（{0}）。',
+  'Stopping a port process requires explicit confirmation (confirmStop: true).': '关闭端口占用进程需要显式确认（confirmStop: true）。',
+  'Process {0} does not belong to the registered workspace.': '进程 {0} 不属于当前登记的工作区，已拒绝关闭。',
+  'Stopped port process {0}.': '已关闭端口占用进程 {0}。',
 };
 
 const requestLocale = new AsyncLocalStorage();
@@ -68,3 +96,19 @@ export const DIAGNOSE_BLOCKER_PROMPT =
   'Using the full context and current goal, report the blocker, completed and remaining work, ' +
   'and the smallest next decision or action needed from the user or coordinator in 3–5 bullets. ' +
   'Stay read-only. Do not modify files or perform writes.';
+
+export const ADVERSARIAL_REVIEW_PROMPT =
+  'Run a strict adversarial review of the current changes. Challenge architectural assumptions, ' +
+  'edge cases, race conditions, security and path boundaries, error handling, and missing tests. ' +
+  'List actionable findings grouped by severity with exact file paths and concrete fixes. ' +
+  'Do not pad with praise. Stay strictly read-only.';
+
+export const RESCUE_PROMPT =
+  'Rescue a stalled engineering task: reproduce the exact failure first, isolate the root cause ' +
+  'using minimal targeted edits, verify with the relevant test/build commands, and summarize ' +
+  'root cause, fix, and remaining risks concisely.';
+
+export const RESCUE_PLAN_PROMPT =
+  'Analyze why this task is stalled and produce a concrete minimal step-by-step rescue plan: ' +
+  'exact reproduction command, root cause hypothesis, minimal file changes, and verification steps. ' +
+  'Stay strictly read-only without modifying files.';

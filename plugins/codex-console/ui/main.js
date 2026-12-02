@@ -5,7 +5,8 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { renderPixelCat } from './cat-pet.js';
-import { diffKey, selectedPatch, splitPatch } from './diff.js';
+import { annotateHunkLines, diffKey, formatInlineReviewBundle, selectedPatch, splitPatch } from './diff.js';
+import { createDemoBackend } from './demo-fixture.js';
 import { DEFAULT_LOCALE, normalizeLocale, translate } from '../shared/i18n.mjs';
 import { parseReleaseNotes } from '../shared/release-notes.mjs';
 import { version as APP_VERSION } from '../package.json';
@@ -20,11 +21,14 @@ const DEFAULT_UI_PREFS = Object.freeze({
   uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false,
   progressCardEnabled: true, traceDisplayMode: 'grouped', locale: DEFAULT_LOCALE,
   autoCheckUpdates: true,
+  defaultModel: '', defaultEffort: 'auto', fastMode: false,
+  warmupMode: 'auto', idleTimeoutSec: 180, notifySound: false, autoSortNeedsAttention: true,
 });
 document.documentElement.dataset.uiStyle = DEFAULT_UI_PREFS.uiStyle;
 
 const MODE_TIPS = {
   queue: 'Queue with codex queue to wake the session. Use Resume if the CLI has exited.',
+  steer: 'Steer the active Codex turn in real time without waiting for it to finish.',
   resume: 'Resume this session with codex exec resume and collect the result in the background.',
   dispatch_resume: 'Resume this managed subagent in its worktree with dispatch.py.',
   readonly: 'Ask a read-only question in an ephemeral fork with codex exec fork --ephemeral.',
@@ -53,6 +57,7 @@ const state = {
   tasks: [],
   managedAgents: [],
   bindings: [],
+  analytics: null,
   quota: null,
   refreshingQuota: false,
   runtime: {},
@@ -69,9 +74,24 @@ const state = {
   prefsRevision: 0,
   detailRequest: 0,
   diffs: new Map(),
+  diffComments: new Map(),
+  activeCommentTarget: null,
   liveEvents: new Map(),
   taskActions: new Set(),
+  approvalBusy: new Set(),
+  approvalAnswers: new Map(),
+  portsByThread: new Map(),
+  portsLoading: new Set(),
+  readAtByThread: new Map(),
+  prevStatusByThread: new Map(),
+  initialReadSeeded: false,
+  lastCelebrateUntilMs: 0,
   pendingCleanup: null,
+  pendingRevert: null,
+  pendingMerge: null,
+  pendingPr: null,
+  pendingStopPort: null,
+  demoMode: false,
   exportingDiagnostics: false,
   diagnostics: null,
   disposed: false,
@@ -270,22 +290,34 @@ function renderMd(text) {
   };
   const formatTextSegment = (segment) => {
     const parts = [];
-    const linkRe = /\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+    const tokenRe = /:codex-file-citation\{([^}\n]+)\}|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
     let last = 0;
     let m;
-    while ((m = linkRe.exec(segment)) !== null) {
+    while ((m = tokenRe.exec(segment)) !== null) {
       if (m.index > last) {
         parts.push(esc(segment.slice(last, m.index)).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>'));
       }
-      const label = esc(m[1]).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      const rawTarget = m[2];
-      if (rawTarget.startsWith('/') || rawTarget.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(rawTarget)) {
-        const cleanPath = rawTarget.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
-        parts.push(`<button type="button" class="md-link" data-open-file="${esc(cleanPath)}" title="${esc(rawTarget)}">${label}</button>`);
-      } else if (/^https?:\/\//i.test(rawTarget)) {
-        parts.push(`<button type="button" class="md-link" data-open-url="${esc(rawTarget)}" title="${esc(rawTarget)}">${label}</button>`);
+      if (m[1] !== undefined) {
+        const pathMatch = m[1].match(/\bpath="([^"]+)"/);
+        const rawPath = pathMatch ? pathMatch[1] : '';
+        if (rawPath && (rawPath.startsWith('/') || rawPath.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(rawPath))) {
+          const cleanPath = rawPath.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+          const base = cleanPath.split(/[\\/]/).filter(Boolean).pop() || cleanPath;
+          parts.push(`<button type="button" class="md-link md-citation" data-open-file="${esc(cleanPath)}" title="${esc(rawPath)}">${esc(base)}</button>`);
+        } else {
+          parts.push(esc(m[0]));
+        }
       } else {
-        parts.push(`<span>${label}</span>`);
+        const label = esc(m[2]).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+        const rawTarget = m[3];
+        if (rawTarget.startsWith('/') || rawTarget.startsWith('file://') || /^[A-Za-z]:[\\/]/.test(rawTarget)) {
+          const cleanPath = rawTarget.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+          parts.push(`<button type="button" class="md-link" data-open-file="${esc(cleanPath)}" title="${esc(rawTarget)}">${label}</button>`);
+        } else if (/^https?:\/\//i.test(rawTarget)) {
+          parts.push(`<button type="button" class="md-link" data-open-url="${esc(rawTarget)}" title="${esc(rawTarget)}">${label}</button>`);
+        } else {
+          parts.push(`<span>${label}</span>`);
+        }
       }
       last = m.index + m[0].length;
     }
@@ -366,10 +398,168 @@ function showToast(text, kind = 'ok') {
   render();
 }
 
+function playGentleChime(kind = 'done') {
+  if (!state.uiPrefs.notifySound || state.disposed) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = kind === 'alert' ? [523.25, 440] : [587.33, 880];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.05, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.11);
+      osc.stop(now + idx * 0.11 + 0.26);
+    });
+    setTimeout(() => { try { ctx.close(); } catch { /* ignore */ } }, 600);
+  } catch {
+    // Web Audio unavailable in headless environments
+  }
+}
+
+function markTaskRead(threadId, ts = Date.now()) {
+  if (!threadId) return;
+  const prev = state.readAtByThread.get(threadId) || 0;
+  if (ts > prev) state.readAtByThread.set(threadId, ts);
+}
+
+function isTaskFinished(code) {
+  return code === 'completed' || code === 'complete' || code === 'exec_done';
+}
+
+function isTaskUnread(task) {
+  if (!task || task.settled || task.hidden || task.isSubagent) return false;
+  if (!isTaskFinished(task.status?.code)) return false;
+  const updated = Number(task.updatedAtMs || 0);
+  if (!updated) return false;
+  const readAt = state.readAtByThread.get(task.id) || 0;
+  return updated > readAt;
+}
+
+function isTaskNeedsAttention(task) {
+  if (!task || task.settled || task.hidden || task.isSubagent) return false;
+  if (task.liveBridge?.pendingApprovals?.length > 0) return true;
+  const code = task.status?.code;
+  if (code === 'blocked' || code === 'limited' || code === 'failed' || code === 'timed_out') return true;
+  return isTaskUnread(task);
+}
+
+function trackTaskTransitions(nextTasks) {
+  if (!state.initialReadSeeded) {
+    state.initialReadSeeded = true;
+    const now = Date.now();
+    for (const task of nextTasks) {
+      state.prevStatusByThread.set(task.id, task.status?.code || 'idle');
+      if (isTaskFinished(task.status?.code)) {
+        state.readAtByThread.set(task.id, Math.max(now, Number(task.updatedAtMs || 0)));
+      }
+    }
+    return;
+  }
+  let completedNow = false;
+  let alertNow = false;
+  for (const task of nextTasks) {
+    const prev = state.prevStatusByThread.get(task.id);
+    const cur = task.status?.code || 'idle';
+    if (prev && prev !== cur) {
+      if ((prev === 'running' || prev === 'goal_active') && isTaskFinished(cur)) {
+        completedNow = true;
+        // Ensure task stays marked unread if not currently focused
+        if (state.selectedThreadId === task.id) {
+          markTaskRead(task.id, Number(task.updatedAtMs || Date.now()));
+        }
+      } else if (cur === 'blocked' || cur === 'failed' || cur === 'limited' || cur === 'timed_out') {
+        alertNow = true;
+      }
+    }
+    state.prevStatusByThread.set(task.id, cur);
+  }
+  if (completedNow) {
+    state.lastCelebrateUntilMs = Date.now() + 15_000;
+    playGentleChime('done');
+  } else if (alertNow) {
+    playGentleChime('alert');
+  }
+}
+
+function jumpToNextAttention() {
+  const candidates = state.tasks.filter(isTaskNeedsAttention).sort(sortPriority);
+  if (!candidates.length) {
+    showToast(t('No tasks currently need attention'));
+    return;
+  }
+  const curIdx = candidates.findIndex(item => item.id === state.selectedThreadId);
+  const next = candidates[(curIdx + 1) % candidates.length];
+  state.activeTab = 'tasks';
+  loadThreadDetail(next.id);
+}
+
+async function scanWorkspacePorts(threadId, { silent = false } = {}) {
+  if (!threadId || state.portsLoading.has(threadId)) return;
+  state.portsLoading.add(threadId);
+  if (!silent) render();
+  try {
+    const res = await callTool('console_list_ports', { threadId });
+    state.portsByThread.set(threadId, Array.isArray(res?.ports) ? res.ports : []);
+    if (!silent && !res?.ports?.length) {
+      showToast(t('No listening ports in workspace'));
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message, 'error');
+  } finally {
+    state.portsLoading.delete(threadId);
+    render();
+  }
+}
+
+async function triggerAdversarialReview(task) {
+  if (!task) return;
+  try {
+    let res;
+    if (task.dispatchTask) {
+      res = await callTool('console_review', { threadId: task.id, mode: 'adversarial' });
+    } else {
+      res = await callTool('ask_codex_readonly', { threadId: task.id, preset: 'adversarial_review' });
+    }
+    state.detailSubTab = 'ops';
+    showToast(t('Adversarial review started'));
+    await loadThreadDetail(task.id, { silent: true });
+    if (res?.op?.id && res.op.status === 'running') pollOp(res.op.id, task.id);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function triggerRescuePlan(task) {
+  if (!task) return;
+  try {
+    const res = await callTool('ask_codex_readonly', { threadId: task.id, preset: 'rescue_plan' });
+    state.detailSubTab = 'ops';
+    showToast(t('Rescue plan started'));
+    await loadThreadDetail(task.id, { silent: true });
+    if (res?.op?.id && res.op.status === 'running') pollOp(res.op.id, task.id);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 // ---------------- Server RPC ----------------
+
+let demoBackend = null;
 
 async function callTool(name, args = {}) {
   if (state.disposed) throw new Error('Console view is closed');
+  if (state.demoMode && demoBackend) {
+    return demoBackend.handleTool(name, args);
+  }
   const res = await app.callServerTool({ name, arguments: args });
   if (res?.isError) {
     const payload = res.structuredContent;
@@ -398,8 +588,10 @@ async function refreshSnapshot({ silent = false } = {}) {
     state.tasks = data.tasks || [];
     state.managedAgents = data.managedAgents || [];
     state.bindings = data.bindings || [];
+    state.analytics = data.analytics || null;
     state.runtime = data.runtime || {};
     state.codexEnv = data.codexEnv || null;
+    trackTaskTransitions(state.tasks);
     if (data.uiPrefs && !state.savingPrefs && prefsRevision === state.prefsRevision) {
       state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs, locale: normalizeLocale(data.uiPrefs.locale) };
     }
@@ -535,9 +727,11 @@ async function applyPluginUpdate() {
     if (res?.updateInfo) state.updateInfo = res.updateInfo;
     state.updateError = '';
     if (res?.updated) {
-      showToast(res.reloadTriggered
-        ? t('Updated to v{version}. Reloading the plugin service — reopen this panel shortly.', { version: res.installedVersion })
-        : t('Updated to v{version}. Restart the plugin service or Antigravity to load it.', { version: res.installedVersion }));
+      showToast(res.reloadDeferred
+        ? t('Updated to v{version}. Active tasks are still running, so reload was deferred until they finish.', { version: res.installedVersion })
+        : res.reloadTriggered
+          ? t('Updated to v{version}. Reloading the plugin service — reopen this panel shortly.', { version: res.installedVersion })
+          : t('Updated to v{version}. Restart the plugin service or Antigravity to load it.', { version: res.installedVersion }));
     } else if (res?.alreadyUpToDate) {
       showToast(t('Already on the latest version'));
     }
@@ -582,6 +776,7 @@ async function loadThreadDetail(threadId, { silent = false } = {}) {
       resolvedId = detail.task.id;
     }
     state.selectedDetail = detail;
+    markTaskRead(resolvedId, Math.max(Date.now(), Number(detail?.task?.updatedAtMs || 0)));
   } catch (err) {
     if (!silent && request === state.detailRequest && state.selectedThreadId === threadId) showToast(err.message, 'error');
   } finally {
@@ -666,29 +861,37 @@ async function pollOp(opId, threadId) {
 async function loadDiff(threadId, { force = false } = {}) {
   if (state.disposed || !threadId) return;
   let diff = state.diffs.get(threadId);
-  if (diff?.loading || (diff?.result && !force)) return;
+  if (diff?.loading) return diff._promise;
+  if (diff?.result && !force) return;
   if (!diff) {
-    diff = { result: null, loading: false, error: '', open: new Set(), selected: new Set() };
+    diff = { result: null, loading: false, error: '', open: new Set(), selected: new Set(), _promise: null };
     state.diffs.set(threadId, diff);
   }
   diff.loading = true;
   diff.error = '';
   render();
-  try {
-    const result = await callTool('console_diff', { threadId });
-    const before = new Map(diff.result?.files?.map(file => [file.path, file.patch]) || []);
-    const after = new Map(result.files?.map(file => [file.path, file.patch]) || []);
-    for (const key of diff.selected) {
-      const [path] = JSON.parse(key);
-      if (before.get(path) !== after.get(path) || !after.has(path)) diff.selected.delete(key);
+  diff._promise = (async () => {
+    try {
+      const result = await callTool('console_diff', { threadId });
+      const before = new Map(diff.result?.files?.map(file => [file.path, file.patch]) || []);
+      const after = new Map(result.files?.map(file => [file.path, file.patch]) || []);
+      for (const key of diff.selected) {
+        const [path] = JSON.parse(key);
+        if (before.get(path) !== after.get(path) || !after.has(path)) diff.selected.delete(key);
+      }
+      diff.result = result;
+      if (state.demoMode && diff.open.size === 0 && result?.files?.[0]?.path) {
+        diff.open.add(diffKey(result.files[0].path));
+      }
+    } catch (err) {
+      diff.error = err.message;
+    } finally {
+      diff.loading = false;
+      diff._promise = null;
+      render();
     }
-    diff.result = result;
-  } catch (err) {
-    diff.error = err.message;
-  } finally {
-    diff.loading = false;
-    render();
-  }
+  })();
+  return diff._promise;
 }
 
 async function loadFileDiff(threadId, filePath) {
@@ -843,6 +1046,53 @@ function composerModeFor(task) {
   return state.composerMode === 'dispatch_resume' && !task.dispatchTask ? 'resume' : state.composerMode;
 }
 
+async function respondToApproval(threadId, requestId, { decision, answers } = {}) {
+  const key = `${threadId}:${requestId}`;
+  if (state.approvalBusy.has(key)) return;
+  state.approvalBusy.add(key);
+  render();
+  try {
+    const res = await callTool('console_respond_approval', {
+      threadId,
+      requestId,
+      ...(decision ? { decision } : {}),
+      ...(answers ? { answers } : {}),
+    });
+    if (res?.liveBridge) {
+      if (state.selectedDetail?.task?.id === threadId) {
+        state.selectedDetail.liveBridge = res.liveBridge;
+      }
+      const listed = state.tasks.find(item => item.id === threadId);
+      if (listed) listed.liveBridge = res.liveBridge;
+    }
+    state.approvalAnswers.delete(key);
+    showToast(t('Approval submitted'));
+    await loadThreadDetail(threadId, { silent: true });
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.approvalBusy.delete(key);
+    render();
+  }
+}
+
+async function interruptLiveTurn(threadId) {
+  if (!threadId) return;
+  try {
+    const res = await callTool('console_interrupt_turn', { threadId });
+    if (res?.liveBridge && state.selectedDetail?.task?.id === threadId) {
+      state.selectedDetail.liveBridge = res.liveBridge;
+    }
+    showToast(res?.interrupted ? t('Turn interrupted') : t('The operation has already ended'));
+    await refreshSnapshot({ silent: true });
+    if (state.selectedThreadId === threadId) {
+      await loadThreadDetail(threadId, { silent: true });
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 async function sendComposer() {
   const task = selectedTask();
   const msg = currentComposerText(task?.id).trim();
@@ -850,16 +1100,35 @@ async function sendComposer() {
   state.sendingMessage = true;
   render();
   try {
-    const res = await callTool('send_codex_message', {
+    const mode = composerModeFor(task);
+    const liveBridge = state.selectedDetail?.liveBridge || task.liveBridge || null;
+    let res;
+    if (mode === 'steer' && liveBridge?.connected && liveBridge?.activeTurnId) {
+      res = await callTool('console_steer_turn', { threadId: task.id, input: msg });
+      setComposerText('', task.id);
+      if (res?.liveBridge && state.selectedDetail?.task?.id === task.id) {
+        state.selectedDetail.liveBridge = res.liveBridge;
+      }
+      showToast(t('Steer sent to active turn'));
+      await loadThreadDetail(task.id, { silent: true });
+      return;
+    }
+    res = await callTool('send_codex_message', {
       threadId: task.id,
       message: msg,
-      mode: composerModeFor(task),
+      mode,
       allowDuplicate: state.allowDuplicate,
     });
     setComposerText('', task.id);
-    if (state.composerMode === 'readonly') state.detailSubTab = 'ops';
+    if (mode === 'readonly') state.detailSubTab = 'ops';
+    if (res?.liveBridge && state.selectedDetail?.task?.id === task.id) {
+      state.selectedDetail.liveBridge = res.liveBridge;
+    }
     const op = res?.op;
-    if (op?.status === 'failed') showToast(op.errorText || t('Send failed'), 'error');
+    if (mode === 'steer') {
+      showToast(res?.steered ? t('Steer sent to active turn') : t('Interactive live session started'));
+      scheduleAutoRefresh();
+    } else if (op?.status === 'failed') showToast(op.errorText || t('Send failed'), 'error');
     else if (op?.status === 'running') {
       showToast(t('Sent. Running in the background.'));
       pollOp(op.id, task.id);
@@ -874,6 +1143,10 @@ async function sendComposer() {
 }
 
 async function sendBack(text) {
+  if (state.demoMode) {
+    showToast(t('Sent to this chat'));
+    return;
+  }
   if (!state.capabilities?.message) return;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
@@ -946,16 +1219,19 @@ function selectedBinding() {
 }
 
 function sortPriority(a, b) {
-  const rank = (t) =>
-    t.settled || t.status.code === 'settled' || t.status.code === 'archived'
-      ? 4
-      : t.status.code === 'running'
-        ? 0
-        : t.status.code === 'blocked'
-          ? 1
-          : t.isManagedDispatch
-            ? 2
-            : 3;
+  const rank = (task) => {
+    if (task.settled || task.status.code === 'settled' || task.status.code === 'archived') return 5;
+    if (state.uiPrefs.autoSortNeedsAttention !== false) {
+      if (task.liveBridge?.pendingApprovals?.length > 0) return 0;
+      if (task.status.code === 'blocked' || task.status.code === 'limited' || task.status.code === 'failed' || task.status.code === 'timed_out') return 0;
+      if (isTaskUnread(task)) return 1;
+      if (task.status.code === 'running' || task.status.code === 'goal_active' || task.liveBridge?.activeTurnId) return 2;
+      return task.isManagedDispatch ? 3 : 4;
+    }
+    if (task.status.code === 'running') return 0;
+    if (task.status.code === 'blocked') return 1;
+    return task.isManagedDispatch ? 2 : 3;
+  };
   const d = rank(a) - rank(b);
   return d !== 0 ? d : (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
 }
@@ -973,13 +1249,25 @@ function filteredTasks() {
 
 function getCatState() {
   if (!state.uiPrefs.catLinkTaskStatus) return { mode: 'strolling', label: t('Pixel cat on a stroll. Click to play.') };
-  const running = state.stats.runningCount + state.stats.runningOpsCount;
-  const blocked = state.stats.goalBlockedCount;
-  if (running > 0) {
-    return { mode: 'working', label: t('Codex is working. Click to see tasks.') };
-  }
+  const pendingApprovalCount = state.tasks.reduce((sum, task) => sum + (task.liveBridge?.pendingApprovals?.length || 0), 0);
+  const blocked = (state.stats.goalBlockedCount || 0) + pendingApprovalCount;
   if (blocked > 0) {
-    return { mode: 'blocked', label: t('Blocked tasks ({count}). Click to view.', { count: blocked }) };
+    return { mode: 'blocked', label: t('Approval or blocker waiting ({count}). Click to handle.', { count: blocked }) };
+  }
+  const activeOps = state.selectedDetail?.ops?.filter(op => op.status === 'running') || [];
+  if (activeOps.some(op => op.opType === 'dispatch_review' || op.opType === 'adversarial_review' || op.opType === 'code_review')) {
+    return { mode: 'reviewing', label: t('Codex is reviewing changes. Click to see tasks.') };
+  }
+  const running = (state.stats.runningCount || 0) + (state.stats.runningOpsCount || 0);
+  if (running > 0) {
+    const latestMsg = state.selectedDetail?.messages?.at(-1);
+    if (latestMsg?.type === 'reasoning') {
+      return { mode: 'thinking', label: t('Codex is thinking deeply. Click to see tasks.') };
+    }
+    return { mode: 'coding', label: t('Codex is coding. Click to see tasks.') };
+  }
+  if (state.lastCelebrateUntilMs > Date.now()) {
+    return { mode: 'celebrating', label: t('Task completed! Click to inspect.') };
   }
 
   // Determine recent activity within 12 minutes -> strolling; >= 12 min idle -> zZz sleeping
@@ -1058,13 +1346,16 @@ function renderQuotaWidget() {
 function renderTaskRow(task, inHiddenDrawer = false) {
   const sel = task.id === state.selectedThreadId;
   const menuOpen = state.openMenu?.threadId === task.id && state.openMenu?.source === 'row';
+  const unread = isTaskUnread(task);
+  const pendingApproval = (task.liveBridge?.pendingApprovals?.length || 0) > 0;
   const snippet = task.latestReply || task.branch || task.projectName;
   const subMeta = [task.projectName, task.branch].filter(Boolean).join(' · ');
   return `
-    <div class="task-row ${sel ? 'selected' : ''} ${task.settled ? 'settled' : ''} ${menuOpen ? 'menu-open' : ''}" data-select-thread="${esc(task.id)}">
+    <div class="task-row ${sel ? 'selected' : ''} ${task.settled ? 'settled' : ''} ${unread ? 'unread' : ''} ${pendingApproval ? 'needs-approval' : ''} ${menuOpen ? 'menu-open' : ''}" data-select-thread="${esc(task.id)}">
       <div class="task-row-top">
-        <span class="status-dot ${dotClass(task.status.code)}"></span>
+        <span class="status-dot ${pendingApproval ? 'blocked' : dotClass(task.status.code)}"></span>
         <span class="task-row-title" title="${esc(task.title)}">${esc(task.title)}</span>
+        ${unread ? `<span class="unread-dot" title="${t('Unread')}" aria-label="${t('Unread')}"></span>` : ''}
         <span class="task-row-time">${esc(relTime(task.updatedAtMs))}</span>
       </div>
       ${subMeta ? `<div class="task-row-meta">${esc(subMeta)}</div>` : ''}
@@ -1146,10 +1437,13 @@ function renderTasksLeftRail() {
       </div>`
     : '';
 
+  const attentionCount = visible.filter(isTaskNeedsAttention).length;
+
   return `
     <aside class="left-rail">
       <div class="search-wrap">
         <input id="searchInput" class="search-input" type="text" placeholder="${t('Search tasks, projects, branches…')}" value="${esc(query)}" />
+        ${attentionCount > 0 ? `<button type="button" class="attention-jump-btn tip-trigger tip-bottom-right" id="btnNextAttention" data-tip="${t('Jump to next task needing attention (Alt+])')}">${t('Needs attention ({count})', { count: attentionCount })} ↷</button>` : ''}
       </div>
       <div class="task-list">${itemsHtml}</div>
       ${hiddenDrawerHtml}
@@ -1237,15 +1531,43 @@ function renderCollabLeftRail() {
 
 // ---------------- Right Detail Panes ----------------
 
+function mergeLiveBridgeProgress(progress, liveBridge) {
+  const liveActive = Boolean(liveBridge?.connected && liveBridge?.activeTurnId);
+  const livePlan = liveBridge?.plan?.steps?.length ? liveBridge.plan : null;
+  if (!liveActive && !livePlan) return progress;
+  const steps = livePlan
+    ? livePlan.steps.map(entry => ({
+        title: entry.step || '',
+        status: entry.status === 'completed' ? 'done'
+          : entry.status === 'inProgress' || entry.status === 'in_progress' ? 'in_progress'
+            : entry.status === 'failed' ? 'failed' : 'pending',
+      }))
+    : (progress?.steps || []);
+  const completedSteps = steps.filter(s => s.status === 'done').length;
+  const deltaLines = String(liveBridge?.lastDeltaText || '').trim().split('\n').map(l => l.trim()).filter(Boolean);
+  const liveAction = livePlan?.explanation || deltaLines[deltaLines.length - 1] || progress?.currentAction || '';
+  return {
+    ...(progress || {}),
+    statusCode: liveActive ? 'running' : (progress?.statusCode || 'idle'),
+    statusTone: liveActive ? 'info' : (progress?.statusTone || 'muted'),
+    statusLabel: liveActive ? t('Running') : (progress?.statusLabel || ''),
+    summary: livePlan?.explanation || progress?.summary || liveAction || t('Running'),
+    currentAction: liveAction.slice(0, 180),
+    steps,
+    completedSteps,
+    totalSteps: steps.length,
+  };
+}
+
 function renderProgressCard(progress, threadId) {
   const { steps, statusCode, currentAction, summary } = progress;
-  const expanded = state.progressExpandedByThread.get(threadId) ?? (window.innerWidth > 640);
   const hasSteps = steps.length > 0;
   const running = statusCode === 'running' || statusCode === 'goal_active';
+  const expanded = state.progressExpandedByThread.get(threadId) ?? (running && window.innerWidth > 640);
   const marks = { done: '✓', in_progress: '●', failed: '✕', pending: '○' };
   const labels = { done: t('Completed'), in_progress: t('In progress'), failed: t('Failed'), pending: t('Pending') };
   return `
-    <div class="progress-dock">
+    <div class="progress-dock ${running && !expanded ? 'is-sticky' : ''}">
       <section class="progress-card" aria-label="${t('Task progress')}">
         ${hasSteps ? `<button type="button" class="progress-head" id="btnToggleProgress" aria-expanded="${expanded}">` : '<div class="progress-head static">'}
           <span class="status-dot ${dotClass(statusCode)}" aria-hidden="true"></span>
@@ -1391,6 +1713,61 @@ function renderOps(detail, task) {
     .join('')}</div>`;
 }
 
+function getThreadDiffComments(threadId) {
+  return state.diffComments.get(threadId) || [];
+}
+
+function addDiffComment({ threadId, filePath, lineNo, side, lineText, text }) {
+  const clean = String(text || '').trim();
+  if (!threadId || !filePath || !clean) return;
+  const list = [...getThreadDiffComments(threadId)];
+  list.push({
+    id: `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    filePath,
+    lineNo: Number(lineNo) || null,
+    side: side || 'new',
+    lineText: String(lineText || ''),
+    text: clean,
+  });
+  state.diffComments.set(threadId, list);
+  state.activeCommentTarget = null;
+  render();
+}
+
+function removeDiffComment(threadId, commentId) {
+  const list = getThreadDiffComments(threadId).filter(item => item.id !== commentId);
+  if (list.length) state.diffComments.set(threadId, list);
+  else state.diffComments.delete(threadId);
+  render();
+}
+
+async function sendInlineCommentsToCodex(task) {
+  const comments = getThreadDiffComments(task?.id);
+  if (!task || !comments.length || state.sendingMessage) return;
+  const prompt = formatInlineReviewBundle({ taskTitle: task.title, comments });
+  state.sendingMessage = true;
+  render();
+  try {
+    const mode = task.dispatchTask ? 'dispatch_resume' : 'resume';
+    const res = await callTool('send_codex_message', {
+      threadId: task.id,
+      message: prompt,
+      mode,
+      allowDuplicate: true,
+    });
+    state.diffComments.delete(task.id);
+    state.activeCommentTarget = null;
+    showToast(t('Inline comments sent to Codex'));
+    if (res?.op?.id && res.op.status === 'running') pollOp(res.op.id, task.id);
+    await loadThreadDetail(task.id, { silent: true });
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.sendingMessage = false;
+    render();
+  }
+}
+
 function renderPatchLines(lines) {
   return lines.map(line => {
     const tone = /^(?:\+\+\+ |--- |diff --git |index |rename |similarity )/.test(line) ? 'meta'
@@ -1399,17 +1776,72 @@ function renderPatchLines(lines) {
   }).join('');
 }
 
+function renderAnnotatedHunkBody(hunkLines, filePath, threadId, comments) {
+  const entries = annotateHunkLines(hunkLines);
+  const active = state.activeCommentTarget;
+  return entries.map((entry, idx) => {
+    const lineComments = entry.lineNo != null
+      ? comments.filter(c => c.filePath === filePath && c.lineNo === entry.lineNo && c.side === entry.side)
+      : [];
+    const isDrafting = Boolean(
+      active &&
+      active.threadId === threadId &&
+      active.filePath === filePath &&
+      active.lineNo === entry.lineNo &&
+      active.side === entry.side &&
+      active.idx === idx
+    );
+    const canComment = entry.lineNo != null && entry.tone !== 'meta';
+    const commentsHtml = lineComments.map(c => `
+      <div class="diff-inline-note" data-comment-id="${esc(c.id)}">
+        <span class="diff-inline-note-text">${esc(c.text)}</span>
+        <button type="button" class="diff-inline-del" data-remove-comment="${esc(c.id)}" data-comment-thread="${esc(threadId)}" aria-label="${t('Remove comment')}">×</button>
+      </div>`).join('');
+    const editorHtml = isDrafting ? `
+      <form class="diff-comment-form" id="diffCommentForm">
+        <input type="text" id="diffCommentInput" class="diff-comment-input" placeholder="${t('Write a review note for this line…')}" autofocus required />
+        <button type="submit" class="solid-btn compact">${t('Add note')}</button>
+        <button type="button" class="text-btn" id="btnCancelDiffComment">${t('Cancel')}</button>
+      </form>` : '';
+    return `<div class="diff-row diff-row-${entry.tone}">
+      ${canComment ? `<button type="button" class="diff-comment-add" data-open-comment="${esc(filePath)}" data-line-no="${entry.lineNo}" data-line-side="${esc(entry.side)}" data-line-idx="${idx}" data-line-text="${esc(entry.raw)}" title="${t('Add inline comment')}" aria-label="${t('Add inline comment')}">+</button>` : '<span class="diff-comment-spacer"></span>'}
+      <span class="diff-lno">${entry.lineNo ?? ''}</span>
+      <span class="diff-line diff-${entry.tone}">${esc(entry.raw) || ' '}</span>
+    </div>${commentsHtml}${editorHtml}`;
+  }).join('');
+}
+
 function renderGit(git, task) {
   const diff = state.diffs.get(task.id);
+  const comments = getThreadDiffComments(task.id);
   const files = new Map();
   for (const file of git?.files || []) files.set(file.file, { ...file, path: file.file });
   for (const file of diff?.result?.files || []) files.set(file.path, { ...files.get(file.path), ...file });
   const canSend = Boolean(state.capabilities.message);
+  const isManagedWorktree = Boolean(
+    task.dispatchTask &&
+    task.dispatchTask.isolation === 'worktree' &&
+    task.dispatchTask.worktreeExists !== false &&
+    task.dispatchTask.branch?.startsWith('agy-worker/') &&
+    task.dispatchTask.status !== 'running' &&
+    !['cleaned', 'partial_cleaned'].includes(task.dispatchTask.status)
+  );
   const controls = `
     <div class="diff-tools">
       <button type="button" class="text-btn" id="btnRefreshDiff" ${diff?.loading ? 'disabled' : ''}>${t('Refresh diff')}</button>
       ${canSend ? `<button type="button" class="text-btn violet" id="btnSendReview" ${diff?.selected.size ? '' : 'disabled'}>${t('Send Review to Chat')}</button>` : ''}
-    </div>`;
+      ${isManagedWorktree ? `
+        <button type="button" class="text-btn violet" id="btnOpenMergeBranch" data-branch="${esc(task.dispatchTask.branch)}">${t('Merge branch')}</button>
+        <button type="button" class="text-btn" id="btnOpenCreatePr" data-branch="${esc(task.dispatchTask.branch)}">${t('Create PR')}</button>
+      ` : ''}
+    </div>
+    ${comments.length ? `
+      <div class="diff-comments-bar">
+        <span class="meta-pill live-bridge">${t('Comments ({count})', { count: comments.length })}</span>
+        ${canSend ? `<button type="button" class="text-btn violet" id="btnSendCommentsChat">${t('Send comments to Chat')}</button>` : ''}
+        <button type="button" class="solid-btn compact" id="btnSendCommentsCodex" ${state.sendingMessage ? 'disabled' : ''}>${t('Rework in Codex')}</button>
+        <button type="button" class="text-btn" id="btnClearComments">${t('Clear')}</button>
+      </div>` : ''}`;
   const indicator = diff?.error ? `<div class="op-err" role="alert">${esc(diff.error)}</div>`
     : diff?.loading ? `<div class="detail-empty">${t('Fetching changes…')}</div>` : '';
   const emptyText = git && !git.isGit ? t('This directory is outside a Git repository') : t('Working tree is clean');
@@ -1420,13 +1852,17 @@ function renderGit(git, task) {
     const isLazy = Boolean(file.lazy && !file.patch);
     const { header, hunks } = file.patch ? splitPatch(file.patch) : { header: [], hunks: [] };
     const isSelected = diff?.selected.has(key);
+    const fileCommentCount = comments.filter(c => c.filePath === file.path).length;
     return `<article class="diff-file">
       <div class="git-row">
         <div class="diff-file-title">
           ${canSend && file.patch ? `<input type="checkbox" id="diff-check-${encoded}" data-review-selection="${encoded}" aria-label="${t('Select file for review')} ${esc(file.path)}" ${isSelected ? 'checked' : ''}>` : ''}
-          <span><span class="git-xy">${esc(file.xy || 'M')}</span>${esc(file.path)}</span>
+          <span><span class="git-xy">${esc(file.xy || 'M')}</span>${esc(file.path)}${fileCommentCount ? ` <span class="meta-pill">${fileCommentCount}</span>` : ''}</span>
         </div>
-        ${file.absPath ? `<button class="text-btn violet" data-open-file="${esc(file.absPath)}">${t('Open')}</button>` : ''}
+        <div class="diff-file-actions">
+          ${git?.isGit !== false ? `<button type="button" class="text-btn danger" data-revert-file="${esc(file.path)}">${t('Revert')}</button>` : ''}
+          ${file.absPath ? `<button class="text-btn violet" data-open-file="${esc(file.absPath)}">${t('Open')}</button>` : ''}
+        </div>
       </div>
       ${file.patch ? `
         <details class="diff-patch" data-diff-file="${encoded}" data-diff-path="${esc(file.path)}" id="diff-file-${encoded}" ${diff?.open.has(key) ? 'open' : ''}>
@@ -1437,7 +1873,7 @@ function renderGit(git, task) {
             const hunkId = esc(hunk);
             return `<div class="diff-hunk">
               ${canSend ? `<label class="diff-pick"><input type="checkbox" id="diff-check-${hunkId}" data-review-selection="${hunkId}" ${isSelected || diff.selected.has(hunk) ? 'checked' : ''} ${isSelected ? 'disabled' : ''}> ${t('Select hunk for review')}</label>` : ''}
-              <pre class="diff-code"><span class="diff-line diff-hunk-head">${esc(lines[0])}</span>${renderPatchLines(lines.slice(1))}</pre>
+              <pre class="diff-code"><span class="diff-line diff-hunk-head">${esc(lines[0])}</span>${renderAnnotatedHunkBody(lines, file.path, task.id, comments)}</pre>
             </div>`;
           }).join('')}
         </details>` : isLazy ? `
@@ -1517,23 +1953,128 @@ function renderChildThreadsStrip(childThreads) {
   </div>`;
 }
 
+function renderPendingApprovals(liveBridge, task) {
+  const list = liveBridge?.pendingApprovals || [];
+  if (!list.length) return '';
+  return `<div class="approval-stack" aria-label="${t('Approval required')}">
+    ${list.map(item => {
+      const busyKey = `${task.id}:${item.requestId}`;
+      const busy = state.approvalBusy.has(busyKey);
+      const heading = item.kind === 'command'
+        ? t('Command approval')
+        : item.kind === 'fileChange'
+          ? t('File change approval')
+          : item.kind === 'permissions'
+            ? t('Permission request')
+            : t('Codex asks a question');
+      if (item.kind === 'userInput') {
+        const saved = state.approvalAnswers.get(busyKey) || {};
+        const questionsHtml = (item.questions || []).map(q => {
+          const val = saved[q.id] ?? (q.options?.[0]?.label || '');
+          return `<div class="approval-question">
+            <div class="approval-q-title"><strong>${esc(q.header || q.id)}</strong> · ${esc(q.question)}</div>
+            ${q.options?.length ? `<div class="approval-opts">${q.options.map(opt => `
+              <button type="button" class="approval-opt-btn ${val === opt.label ? 'active' : ''}"
+                data-approval-opt="${esc(busyKey)}" data-qid="${esc(q.id)}" data-val="${esc(opt.label)}" ${busy ? 'disabled' : ''}>
+                <span>${esc(opt.label)}</span>
+                ${opt.description ? `<small>${esc(opt.description)}</small>` : ''}
+              </button>`).join('')}</div>` : ''}
+            ${q.isOther || !q.options?.length ? `<input type="${q.isSecret ? 'password' : 'text'}" class="approval-text-input"
+              data-approval-input="${esc(busyKey)}" data-qid="${esc(q.id)}" value="${esc(val)}" placeholder="${t('Your answer…')}" ${busy ? 'disabled' : ''} />` : ''}
+          </div>`;
+        }).join('');
+        return `<section class="approval-card kind-input" role="alert" data-approval-id="${esc(item.requestId)}">
+          <div class="approval-head">
+            <span class="status-dot blocked"></span>
+            <strong>${esc(heading)}</strong>
+          </div>
+          ${questionsHtml}
+          <div class="approval-actions">
+            <button type="button" class="solid-btn compact" data-approval-submit="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Submit answer')}</button>
+          </div>
+        </section>`;
+      }
+      return `<section class="approval-card kind-${esc(item.kind)}" role="alert" data-approval-id="${esc(item.requestId)}">
+        <div class="approval-head">
+          <span class="status-dot blocked"></span>
+          <strong>${esc(heading)}</strong>
+          ${item.networkHost ? `<span class="meta-pill">${esc(item.networkHost)}</span>` : ''}
+        </div>
+        ${item.command ? `<pre class="approval-cmd">${esc(item.command)}</pre>` : ''}
+        ${item.reason ? `<p class="approval-reason">${esc(item.reason)}</p>` : ''}
+        ${item.grantRoot ? `<div class="approval-meta">${esc(item.grantRoot)}</div>` : ''}
+        ${item.permissionsSummary ? `<pre class="approval-cmd">${esc(item.permissionsSummary)}</pre>` : ''}
+        <div class="approval-actions">
+          <button type="button" class="solid-btn compact" data-approval-decision="accept" data-approval-id="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Approve')}</button>
+          <button type="button" class="outline-btn compact" data-approval-decision="acceptForSession" data-approval-id="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Allow session')}</button>
+          <button type="button" class="text-btn danger" data-approval-decision="decline" data-approval-id="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Decline')}</button>
+          ${item.kind !== 'permissions' ? `<button type="button" class="text-btn" data-approval-decision="cancel" data-approval-id="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Cancel turn')}</button>` : ''}
+        </div>
+      </section>`;
+    }).join('')}
+  </div>`;
+}
+
+function renderTelemetryStrip(telemetry) {
+  if (!telemetry) return '';
+  const pct = typeof telemetry.contextPercent === 'number' ? Math.max(0, Math.min(100, telemetry.contextPercent)) : null;
+  const ctxTone = pct == null ? '' : pct >= 88 ? 'danger' : pct >= 70 ? 'warn' : 'ok';
+  const cacheRate = typeof telemetry.lastCacheHitRate === 'number'
+    ? telemetry.lastCacheHitRate
+    : typeof telemetry.cacheHitRate === 'number' ? telemetry.cacheHitRate : null;
+  if (pct == null && cacheRate == null) return '';
+  return `<div class="telemetry-strip">
+    ${pct != null ? `
+      <div class="telemetry-ctx">
+        <span class="telemetry-label">${esc(t('Context {percent}%', { percent: Math.round(pct) }))}</span>
+        <div class="telemetry-track"><div class="telemetry-fill ${ctxTone}" style="width:${pct}%"></div></div>
+        ${telemetry.contextTokens && telemetry.contextWindow ? `<span class="telemetry-sub">${esc(fmtTokens(telemetry.contextTokens).replace(' tok', ''))}/${esc(fmtTokens(telemetry.contextWindow).replace(' tok', ''))}</span>` : ''}
+      </div>` : ''}
+    ${cacheRate != null ? `<span class="meta-pill telemetry-cache">${esc(t('Cache {percent}%', { percent: Math.round(cacheRate) }))}</span>` : ''}
+    ${telemetry.cacheDropWarning ? `<span class="meta-pill telemetry-drop">⚠ ${t('Cache drop')}</span>` : ''}
+  </div>`;
+}
+
+function renderPortsStrip(threadId) {
+  const ports = state.portsByThread.get(threadId);
+  const loading = state.portsLoading.has(threadId);
+  if (!loading && (!ports || !ports.length)) return '';
+  return `<div class="ports-strip" aria-label="${t('Listening ports')}">
+    <span class="ports-label">${loading ? t('Scanning ports…') : t('Listening ports')}</span>
+    ${(ports || []).map(p => `
+      <span class="port-chip" title="${esc(p.command)}">
+        <span>:${esc(p.port)}</span>
+        <small>PID ${esc(p.pid)}</small>
+        <button type="button" class="port-stop-btn" data-stop-port-pid="${esc(p.pid)}" data-stop-port-num="${esc(p.port)}" data-stop-port-cmd="${esc(p.command)}" data-stop-port-thread="${esc(threadId)}" aria-label="${t('Stop process')}">×</button>
+      </span>`).join('')}
+  </div>`;
+}
+
 function renderTaskDetailPane() {
   const task = selectedTask();
   if (!task) return `<main class="detail-pane"><div class="detail-empty">${t('Select a task')}</div></main>`;
   const detail = state.selectedDetail?.task?.id === task.id ? state.selectedDetail : null;
+  const liveBridge = detail?.liveBridge || task.liveBridge || null;
+  const hasLiveTurn = Boolean(liveBridge?.connected && liveBridge?.activeTurnId);
+  const telemetry = liveBridge?.tokenUsage || task.telemetry || null;
   const git = detail?.git;
   const metaParts = [
     task.projectName,
     task.branch,
     task.model,
+    task.dispatchTask?.serviceTier ? `⚡ ${task.dispatchTask.serviceTier}` : '',
     fmtTokens(task.tokensUsed),
     fmtDuration(task.durationSec),
   ].filter(Boolean);
   const mode = composerModeFor(task);
   const cleanup = renderCleanupConfirmation(task.id);
+  const approvalsHtml = renderPendingApprovals(liveBridge, task);
+  const telemetryHtml = renderTelemetryStrip(telemetry);
+  const portsHtml = renderPortsStrip(task.id);
   const modeTip = t(MODE_TIPS[mode] || MODE_TIPS.queue);
   const runningOp = detail?.ops?.find((o) => o.status === 'running') || null;
   const changesCount = git?.totalFiles || git?.files?.length || 0;
+  const portsBusy = state.portsLoading.has(task.id);
 
   return `
     <main class="detail-pane">
@@ -1542,7 +2083,7 @@ function renderTaskDetailPane() {
           <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="${t('Rename this task')}">${esc(task.title)}</div>
           <div class="doc-actions">
             ${task.dispatchTask ? renderTaskActions(task.id, task.dispatchTask.status, task.dispatchTask.isolation === 'worktree' && task.dispatchTask.worktreeExists !== false) : ''}
-            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : ''}
+            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : hasLiveTurn && task.dispatchTask?.status !== 'running' ? `<button class="text-btn danger tip-trigger tip-bottom-right" id="btnInterruptTurn" data-interrupt-turn="${esc(task.id)}" data-tip="${t('Interrupt the active live turn')}">${t('Stop')}</button>` : ''}
             <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="${t('Inspect progress and blockers in a read-only fork')}">${t('Diagnostics')}</button>
             <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="${t('Ask a custom question in a read-only fork')}">${t('Read-only')}</button>
             <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? t('Unpin') : t('Pin this task')}">${task.pinned ? '★' : '☆'}</button>
@@ -1553,12 +2094,22 @@ function renderTaskDetailPane() {
         <div class="doc-meta">
           ${task.isSubagent && task.parentThreadId ? `<button type="button" class="text-btn violet parent-back-btn" data-select-thread="${esc(task.parentThreadId)}">← ${t('Back to parent')}</button><span class="meta-sep">·</span>` : ''}
           <span class="meta-mono tip-trigger" id="btnCopyThreadId" data-tip="${t('Copy the full thread ID')}">${esc(task.shortId)}</span>
+          ${hasLiveTurn ? `<span class="meta-pill live-bridge">${t('Live control')}</span>` : ''}
           ${task.settled ? `<span class="meta-pill settled">${t('Settled')}</span>` : ''}
           ${metaParts.map((p) => `<span class="meta-sep">·</span><span>${esc(p)}</span>`).join('')}
           ${git?.hasBlackboard ? `<span class="meta-sep">·</span><button class="text-btn violet" style="padding:0 4px" data-open-file="${esc(git.blackboardPath)}">BLACKBOARD</button>` : ''}
         </div>
+        ${telemetryHtml}
+        <div class="quick-controls-bar">
+          <button type="button" class="quick-pill ${state.uiPrefs.fastMode ? 'active' : ''}" id="btnToggleFastMode" ${state.savingPrefs ? 'disabled' : ''}>⚡ ${t('Fast')}</button>
+          <button type="button" class="quick-pill" id="btnAdversarialReview">${t('Adversarial review')}</button>
+          <button type="button" class="quick-pill" id="btnRescuePlan">${t('Rescue')}</button>
+          <button type="button" class="quick-pill" id="btnScanPorts" ${portsBusy ? 'disabled' : ''}>${portsBusy ? t('Scanning ports…') : t('Ports')}</button>
+        </div>
+        ${portsHtml}
         ${renderChildThreadsStrip(detail?.childThreads)}
       </header>
+      ${approvalsHtml}
       ${cleanup}
 
       <div class="sub-nav">
@@ -1574,8 +2125,12 @@ function renderTaskDetailPane() {
         </div>` : ''}
       </div>
 
-      ${state.detailSubTab === 'history' && state.uiPrefs.progressCardEnabled && detail?.progress ? renderProgressCard(detail.progress, task.id) : ''}
       <div class="detail-scroll">
+        ${(() => {
+          const mergedProgress = mergeLiveBridgeProgress(detail?.progress || null, liveBridge);
+          return state.detailSubTab === 'history' && state.uiPrefs.progressCardEnabled && mergedProgress
+            ? renderProgressCard(mergedProgress, task.id) : '';
+        })()}
         ${state.detailSubTab === 'history' && task.dispatchTask ? renderLiveEvents(task.id, task.dispatchTask.status === 'running') : ''}
         ${state.detailSubTab === 'history' ? renderHistory(detail, task) : ''}
         ${state.detailSubTab === 'ops' ? renderOps(detail, task) : ''}
@@ -1583,13 +2138,19 @@ function renderTaskDetailPane() {
       </div>
 
       <div class="composer-zone">
-        <div class="composer-card">
-          <textarea id="composerInput" placeholder="${t('Message Codex…')}">${esc(currentComposerText(task.id))}</textarea>
+        <div class="composer-card ${mode === 'steer' ? 'mode-steer' : ''}">
+          <textarea id="composerInput" placeholder="${mode === 'steer' ? t('Steer active turn…') : t('Message Codex…')}">${esc(currentComposerText(task.id))}</textarea>
           <div class="composer-foot">
             <div class="composer-left">
+              ${hasLiveTurn ? `
+                <div class="steer-seg tip-trigger tip-top" data-tip="${t('Toggle Queue / Steer (Alt+S)')}" role="group" aria-label="${t('Send mode')}">
+                  <button type="button" class="steer-seg-btn ${mode === 'queue' ? 'active' : ''}" data-quick-mode="queue">${t('Queue')}</button>
+                  <button type="button" class="steer-seg-btn steer ${mode === 'steer' ? 'active' : ''}" data-quick-mode="steer">${t('Steer')}</button>
+                </div>` : ''}
               <span class="tip-trigger tip-top tip-wrap" data-tip="${esc(modeTip)}">
                 <select class="mode-select" id="composerMode" aria-label="${t('Send mode')}">
                   <option value="queue" ${mode === 'queue' ? 'selected' : ''}>${t('Queue')}</option>
+                  <option value="steer" ${mode === 'steer' ? 'selected' : ''}>${t('Steer')}</option>
                   <option value="resume" ${mode === 'resume' ? 'selected' : ''}>${t('Resume')}</option>
                   ${task.dispatchTask ? `<option value="dispatch_resume" ${mode === 'dispatch_resume' ? 'selected' : ''}>${t('Dispatch resume')}</option>` : ''}
                   <option value="readonly" ${mode === 'readonly' ? 'selected' : ''}>${t('Read-only question')}</option>
@@ -1730,6 +2291,127 @@ function renderCollabDetailPane() {
   `;
 }
 
+function renderOverviewWorkspace() {
+  const a = state.analytics || {
+    days: [],
+    totalTokens7d: 0,
+    avgCacheHitRate: null,
+    cacheDropCount: 0,
+    avgDurationSec: 0,
+    managedSuccessRate: null,
+    managedTotal: state.managedAgents.length,
+    topModels: [],
+  };
+  const maxDayTokens = Math.max(1, ...(a.days || []).map(d => Number(d.tokens || 0)));
+  const maxDayTasks = Math.max(1, ...(a.days || []).map(d => Number(d.tasks || 0)));
+  const maxModelCount = Math.max(1, ...(a.topModels || []).map(m => Number(m.count || 0)));
+
+  const kpis = [
+    { label: t('7-day tokens'), value: fmtTokens(a.totalTokens7d) || '0 tok', sub: t('{count} tasks', { count: (a.days || []).reduce((s, d) => s + (d.tasks || 0), 0) }) },
+    { label: t('Success rate'), value: a.managedSuccessRate != null ? `${a.managedSuccessRate}%` : '--', sub: `${a.managedTotal || 0} ${t('Subagents')}` },
+    { label: t('Avg duration'), value: a.avgDurationSec > 0 ? fmtDuration(a.avgDurationSec) : '--', sub: `${state.stats.runningCount || 0} ${t('Running')}` },
+    {
+      label: t('Avg cache hit'),
+      value: a.avgCacheHitRate != null ? `${a.avgCacheHitRate}%` : '--',
+      sub: a.cacheDropCount > 0 ? `⚠ ${t('{count} drops', { count: a.cacheDropCount })}` : '',
+      warn: a.cacheDropCount > 0,
+    },
+  ];
+
+  // Build parent -> child subagent topology from snapshot tasks & managed agents
+  const byParent = new Map();
+  const taskById = new Map(state.tasks.map(item => [item.id, item]));
+  for (const item of state.tasks) {
+    if (item.isSubagent && item.parentThreadId) {
+      const list = byParent.get(item.parentThreadId) || [];
+      list.push(item);
+      byParent.set(item.parentThreadId, list);
+    }
+  }
+  const topoRoots = [...byParent.entries()]
+    .map(([parentId, children]) => ({
+      parent: taskById.get(parentId) || { id: parentId, shortId: parentId.slice(0, 8), title: parentId.slice(0, 8), status: { code: 'idle' } },
+      children,
+    }))
+    .slice(0, 8);
+
+  const daysHtml = (a.days || []).map(d => {
+    const pct = d.tokens > 0
+      ? Math.max(8, Math.round((d.tokens / maxDayTokens) * 100))
+      : d.tasks > 0 ? Math.max(8, Math.round((d.tasks / maxDayTasks) * 50)) : 4;
+    return `<div class="trend-col" title="${esc(`${d.date}: ${d.tasks} tasks · ${fmtTokens(d.tokens) || '0 tok'}`)}">
+      <div class="trend-val">${d.tasks > 0 ? esc(d.tasks) : ''}</div>
+      <div class="trend-bar-wrap"><div class="trend-bar ${d.tokens > 0 ? 'filled' : ''}" style="height:${pct}%"></div></div>
+      <div class="trend-label">${esc(d.label)}</div>
+    </div>`;
+  }).join('');
+
+  const modelsHtml = (a.topModels || []).length
+    ? a.topModels.map(m => {
+        const pct = Math.max(8, Math.round((m.count / maxModelCount) * 100));
+        return `<div class="model-dist-row">
+          <div class="model-dist-head"><span class="meta-mono">${esc(m.model)}</span><strong>${esc(m.count)}</strong></div>
+          <div class="model-dist-track"><div class="model-dist-fill" style="width:${pct}%"></div></div>
+        </div>`;
+      }).join('')
+    : `<div class="detail-empty compact">${t('No model data yet')}</div>`;
+
+  const topoHtml = topoRoots.length
+    ? topoRoots.map(({ parent, children }) => `
+        <div class="topo-group">
+          <button type="button" class="topo-node root" data-jump-thread="${esc(parent.id)}">
+            <span class="status-dot ${dotClass(parent.status?.code)}"></span>
+            <span class="topo-title">${esc(parent.title)}</span>
+            <span class="topo-count">${children.length}</span>
+          </button>
+          <div class="topo-children">
+            ${children.map(child => `
+              <button type="button" class="topo-node child" data-jump-thread="${esc(child.id)}">
+                <span class="topo-branch-line" aria-hidden="true">└</span>
+                <span class="status-dot ${dotClass(child.status?.code)}"></span>
+                <span class="topo-title">${esc(child.title)}</span>
+                ${child.tokensUsed ? `<span class="topo-meta">${esc(fmtTokens(child.tokensUsed))}</span>` : ''}
+              </button>`).join('')}
+          </div>
+        </div>`).join('')
+    : state.managedAgents.length
+      ? `<div class="topo-group">${state.managedAgents.slice(0, 6).map(ag => `
+          <button type="button" class="topo-node child" data-jump-thread="${esc(ag.threadId || ag.taskId)}">
+            <span class="status-dot ${dotClass(ag.status)}"></span>
+            <span class="topo-title">${esc(ag.title)}</span>
+            <span class="topo-meta">${esc(ag.branch || ag.model || '')}</span>
+          </button>`).join('')}</div>`
+      : `<div class="detail-empty compact">${t('No active subagent topology yet')}</div>`;
+
+  return `
+    <main class="overview-scroll" aria-label="${t('Overview')}">
+      <div class="overview-content">
+        <div class="kpi-grid">
+          ${kpis.map(k => `
+            <article class="kpi-card ${k.warn ? 'warn' : ''}">
+              <div class="kpi-label">${esc(k.label)}</div>
+              <div class="kpi-value">${esc(k.value)}</div>
+              ${k.sub ? `<div class="kpi-sub">${esc(k.sub)}</div>` : ''}
+            </article>`).join('')}
+        </div>
+        <div class="overview-grid">
+          <section class="overview-card">
+            <h3>${t('7-day activity trend')}</h3>
+            <div class="trend-chart">${daysHtml}</div>
+          </section>
+          <section class="overview-card">
+            <h3>${t('Top models')}</h3>
+            <div class="model-dist">${modelsHtml}</div>
+          </section>
+        </div>
+        <section class="overview-card">
+          <h3>${t('Agent topology')}</h3>
+          <div class="topo-tree">${topoHtml}</div>
+        </section>
+      </div>
+    </main>`;
+}
+
 function effectiveUpdateStatus() {
   if (state.applyingUpdate) return 'updating';
   if (state.checkingUpdate) return 'checking';
@@ -1846,10 +2528,12 @@ function renderUpdateCard() {
       </div>
       ${status === 'restart_required' ? `
         <div class="update-restart-banner" id="updateRestartBanner" role="status">
-          <strong>${info.reloadTriggered ? t('Update complete — reloading plugin service') : t('Update complete — restart required')}</strong>
-          <p>${info.reloadTriggered
-            ? t('Version v{version} has been installed ({components}). A live reload has been triggered — close and reopen this panel in a moment. If it still shows the old version, toggle the plugin off and on in Plugins or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })
-            : t('Version v{version} has been installed ({components}). Closing this side panel alone only refreshes the view and does not restart the background service. To load the new version, restart codex-console in MCP Servers settings, toggle the plugin off and on in Plugins, or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })}</p>
+          <strong>${info.reloadDeferred ? t('Deferred reload — active tasks running') : info.reloadTriggered ? t('Update complete — reloading plugin service') : t('Update complete — restart required')}</strong>
+          <p>${info.reloadDeferred
+            ? t('Updated to v{version}. Active tasks are still running, so reload was deferred until they finish.', { version: esc(installedVersion) })
+            : info.reloadTriggered
+              ? t('Version v{version} has been installed ({components}). A live reload has been triggered — close and reopen this panel in a moment. If it still shows the old version, toggle the plugin off and on in Plugins or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })
+              : t('Version v{version} has been installed ({components}). Closing this side panel alone only refreshes the view and does not restart the background service. To load the new version, restart codex-console in MCP Servers settings, toggle the plugin off and on in Plugins, or restart Antigravity.', { version: esc(installedVersion), components: esc(restartComponents) })}</p>
         </div>` : ''}
       ${hasNotes ? `
         <details class="update-notes" id="updateNotesDetails" ${state.updateNotesOpen ? 'open' : ''}>
@@ -1870,9 +2554,13 @@ function renderUpdateCard() {
 }
 
 function renderSettingsWorkspace() {
-  const { uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode, locale } = state.uiPrefs;
+  const {
+    uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode, locale,
+    defaultModel, defaultEffort, fastMode, warmupMode, idleTimeoutSec, notifySound, autoSortNeedsAttention,
+  } = state.uiPrefs;
   const env = state.codexEnv;
   const modelSource = env && !env.models?.length ? t(' (default)') : '';
+  const modelOptions = (env?.models || []).map(m => typeof m === 'string' ? m : m.slug).filter(Boolean);
   const disabled = state.savingPrefs ? 'disabled' : '';
   const option = (attribute, value, label, selected) => `
     <button type="button" class="style-option" ${attribute}="${esc(value)}"
@@ -1907,6 +2595,54 @@ function renderSettingsWorkspace() {
           </dl>
           ${(state.health?.dbError || state.health?.schemaWarning) ? `<p class="settings-warn">${esc(state.health.dbError || state.health.schemaWarning)}</p>` : ''}
           <p class="settings-hint">${env && !env.models?.length ? t('Using built-in models.') : ''}${t('Model and reasoning effort are chosen based on task difficulty.')}</p>
+        </section>
+        <section class="settings-card">
+          <h2>${t('Execution defaults')}</h2>
+          <p class="settings-hint" style="margin-top:0;margin-bottom:10px">${t('Saved locally in this plugin only. Never modifies ~/.codex/config.toml.')}</p>
+          <label class="setting-toggle" for="prefDefaultModel">
+            ${t('Default model')}
+            <select id="prefDefaultModel" class="mode-select" ${disabled}>
+              <option value="" ${!defaultModel ? 'selected' : ''}>${t('Auto (recommended)')}</option>
+              ${modelOptions.map(slug => `<option value="${esc(slug)}" ${defaultModel === slug ? 'selected' : ''}>${esc(slug)}</option>`).join('')}
+              ${defaultModel && !modelOptions.includes(defaultModel) ? `<option value="${esc(defaultModel)}" selected>${esc(defaultModel)}</option>` : ''}
+            </select>
+          </label>
+          <label class="setting-toggle" for="prefDefaultEffort">
+            ${t('Default thinking effort')}
+            <select id="prefDefaultEffort" class="mode-select" ${disabled}>
+              <option value="auto" ${defaultEffort === 'auto' ? 'selected' : ''}>${t('Auto')}</option>
+              <option value="low" ${defaultEffort === 'low' ? 'selected' : ''}>${t('Low')}</option>
+              <option value="medium" ${defaultEffort === 'medium' ? 'selected' : ''}>${t('Medium')}</option>
+              <option value="high" ${defaultEffort === 'high' ? 'selected' : ''}>High</option>
+              <option value="xhigh" ${defaultEffort === 'xhigh' ? 'selected' : ''}>XHigh</option>
+              <option value="max" ${defaultEffort === 'max' ? 'selected' : ''}>${t('Max')}</option>
+            </select>
+          </label>
+          <label class="setting-toggle">
+            ${t('Fast speed tier')}
+            <input type="checkbox" role="switch" id="prefFastMode" ${fastMode ? 'checked' : ''} ${disabled}>
+          </label>
+          <label class="setting-toggle" for="prefWarmupMode">
+            ${t('Worktree warmup')}
+            <select id="prefWarmupMode" class="mode-select" ${disabled}>
+              <option value="auto" ${warmupMode === 'auto' ? 'selected' : ''}>${t('Auto (CoW / symlink)')}</option>
+              <option value="copy" ${warmupMode === 'copy' ? 'selected' : ''}>${t('Copy')}</option>
+              <option value="symlink" ${warmupMode === 'symlink' ? 'selected' : ''}>${t('Symlink')}</option>
+              <option value="off" ${warmupMode === 'off' ? 'selected' : ''}>${t('Off')}</option>
+            </select>
+          </label>
+          <label class="setting-toggle" for="prefIdleTimeoutSec">
+            ${t('Idle watchdog (seconds)')}
+            <input type="number" id="prefIdleTimeoutSec" class="mode-select num-input" min="0" max="3600" step="30" value="${esc(idleTimeoutSec ?? 180)}" ${disabled}>
+          </label>
+          <label class="setting-toggle">
+            ${t('Needs-attention sorting')}
+            <input type="checkbox" role="switch" id="prefAutoSortNeedsAttention" ${autoSortNeedsAttention !== false ? 'checked' : ''} ${disabled}>
+          </label>
+          <label class="setting-toggle">
+            ${t('Sound notifications')}
+            <input type="checkbox" role="switch" id="prefNotifySound" ${notifySound ? 'checked' : ''} ${disabled}>
+          </label>
         </section>
         <section class="settings-card">
           <h2>${t('Appearance')}</h2>
@@ -1985,13 +2721,20 @@ function renderModal() {
               <div class="field"><label for="mSpawnTaskId">Task ID</label><input id="mSpawnTaskId"></div>
               <div class="field"><label for="mSpawnChange">${t('Change binding')}</label><input id="mSpawnChange"></div>
             </div>
-            <div class="field">
-              <label for="mSpawnApproval">${t('Approval policy')}</label>
-              <select id="mSpawnApproval">
-                <option value="on-failure" selected>${t('On failure (default)')}</option>
-                <option value="on-request">${t('On request')}</option>
-                <option value="never">${t('Never')}</option>
-              </select>
+            <div class="field-grid-2">
+              <div class="field"><label for="mSpawnApproval">${t('Approval policy')}</label>
+                <select id="mSpawnApproval">
+                  <option value="on-failure" selected>${t('On failure (default)')}</option>
+                  <option value="on-request">${t('On request')}</option>
+                  <option value="never">${t('Never')}</option>
+                </select>
+              </div>
+              <div class="field"><label for="mSpawnPreset">${t('Task preset')}</label>
+                <select id="mSpawnPreset">
+                  <option value="default" selected>${t('Standard')}</option>
+                  <option value="rescue">${t('Rescue stalled task')}</option>
+                </select>
+              </div>
             </div>
           </details>
           <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitSpawn">${t('Start')}</button></div>
@@ -2024,6 +2767,54 @@ function renderModal() {
           <div class="field"><label>${t('Codex thread ID')}</label><input id="mBindThread" value="${esc(task?.id || '')}" /></div>
           <div class="field"><label>${t('Notes')}</label><textarea id="mBindNotes" rows="2"></textarea></div>
           <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnSubmitBinding">${t('Save')}</button></div>
+        </form>
+      </div>`;
+  }
+
+  if (state.modal === 'revert_confirm' && state.pendingRevert) {
+    return `
+      <div class="modal-backdrop" data-close-modal="1">
+        <form class="modal" id="revertConfirmForm" role="dialog" aria-modal="true" aria-labelledby="revertHeading">
+          <div class="modal-head"><span id="revertHeading">${t('Revert file changes?')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <p class="modal-warn-copy">${esc(t('This will discard local changes to {file} and cannot be undone.', { file: state.pendingRevert.filePath }))}</p>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn danger" id="btnConfirmRevertFile">${t('Confirm revert')}</button></div>
+        </form>
+      </div>`;
+  }
+
+  if (state.modal === 'merge_confirm' && state.pendingMerge) {
+    return `
+      <div class="modal-backdrop" data-close-modal="1">
+        <form class="modal" id="mergeConfirmForm" role="dialog" aria-modal="true" aria-labelledby="mergeHeading">
+          <div class="modal-head"><span id="mergeHeading">${t('Merge managed branch?')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <p class="modal-warn-copy">${esc(t('Merge {branch} into the main repository working branch using --no-ff. Make sure the main repository has no uncommitted changes.', { branch: state.pendingMerge.branch }))}</p>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnConfirmMergeBranch">${t('Confirm merge')}</button></div>
+        </form>
+      </div>`;
+  }
+
+  if (state.modal === 'create_pr' && state.pendingPr) {
+    return `
+      <div class="modal-backdrop" data-close-modal="1">
+        <form class="modal" id="createPrForm" role="dialog" aria-modal="true" aria-labelledby="prHeading">
+          <div class="modal-head"><span id="prHeading">${t('Create Pull Request')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <p class="modal-warn-copy">${esc(t('This will push branch {branch} to origin and open a GitHub Pull Request via gh.', { branch: state.pendingPr.branch }))}</p>
+          <div class="field"><label for="mPrTitle">${t('PR title')}</label><input id="mPrTitle" value="${esc(state.pendingPr.title || '')}" required /></div>
+          <div class="field"><label for="mPrBase">${t('Base branch (optional)')}</label><input id="mPrBase" value="${esc(state.pendingPr.base || '')}" placeholder="main" /></div>
+          <div class="field"><label for="mPrBody">${t('PR description')}</label><textarea id="mPrBody" rows="4">${esc(state.pendingPr.body || '')}</textarea></div>
+          <label class="dup-toggle" style="margin-bottom:8px"><input id="mPrDraft" type="checkbox" ${state.pendingPr.draft ? 'checked' : ''} /> ${t('Create as draft')}</label>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn" id="btnConfirmCreatePr">${t('Confirm & create PR')}</button></div>
+        </form>
+      </div>`;
+  }
+
+  if (state.modal === 'stop_port_confirm' && state.pendingStopPort) {
+    return `
+      <div class="modal-backdrop" data-close-modal="1">
+        <form class="modal" id="stopPortForm" role="dialog" aria-modal="true" aria-labelledby="stopPortHeading">
+          <div class="modal-head"><span id="stopPortHeading">${t('Stop listening port?')}</span><button type="button" class="icon-btn" aria-label="${t('Close')}" data-close-modal="1">✕</button></div>
+          <p class="modal-warn-copy">${esc(t('Stop process {pid} listening on port :{port} ({command})?', state.pendingStopPort))}</p>
+          <div class="modal-foot"><button type="button" class="text-btn" data-close-modal="1">${t('Cancel')}</button><button type="submit" class="solid-btn danger" id="btnConfirmStopPort">${t('Stop process')}</button></div>
         </form>
       </div>`;
   }
@@ -2194,6 +2985,7 @@ function patchSections(region, next) {
       node = incoming;
     } else if (incoming.outerHTML !== previous.outerHTML) {
       if (sectionalRegions.has(key)) {
+        if (previous.className !== incoming.className) previous.className = incoming.className;
         patchSections(previous, incoming);
       } else if (key === 'composerInput' || key === 'searchInput') {
         previous.placeholder = incoming.placeholder;
@@ -2275,7 +3067,10 @@ function render() {
 
   document.documentElement.lang = state.uiPrefs.locale;
   document.documentElement.dataset.uiStyle = state.uiPrefs.uiStyle;
-  root.querySelector('.app-shell').dataset.uiStyle = state.uiPrefs.uiStyle;
+  const layoutMode = (window.innerWidth || 0) >= 860 ? 'wide' : 'narrow';
+  const appShell = root.querySelector('.app-shell');
+  appShell.dataset.uiStyle = state.uiPrefs.uiStyle;
+  appShell.dataset.layout = layoutMode;
 
   const updStatus = effectiveUpdateStatus();
   const settingsDot = updStatus === 'restart_required' ? 'restart' : updStatus === 'update_available' ? 'available' : null;
@@ -2286,6 +3081,7 @@ function render() {
       : '';
   const tabs = [
     ['tasks', t('Tasks'), state.stats.visibleThreads, null, ''],
+    ['overview', t('Overview'), null, null, ''],
     ['subagents', t('Subagents'), state.stats.managedCount, null, ''],
     ['collab', t('Collaboration'), state.stats.collabCount, null, ''],
     ['settings', t('Settings'), null, settingsDot, settingsTip],
@@ -2299,6 +3095,7 @@ function render() {
   `).join(''));
   updateCat();
   const toolsChanged = setRegionHtml(root.querySelector('.topbar-tools'), `
+    ${state.demoMode ? `<span class="demo-pill">${t('Demo mode')}</span>` : ''}
     ${renderQuotaWidget()}
     <button class="icon-btn tip-trigger tip-bottom-right" id="btnRefresh" aria-label="${t('Refresh')}" data-tip="${t('Refresh tasks and quota')}">${state.loadingSnapshot ? '·' : '↻'}</button>
     <button class="icon-btn accent tip-trigger tip-bottom-right" id="btnOpenSpawn" aria-label="${t('New Codex subagent')}" data-tip="${t('New Codex subagent')}">+</button>`);
@@ -2310,6 +3107,7 @@ function render() {
 
   let workspaceHtml;
   if (state.activeTab === 'settings') workspaceHtml = renderSettingsWorkspace();
+  else if (state.activeTab === 'overview') workspaceHtml = renderOverviewWorkspace();
   else if (state.activeTab === 'collab') workspaceHtml = renderCollabLeftRail() + renderCollabDetailPane();
   else if (state.activeTab === 'subagents') workspaceHtml = renderSubagentsLeftRail() + renderSubagentDetailPane();
   else workspaceHtml = renderTasksLeftRail() + renderTaskDetailPane();
@@ -2366,6 +3164,9 @@ function bindEvents() {
   document.querySelectorAll('[data-stop-op]').forEach((el) =>
     listen(el, 'click', () => stopRunningOp(el.dataset.stopOp))
   );
+  document.querySelectorAll('[data-interrupt-turn]').forEach((el) =>
+    listen(el, 'click', () => interruptLiveTurn(el.dataset.interruptTurn))
+  );
   document.querySelectorAll('[data-style-option]').forEach((el) =>
     listen(el, 'click', () => saveUiPrefs({ uiStyle: el.dataset.styleOption }))
   );
@@ -2383,6 +3184,17 @@ function bindEvents() {
   );
   listen(document.getElementById('btnResetPrefs'), 'click', () => saveUiPrefs({}, true));
   listen(document.getElementById('uiLocale'), 'change', event => saveUiPrefs({ locale: event.target.value }));
+  listen(document.getElementById('prefDefaultModel'), 'change', e => saveUiPrefs({ defaultModel: e.target.value }));
+  listen(document.getElementById('prefDefaultEffort'), 'change', e => saveUiPrefs({ defaultEffort: e.target.value }));
+  listen(document.getElementById('prefFastMode'), 'change', e => saveUiPrefs({ fastMode: e.target.checked }));
+  listen(document.getElementById('prefWarmupMode'), 'change', e => saveUiPrefs({ warmupMode: e.target.value }));
+  listen(document.getElementById('prefIdleTimeoutSec'), 'change', e => {
+    const val = Math.max(0, Math.min(3600, Math.round(Number(e.target.value) || 0)));
+    saveUiPrefs({ idleTimeoutSec: val });
+  });
+  listen(document.getElementById('prefAutoSortNeedsAttention'), 'change', e => saveUiPrefs({ autoSortNeedsAttention: e.target.checked }));
+  listen(document.getElementById('prefNotifySound'), 'change', e => saveUiPrefs({ notifySound: e.target.checked }));
+  listen(document.getElementById('btnNextAttention'), 'click', jumpToNextAttention);
   listen(document.getElementById('btnExportDiagnostics'), 'click', exportDiagnostics);
   listen(document.getElementById('btnRefreshDiff'), 'click', () => loadDiff(state.selectedThreadId, { force: true }));
   listen(document.getElementById('btnSendReview'), 'click', () => {
@@ -2390,6 +3202,79 @@ function bindEvents() {
     const diff = state.diffs.get(task?.id);
     const patch = selectedPatch(diff?.result?.files || [], diff?.selected || new Set());
     if (patch) sendBack(t('Review selections for {task}', { task: task.title }) + '\n\n' + patch);
+  });
+  listen(document.getElementById('btnSendCommentsChat'), 'click', () => {
+    const task = selectedTask();
+    const comments = getThreadDiffComments(task?.id);
+    if (!task || !comments.length) return;
+    sendBack(formatInlineReviewBundle({ taskTitle: task.title, comments }));
+  });
+  listen(document.getElementById('btnSendCommentsCodex'), 'click', () => {
+    const task = selectedTask();
+    if (task) sendInlineCommentsToCodex(task);
+  });
+  listen(document.getElementById('btnClearComments'), 'click', () => {
+    if (state.selectedThreadId) {
+      state.diffComments.delete(state.selectedThreadId);
+      state.activeCommentTarget = null;
+      render();
+    }
+  });
+  document.querySelectorAll('[data-open-comment]').forEach(el =>
+    listen(el, 'click', (e) => {
+      e.stopPropagation();
+      state.activeCommentTarget = {
+        threadId: state.selectedThreadId,
+        filePath: el.dataset.openComment,
+        lineNo: Number(el.dataset.lineNo) || null,
+        side: el.dataset.lineSide || 'new',
+        idx: Number(el.dataset.lineIdx),
+        lineText: el.dataset.lineText || '',
+      };
+      render();
+      document.getElementById('diffCommentInput')?.focus();
+    })
+  );
+  listen(document.getElementById('diffCommentForm'), 'submit', (e) => {
+    e.preventDefault();
+    const target = state.activeCommentTarget;
+    const text = document.getElementById('diffCommentInput')?.value?.trim();
+    if (target && text) addDiffComment({ ...target, text });
+  });
+  listen(document.getElementById('btnCancelDiffComment'), 'click', () => {
+    state.activeCommentTarget = null;
+    render();
+  });
+  document.querySelectorAll('[data-remove-comment]').forEach(el =>
+    listen(el, 'click', () => removeDiffComment(el.dataset.commentThread, el.dataset.removeComment))
+  );
+  document.querySelectorAll('[data-revert-file]').forEach(el =>
+    listen(el, 'click', () => {
+      if (!state.selectedThreadId) return;
+      state.pendingRevert = { threadId: state.selectedThreadId, filePath: el.dataset.revertFile };
+      state.modal = 'revert_confirm';
+      render();
+    })
+  );
+  listen(document.getElementById('btnOpenMergeBranch'), 'click', (e) => {
+    if (!state.selectedThreadId) return;
+    state.pendingMerge = { threadId: state.selectedThreadId, branch: e.currentTarget.dataset.branch || '' };
+    state.modal = 'merge_confirm';
+    render();
+  });
+  listen(document.getElementById('btnOpenCreatePr'), 'click', (e) => {
+    const task = selectedTask();
+    if (!task) return;
+    state.pendingPr = {
+      threadId: task.id,
+      branch: e.currentTarget.dataset.branch || task.dispatchTask?.branch || '',
+      title: task.title || '',
+      body: task.latestReply || '',
+      base: '',
+      draft: false,
+    };
+    state.modal = 'create_pr';
+    render();
   });
   document.querySelectorAll('[data-review-selection]').forEach(el =>
     listen(el, 'change', () => {
@@ -2634,6 +3519,26 @@ function bindEvents() {
   const doDiag = () => task && triggerReadonly(task.id, '', 'diagnose_blocker');
   listen(document.getElementById('btnDiagnoseBlocker'), 'click', doDiag);
   listen(document.getElementById('btnEmptyDiagnose'), 'click', doDiag);
+  listen(document.getElementById('btnToggleFastMode'), 'click', async () => {
+    const next = !state.uiPrefs.fastMode;
+    await saveUiPrefs({ fastMode: next });
+    showToast(next ? t('Fast mode on') : t('Fast mode off'));
+  });
+  listen(document.getElementById('btnAdversarialReview'), 'click', () => task && triggerAdversarialReview(task));
+  listen(document.getElementById('btnRescuePlan'), 'click', () => task && triggerRescuePlan(task));
+  listen(document.getElementById('btnScanPorts'), 'click', () => task && scanWorkspacePorts(task.id));
+  document.querySelectorAll('[data-stop-port-pid]').forEach(el =>
+    listen(el, 'click', () => {
+      state.pendingStopPort = {
+        threadId: el.dataset.stopPortThread,
+        pid: Number(el.dataset.stopPortPid),
+        port: Number(el.dataset.stopPortNum),
+        command: el.dataset.stopPortCmd || 'process',
+      };
+      state.modal = 'stop_port_confirm';
+      render();
+    })
+  );
 
   const inp = document.getElementById('composerInput');
   listen(inp, 'input', (e) => {
@@ -2643,8 +3548,54 @@ function bindEvents() {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       sendComposer();
+    } else if (e.altKey && (e.key === 's' || e.key === 'S')) {
+      e.preventDefault();
+      state.composerMode = state.composerMode === 'steer' ? 'queue' : 'steer';
+      render();
     }
   });
+  document.querySelectorAll('[data-quick-mode]').forEach(el =>
+    listen(el, 'click', () => {
+      state.composerMode = el.dataset.quickMode;
+      render();
+    })
+  );
+  document.querySelectorAll('[data-approval-decision]').forEach(el =>
+    listen(el, 'click', () => {
+      respondToApproval(el.dataset.approvalThread, el.dataset.approvalId, { decision: el.dataset.approvalDecision });
+    })
+  );
+  document.querySelectorAll('[data-approval-opt]').forEach(el =>
+    listen(el, 'click', () => {
+      const key = el.dataset.approvalOpt;
+      const cur = state.approvalAnswers.get(key) || {};
+      cur[el.dataset.qid] = el.dataset.val;
+      state.approvalAnswers.set(key, cur);
+      render();
+    })
+  );
+  document.querySelectorAll('[data-approval-input]').forEach(el =>
+    listen(el, 'input', () => {
+      const key = el.dataset.approvalInput;
+      const cur = state.approvalAnswers.get(key) || {};
+      cur[el.dataset.qid] = el.value;
+      state.approvalAnswers.set(key, cur);
+    })
+  );
+  document.querySelectorAll('[data-approval-submit]').forEach(el =>
+    listen(el, 'click', () => {
+      const threadId = el.dataset.approvalThread;
+      const requestId = el.dataset.approvalSubmit;
+      const key = `${threadId}:${requestId}`;
+      const liveBridge = state.selectedDetail?.liveBridge || selectedTask()?.liveBridge;
+      const req = liveBridge?.pendingApprovals?.find(item => item.requestId === requestId);
+      const saved = { ...(state.approvalAnswers.get(key) || {}) };
+      for (const q of req?.questions || []) {
+        if (saved[q.id] === undefined && q.options?.[0]?.label) saved[q.id] = q.options[0].label;
+      }
+      respondToApproval(threadId, requestId, { answers: saved });
+    })
+  );
   listen(document.getElementById('composerMode'), 'change', (e) => {
     state.composerMode = e.target.value;
     render(); // refresh dynamic hover tooltip for the newly chosen mode
@@ -2690,6 +3641,10 @@ function closeModal() {
   modalListeners?.abort();
   modalListeners = null;
   if (state.modal === 'diagnostics') state.diagnostics = null;
+  state.pendingRevert = null;
+  state.pendingMerge = null;
+  state.pendingPr = null;
+  state.pendingStopPort = null;
   state.renameThreadId = null;
   state.modal = null;
   render();
@@ -2738,6 +3693,7 @@ function bindModalEvents() {
         difficulty: document.getElementById('mSpawnDiff')?.value,
         isolation: document.getElementById('mSpawnIso')?.value,
         approvalPolicy: document.getElementById('mSpawnApproval')?.value || 'on-failure',
+        preset: document.getElementById('mSpawnPreset')?.value || 'default',
         taskId: document.getElementById('mSpawnTaskId')?.value?.trim() || undefined,
         changeKey: document.getElementById('mSpawnChange')?.value?.trim() || undefined,
       });
@@ -2803,6 +3759,85 @@ function bindModalEvents() {
     }
   }, { signal });
 
+  document.getElementById('revertConfirmForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = state.pendingRevert;
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (!target || submit?.disabled) return;
+    if (submit) submit.disabled = true;
+    try {
+      await callTool('console_revert_file', { threadId: target.threadId, filePath: target.filePath, confirmRevert: true });
+      closeModal();
+      showToast(t('File reverted'));
+      await loadDiff(target.threadId, { force: true });
+      await loadThreadDetail(target.threadId, { silent: true });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
+
+  document.getElementById('mergeConfirmForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = state.pendingMerge;
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (!target || submit?.disabled) return;
+    if (submit) submit.disabled = true;
+    try {
+      const res = await callTool('console_merge_branch', { threadId: target.threadId, confirmMerge: true });
+      closeModal();
+      showToast(res?.targetBranch ? `${t('Branch merged')} (${res.targetBranch})` : t('Branch merged'));
+      await refreshSnapshot({ silent: true });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
+
+  document.getElementById('createPrForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = state.pendingPr;
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (!target || submit?.disabled) return;
+    if (submit) submit.disabled = true;
+    try {
+      const res = await callTool('console_create_pr', {
+        threadId: target.threadId,
+        confirmPushPr: true,
+        title: document.getElementById('mPrTitle')?.value?.trim() || undefined,
+        base: document.getElementById('mPrBase')?.value?.trim() || undefined,
+        body: document.getElementById('mPrBody')?.value?.trim() || undefined,
+        draft: Boolean(document.getElementById('mPrDraft')?.checked),
+      });
+      closeModal();
+      showToast(res?.url ? `${t('Pull Request created')}: ${res.url}` : t('Pull Request created'));
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
+
+  document.getElementById('stopPortForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = state.pendingStopPort;
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (!target || submit?.disabled) return;
+    if (submit) submit.disabled = true;
+    try {
+      await callTool('console_stop_port', { threadId: target.threadId, pid: target.pid, confirmStop: true });
+      closeModal();
+      showToast(t('Port process stopped'));
+      await scanWorkspacePorts(target.threadId, { silent: true });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }, { signal });
+
   document.getElementById('renameForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
     const targetId = state.renameThreadId || task?.id;
@@ -2841,11 +3876,15 @@ function requestVisibleData() {
 function scheduleAutoRefresh() {
   if (state.disposed) return;
   const active = selectedTask();
+  const bridgeActive =
+    Boolean(active?.liveBridge?.connected && (active.liveBridge.activeTurnId || active.liveBridge.pendingApprovals?.length)) ||
+    Boolean(state.selectedDetail?.liveBridge?.connected && (state.selectedDetail.liveBridge.activeTurnId || state.selectedDetail.liveBridge.pendingApprovals?.length)) ||
+    state.tasks.some(t => t.liveBridge?.connected && (t.liveBridge.activeTurnId || t.liveBridge.pendingApprovals?.length));
   const hot =
     state.stats.runningCount > 0 ||
     state.stats.runningOpsCount > 0 ||
     active?.status?.code === 'running';
-  const ms = hot ? 4_000 : 12_000;
+  const ms = bridgeActive ? 2_500 : hot ? 4_000 : 12_000;
   if (state.autoRefreshTimer && state.lastPollMs === ms) return;
   if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
   state.lastPollMs = ms;
@@ -2856,8 +3895,18 @@ function scheduleAutoRefresh() {
 
 app.ontoolinput = () => {};
 
+const globalKeyHandler = (e) => {
+  if (state.disposed) return;
+  if ((e.altKey && e.key === ']') || (e.ctrlKey && e.shiftKey && e.key === '}')) {
+    e.preventDefault();
+    jumpToNextAttention();
+  }
+};
+
 app.onteardown = () => {
   state.disposed = true;
+  document.removeEventListener('keydown', globalKeyHandler);
+  window.removeEventListener('resize', render);
   clearInterval(state.autoRefreshTimer);
   clearInterval(state.liveRefreshTimer);
   clearTimeout(state.catReactionTimer);
@@ -2894,9 +3943,44 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
+  const params = new URLSearchParams(window.location?.search || '');
+  if (params.get('demo') === '1') {
+    const theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+    const lang = normalizeLocale(params.get('lang') || 'en');
+    const tab = params.get('tab');
+    const subtab = params.get('subtab');
+    state.demoMode = true;
+    state.capabilities = { message: {}, downloadFile: {}, openLinks: {} };
+    demoBackend = createDemoBackend({ initialLocale: lang });
+    for (const [tid, list] of Object.entries(demoBackend.initialPorts || {})) {
+      state.portsByThread.set(tid, list);
+    }
+    for (const [tid, list] of Object.entries(demoBackend.initialComments || {})) {
+      state.diffComments.set(tid, list);
+    }
+    if (tab && ['tasks', 'overview', 'subagents', 'collab', 'settings'].includes(tab)) {
+      state.activeTab = tab;
+    }
+    if (subtab && ['history', 'ops', 'git'].includes(subtab)) {
+      state.detailSubTab = subtab;
+    }
+    document.documentElement.setAttribute('data-theme', theme);
+    window.matchMedia('(max-width: 640px)').addEventListener('change', render);
+    window.addEventListener('resize', render);
+    document.addEventListener('keydown', globalKeyHandler);
+    render();
+    await refreshSnapshot();
+    if (state.detailSubTab === 'git' && state.selectedThreadId) {
+      await loadDiff(state.selectedThreadId);
+    }
+    return;
+  }
+
   await app.connect();
   if (state.disposed) return;
   window.matchMedia('(max-width: 640px)').addEventListener('change', render);
+  window.addEventListener('resize', render);
+  document.addEventListener('keydown', globalKeyHandler);
   state.capabilities = app.getHostCapabilities() || {};
   const ctx = app.getHostContext();
   if (ctx?.theme) {

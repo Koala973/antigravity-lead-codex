@@ -92,7 +92,7 @@ function testWorkflowsAndCommunityFiles() {
 function testVersionConsistencyChecker() {
   const baseline = checkVersions({ root: ROOT });
   assert.equal(baseline.ok, true, `checkVersions failed: ${baseline.errors.join('; ')}`);
-  assert.equal(baseline.version, '2.0.1');
+  assert.equal(baseline.version, '2.1.0');
   const currentVersion = baseline.version;
 
   const tagOk = checkVersions({ root: ROOT, tag: `v${currentVersion}` });
@@ -211,7 +211,39 @@ function testPrivacyAndSecretScanner() {
   }
 }
 
+function testLogoConsistencyGuard() {
+  const canonicalPath = path.join(ROOT, 'img', 'logo.svg');
+  const consoleLogoPath = path.join(ROOT, 'plugins', 'codex-console', 'assets', 'logo.svg');
+  const routerLogoPath = path.join(ROOT, 'plugins', 'codex-auto-router', 'assets', 'logo.svg');
+
+  const canonical = fs.readFileSync(canonicalPath, 'utf8');
+  assert.ok(canonical.includes('shape-rendering="crispEdges"'), 'img/logo.svg must use crisp pixel-art rendering');
+  assert.equal(
+    fs.readFileSync(consoleLogoPath, 'utf8'),
+    canonical,
+    'plugins/codex-console/assets/logo.svg drifted from img/logo.svg — sync both files'
+  );
+  assert.equal(
+    fs.readFileSync(routerLogoPath, 'utf8'),
+    canonical,
+    'plugins/codex-auto-router/assets/logo.svg drifted from img/logo.svg — sync both files'
+  );
+
+  for (const rel of ['plugins/codex-console/plugin.json', 'plugins/codex-auto-router/plugin.json']) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    assert.equal(manifest.logo, 'assets/logo.svg', `${rel} must declare "logo": "assets/logo.svg"`);
+  }
+
+  const distHtml = fs.readFileSync(path.join(ROOT, 'plugins', 'codex-console', 'dist', 'app.html'), 'utf8');
+  const expectedDataUri = `data:image/svg+xml;base64,${Buffer.from(canonical, 'utf8').toString('base64')}`;
+  assert.ok(
+    distHtml.includes(expectedDataUri),
+    'plugins/codex-console/dist/app.html favicon is out of sync with assets/logo.svg — run npm run build:ui'
+  );
+}
+
 testWorkflowsAndCommunityFiles();
 testVersionConsistencyChecker();
 testPrivacyAndSecretScanner();
-console.log('[PASS] Wave 1 workflow, community files, single-version, and privacy/secret guards passed.');
+testLogoConsistencyGuard();
+console.log('[PASS] Wave 1 workflow, community files, single-version, logo sync, and privacy/secret guards passed.');

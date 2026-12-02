@@ -92,10 +92,10 @@ jobs:
       - name: Run MCP Server & Console Tests
         run: node --no-warnings tests/test-mcp-console.mjs
 
-      - name: Run Wave 3 acceptance tests
+      - name: Run Wave 3 & Wave 4 acceptance tests
         shell: bash
         run: |
-          for suite in tests/test-wave3-*.mjs; do node --no-warnings "$suite"; done
+          for suite in tests/test-wave3-*.mjs tests/test-wave4-*.mjs; do node --no-warnings "$suite"; done
 
       - name: Run Dispatcher & Hook Unit Tests
         run: python -m unittest discover -s tests -p "test_*.py" -v

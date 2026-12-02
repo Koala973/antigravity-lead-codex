@@ -26,8 +26,9 @@ test('managed action schemas serialize with the MCP SDK', () => {
     store: {}, runner: {}, consoleDb: {}, guarded: handler => handler, ok: () => {}, meta: {},
   });
   assert.deepEqual([...tools.keys()].sort(), [
-    'console_clean_worktree', 'console_diagnostics', 'console_diff',
-    'console_events', 'console_review', 'console_stop',
+    'console_clean_worktree', 'console_create_pr', 'console_diagnostics', 'console_diff',
+    'console_events', 'console_list_ports', 'console_merge_branch', 'console_revert_file',
+    'console_review', 'console_stop', 'console_stop_port',
   ]);
   for (const [name, tool] of tools) {
     const schema = toJsonSchemaCompat(tool.inputSchema, { strictUnions: true, pipeStrategy: 'input' });

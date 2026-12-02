@@ -1,4 +1,13 @@
-import { DIAGNOSE_BLOCKER_PROMPT, msg, consoleError, localeMessage, withLocale, currentLocale } from '../shared/server-messages.mjs';
+import {
+  ADVERSARIAL_REVIEW_PROMPT,
+  DIAGNOSE_BLOCKER_PROMPT,
+  RESCUE_PLAN_PROMPT,
+  msg,
+  consoleError,
+  localeMessage,
+  withLocale,
+  currentLocale,
+} from '../shared/server-messages.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -10,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { ConsoleDB, redactSensitiveText } from './console-db.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { CodexRunner, buildExecEnv } from './runner.mjs';
+import { CodexAppServerBridge } from './app-server-bridge.mjs';
 import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
 import { QuotaTracker, localizeQuota } from './quota.mjs';
 import { PluginUpdater } from './updater.mjs';
@@ -42,6 +52,11 @@ const { dataDir } = parseArgs(process.argv.slice(2));
 const consoleDb = new ConsoleDB(dataDir);
 const store = new CodexStore(consoleDb);
 const runner = new CodexRunner(consoleDb);
+const appBridge = new CodexAppServerBridge({
+  getCodexBin: () => runner.codexBin,
+  consoleDb,
+  clientVersion: PLUGIN_VERSION,
+});
 const quotaTracker = new QuotaTracker({
   codexBin: runner.codexBin,
   env: buildExecEnv(),
@@ -51,6 +66,7 @@ const updater = new PluginUpdater({
   pluginRoot: PLUGIN_ROOT,
   currentVersion: PLUGIN_VERSION,
   consoleDb,
+  getActiveOpsCount: () => runner.activeOps.size + appBridge.getActiveCount(),
 });
 
 const APP_URI = 'ui://codex-console/app.html';
@@ -131,7 +147,7 @@ const server = new McpServer({
   version: PLUGIN_VERSION,
 }, { capabilities: { logging: {} } });
 const cuHost = registerCuHost(server, { dataDir });
-registerConsoleActions(server, { store, runner, consoleDb, guarded, ok, meta: APP_ONLY_META });
+registerConsoleActions(server, { store, runner, consoleDb, appBridge, guarded, ok, meta: APP_ONLY_META });
 
 // UI Resource
 server.registerResource(
@@ -163,7 +179,7 @@ server.registerTool(
     description:
       "Open the Antigravity and Codex console to inspect tasks and subagents, diagnose blockers, or send messages.",
     inputSchema: {
-      tab: z.enum(['tasks', 'subagents', 'collab', 'settings']).optional().describe("Initially active tab"),
+      tab: z.enum(['tasks', 'overview', 'subagents', 'collab', 'settings']).optional().describe("Initially active tab"),
       threadId: z.string().optional().describe("Codex session to focus"),
       query: z.string().optional().describe("Initial search query"),
     },
@@ -256,43 +272,67 @@ server.registerTool(
       return fail(consoleError('session_not_found', "Codex session {0} was not found.", threadId));
     }
     const git = await runner.inspectGit(detail.task.cwd);
+    const liveBridge = appBridge.getThreadBridgeState(detail.task.id);
     const summary =
       msg("Session {0} ({1})\n", detail.task.title, detail.task.shortId) +
       msg("Status: {0} | Project: {1} | Directory: {2}\n", detail.task.status.label, detail.task.projectName, detail.task.cwd) +
       msg("Branch: {0} | Model: {1} | Tokens: {2}\n", detail.task.branch || '-', detail.task.model || '-', detail.task.tokensUsed) +
       msg("Recent messages: {0} | Operations: {1} | Bindings: {2}", detail.messages.length, detail.ops.length, detail.bindings.length);
-    return ok(summary, { ...detail, git });
+    return ok(summary, { ...detail, git, liveBridge });
   })
 );
 
-// 4. Model + App: read-only ask / diagnose blocker
+// 4. Model + App: read-only ask / diagnose blocker / adversarial review / rescue plan
 server.registerTool(
   'ask_codex_readonly',
   {
     title: "Ask a read-only question or diagnose a blocker",
     description:
-      "Ask in a temporary read-only Codex session or diagnose the current goal.",
+      "Ask in a temporary read-only Codex session, run an adversarial review, build a rescue plan, or diagnose the current goal.",
     inputSchema: {
       threadId: z.string().min(4).describe("Target Codex session UUID"),
       prompt: z.string().optional().describe("Custom question (omit to diagnose the current blocker)"),
-      preset: z.enum(['diagnose_blocker', 'custom']).optional().describe("Choose diagnose_blocker for a blocker diagnosis"),
+      preset: z.enum(['diagnose_blocker', 'adversarial_review', 'rescue_plan', 'custom']).optional().describe("Preset read-only prompt mode"),
+      model: z.string().min(1).max(160).optional().describe("Optional model ID override"),
+      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
+      idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
     },
     _meta: BOTH_META,
   },
-  guarded(async ({ threadId, prompt, preset }) => {
+  guarded(async ({ threadId, prompt, preset, model, effort, serviceTier, idleTimeoutSec }) => {
     const match = resolveTask(threadId);
     ensureSession(match);
 
-    const isDiagnose = preset === 'diagnose_blocker' || !prompt?.trim();
+    let effectivePrompt = prompt?.trim() || '';
+    let opType = 'readonly_ask';
+    let label = msg("question");
+    if (preset === 'adversarial_review') {
+      effectivePrompt = effectivePrompt ? `${msg(ADVERSARIAL_REVIEW_PROMPT)}\n\n${effectivePrompt}` : msg(ADVERSARIAL_REVIEW_PROMPT);
+      opType = 'adversarial_review';
+      label = msg("adversarial review");
+    } else if (preset === 'rescue_plan') {
+      effectivePrompt = effectivePrompt ? `${msg(RESCUE_PLAN_PROMPT)}\n\n${effectivePrompt}` : msg(RESCUE_PLAN_PROMPT);
+      opType = 'rescue_plan';
+      label = msg("rescue plan");
+    } else if (preset === 'diagnose_blocker' || !effectivePrompt) {
+      effectivePrompt = msg(DIAGNOSE_BLOCKER_PROMPT);
+      opType = 'diagnose_blocker';
+      label = msg("diagnosis");
+    }
     const op = runner.startReadonlyAsk({
       threadId: match.id,
-      prompt: isDiagnose ? msg(DIAGNOSE_BLOCKER_PROMPT) : prompt,
+      prompt: effectivePrompt,
       cwd: match.cwd,
-      opType: isDiagnose ? 'diagnose_blocker' : 'readonly_ask',
+      opType,
+      model,
+      effort,
+      serviceTier,
+      idleTimeoutSec,
     });
 
     return ok(
-      msg("Started read-only {0} for {1} [{2}]. Check console_get_op for operation {3}.", isDiagnose ? msg("diagnosis") : msg("question"), match.title, match.shortId, op.id),
+      msg("Started read-only {0} for {1} [{2}]. Check console_get_op for operation {3}.", label, match.title, match.shortId, op.id),
       { op }
     );
   })
@@ -307,18 +347,50 @@ server.registerTool(
     inputSchema: {
       threadId: z.string().min(4).describe("Target Codex session UUID"),
       message: z.string().min(1).describe("Message or instructions to send"),
-      mode: z.enum(['queue', 'resume', 'dispatch_resume', 'readonly']).optional().describe("Delivery mode (default queue)"),
+      mode: z.enum(['queue', 'steer', 'resume', 'dispatch_resume', 'readonly']).optional().describe("Delivery mode (default queue; steer directs an active interactive turn)"),
       allowDuplicate: z.boolean().optional().describe("Allow duplicate delivery within 60 seconds"),
       network: z.boolean().optional().describe("Enable networking for dispatch_resume (requires networkApproved)"),
       networkApproved: z.boolean().optional().describe("Explicit approval for network access"),
+      model: z.string().min(1).max(160).optional().describe("Optional model ID override"),
+      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
+      idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
     },
     _meta: BOTH_META,
   },
-  guarded(async ({ threadId, message, mode = 'queue', allowDuplicate = false, network = false, networkApproved = false }) => {
+  guarded(async ({
+    threadId,
+    message,
+    mode = 'queue',
+    allowDuplicate = false,
+    network = false,
+    networkApproved = false,
+    model = '',
+    effort = '',
+    serviceTier = '',
+    idleTimeoutSec = null,
+  }) => {
     const match = resolveTask(threadId);
     ensureSession(match);
     if (mode !== 'readonly' && consoleDb.getThreadPref(match.id)?.settled) {
       consoleDb.setThreadPref(match.id, { settled: false });
+    }
+
+    if (mode === 'steer') {
+      const active = appBridge.getThreadBridgeState(match.id);
+      if (active?.connected && active?.activeTurnId) {
+        const res = await appBridge.steerActiveTurn({ threadId: match.id, input: message });
+        return ok(msg("Sent steer instruction to active turn."), res);
+      }
+      const res = await appBridge.startOrResumeInteractiveTurn({
+        threadId: match.id,
+        cwd: match.cwd,
+        prompt: message,
+        model,
+        effort,
+        serviceTier,
+      });
+      return ok(msg("Started interactive turn for {0}.", match.shortId), res);
     }
 
     const op = await runner.sendMessage({
@@ -330,6 +402,10 @@ server.registerTool(
       taskId: match.dispatchTask?.taskId || null,
       network,
       networkApproved,
+      model,
+      effort,
+      serviceTier,
+      idleTimeoutSec,
     });
     return ok(
       msg("Message submitted ({0}, {1}, operation {2}).", mode, op.status, op.id) + (op.errorText ? "\n" + op.errorText : ""),
@@ -347,7 +423,13 @@ server.registerTool(
     inputSchema: {
       cwd: z.string().min(1).describe("Absolute repository or working directory path"),
       prompt: z.string().min(1).describe("Instructions for the Codex subagent"),
-      model: z.string().min(1).optional().describe("Optional model ID (selected automatically by default)"),
+      model: z.string().min(1).max(160).optional().describe("Optional model ID (selected automatically by default)"),
+      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override (fast/priority for high speed)"),
+      warmupMode: z.enum(['auto', 'copy', 'symlink', 'off']).optional().describe("Worktree dependency warmup mode (default auto)"),
+      warmupPaths: z.union([z.string().max(1000), z.array(z.string().max(240)).max(32)]).optional().describe("Optional custom relative paths to warm into isolated worktrees"),
+      idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Idle watchdog timeout in seconds (0 disables)"),
+      preset: z.enum(['default', 'rescue']).optional().describe("Use rescue for stalled task recovery with high effort"),
       taskId: z.string().optional().describe("Optional custom dispatch task ID"),
       difficulty: z.enum(['auto', 'low', 'medium', 'hard', 'extreme']).optional(),
       quality: z.enum(['smart', 'max', 'balanced']).optional(),
@@ -472,8 +554,31 @@ server.registerTool(
     const snap = store.getSnapshot({ limit });
     const uiPrefs = consoleDb.getUiPrefs();
     const quota = localizeQuota(quotaTracker.getFastQuota(), currentLocale());
+    const bridgeStates = appBridge.getAllBridgeStates();
+    let extraRunning = 0;
+    const tasks = snap.tasks.map(t => {
+      if (!Object.hasOwn(bridgeStates, t.id)) return t;
+      const liveBridge = bridgeStates[t.id];
+      const liveActive = Boolean(liveBridge?.connected && liveBridge?.activeTurnId);
+      if (liveActive && !t.isSubagent && t.status?.code !== 'running') {
+        extraRunning += 1;
+      }
+      return {
+        ...t,
+        liveBridge,
+        ...(liveActive && t.status?.code !== 'running'
+          ? { status: { code: 'running', label: msg("Running"), tone: 'info' } }
+          : {}),
+      };
+    });
+    const stats = extraRunning > 0
+      ? { ...snap.stats, runningCount: (snap.stats?.runningCount || 0) + extraRunning }
+      : snap.stats;
     return ok(msg("Snapshot loaded"), {
       ...snap,
+      stats,
+      tasks,
+      bridgeStates,
       quota,
       uiPrefs,
       updateInfo: updater.getCachedState({ autoEnabled: uiPrefs.autoCheckUpdates }),
@@ -498,6 +603,13 @@ server.registerTool(
         progressCardEnabled: z.boolean().optional(),
         traceDisplayMode: z.enum(['grouped', 'expanded']).optional(),
         autoCheckUpdates: z.boolean().optional(),
+        defaultModel: z.string().max(160).optional(),
+        defaultEffort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+        fastMode: z.boolean().optional(),
+        warmupMode: z.enum(['auto', 'copy', 'symlink', 'off']).optional(),
+        idleTimeoutSec: z.number().int().min(0).max(3600).optional(),
+        notifySound: z.boolean().optional(),
+        autoSortNeedsAttention: z.boolean().optional(),
       }).strict().optional(),
     },
     _meta: BOTH_META,
@@ -545,9 +657,11 @@ server.registerTool(
     const uiPrefs = consoleDb.getUiPrefs();
     const result = await updater.applyUpdate({ autoEnabled: uiPrefs.autoCheckUpdates });
     const summary = result.updated
-      ? result.reloadTriggered
-        ? msg("Updated to v{0}. Reloading the plugin service now.", result.installedVersion)
-        : msg("Updated to v{0}. Restart the plugin service or Antigravity to finish.", result.installedVersion)
+      ? result.reloadDeferred
+        ? msg("Updated to v{0}. Deferred reload while {1} active task(s) are running.", result.installedVersion, result.activeOpsCount || 1)
+        : result.reloadTriggered
+          ? msg("Updated to v{0}. Reloading the plugin service now.", result.installedVersion)
+          : msg("Updated to v{0}. Restart the plugin service or Antigravity to finish.", result.installedVersion)
       : msg("Already on the latest version (v{0}).", result.installedVersion);
     return ok(summary, result);
   })
@@ -642,12 +756,118 @@ server.registerTool(
   })
 );
 
+server.registerTool(
+  'console_start_interactive',
+  {
+    title: 'Start interactive Codex session',
+    description: "Start or resume a live bidirectional Codex app-server turn with real-time steering and approval control (app only)",
+    inputSchema: z.object({
+      threadId: z.string().min(4).max(256).optional(),
+      cwd: z.string().min(1).max(1024).optional(),
+      prompt: z.string().min(1),
+      model: z.string().min(1).max(160).optional(),
+      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+      serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional(),
+      approvalPolicy: z.enum(['on-request', 'on-failure', 'never', 'untrusted']).optional(),
+      sandbox: z.enum(['read-only', 'workspace-write']).optional(),
+    }).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async ({ threadId, cwd, prompt, model, effort, serviceTier, approvalPolicy, sandbox }) => {
+    let resolvedId = null;
+    let resolvedCwd = cwd || null;
+    if (threadId) {
+      const match = resolveTask(threadId);
+      ensureSession(match);
+      resolvedId = match.id;
+      resolvedCwd = resolvedCwd || match.cwd;
+      if (consoleDb.getThreadPref(match.id)?.settled) {
+        consoleDb.setThreadPref(match.id, { settled: false });
+      }
+    }
+    const res = await appBridge.startOrResumeInteractiveTurn({
+      threadId: resolvedId,
+      cwd: resolvedCwd,
+      prompt,
+      model,
+      effort,
+      serviceTier,
+      approvalPolicy,
+      sandbox,
+    });
+    return ok(msg("Started interactive turn for {0}.", (res.threadId || '').slice(0, 8) || 'session'), res);
+  })
+);
+
+server.registerTool(
+  'console_steer_turn',
+  {
+    title: 'Steer active Codex turn',
+    description: "Inject a real-time mid-turn steering instruction into an active Codex app-server turn (app only)",
+    inputSchema: z.object({
+      threadId: z.string().min(4).max(256),
+      input: z.string().min(1),
+    }).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async ({ threadId, input }) => {
+    const match = resolveTask(threadId);
+    const res = await appBridge.steerActiveTurn({ threadId: match.id, input });
+    return ok(msg("Sent steer instruction to active turn."), res);
+  })
+);
+
+server.registerTool(
+  'console_respond_approval',
+  {
+    title: 'Respond to Codex approval',
+    description: "Approve, decline, or answer a pending Codex app-server approval or user-input request (app only)",
+    inputSchema: z.object({
+      threadId: z.string().min(4).max(256),
+      requestId: z.string().min(1).max(128),
+      decision: z.enum(['accept', 'acceptForSession', 'decline', 'cancel']).optional(),
+      answers: z.record(z.string(), z.union([z.string(), z.array(z.string()), z.object({ answers: z.array(z.string()) })])).optional(),
+      scope: z.enum(['turn', 'session']).optional(),
+    }).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async ({ threadId, requestId, decision, answers, scope }) => {
+    const match = resolveTask(threadId);
+    const res = await appBridge.respondApproval({
+      threadId: match.id,
+      requestId,
+      decision,
+      answers,
+      scope,
+    });
+    return ok(msg("Submitted approval decision ({0}).", res.decision), res);
+  })
+);
+
+server.registerTool(
+  'console_interrupt_turn',
+  {
+    title: 'Stop managed operation',
+    description: "Interrupt an active bidirectional Codex app-server turn (app only)",
+    inputSchema: z.object({
+      threadId: z.string().min(4).max(256),
+    }).strict(),
+    _meta: APP_ONLY_META,
+  },
+  guarded(async ({ threadId }) => {
+    const match = resolveTask(threadId);
+    const res = await appBridge.interruptTurn({ threadId: match.id });
+    return ok(msg("Stop managed operation"), res);
+  })
+);
+
 let shuttingDown = false;
 function gracefulShutdown(signalName) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
     cuHost.close();
+    appBridge.shutdownAll();
     runner.shutdownAll(msg("MCP server received {0}. Managed processes stopped.", signalName));
   } finally {
     consoleDb.close();

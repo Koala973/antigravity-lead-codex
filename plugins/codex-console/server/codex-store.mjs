@@ -8,6 +8,185 @@ import { stripExtendedPathPrefix } from './path-utils.mjs';
 
 const REQUIRED_STATE_COLUMNS = ['id', 'updated_at', 'cwd', 'source'];
 export const STALE_IN_PROGRESS_MS = 15 * 60 * 1000;
+const ROLLOUT_TELEMETRY_CACHE = new Map();
+const MAX_TELEMETRY_CACHE_SIZE = 320;
+
+export function readRolloutTelemetry(rolloutPath) {
+  const clean = stripExtendedPathPrefix(rolloutPath);
+  if (!clean) return null;
+  let stat;
+  try {
+    stat = fs.statSync(clean, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+  if (!stat?.isFile() || !stat.size) return null;
+  const cacheKey = clean;
+  const cached = ROLLOUT_TELEMETRY_CACHE.get(cacheKey);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.value;
+  }
+
+  let fd;
+  try {
+    fd = fs.openSync(clean, 'r');
+    const parseSamples = (tail) => {
+      const out = [];
+      for (const rawLine of tail.split(/\r?\n/)) {
+        if (!rawLine.includes('"token_count"')) continue;
+        const line = rawLine.trim();
+        if (!line.startsWith('{')) continue;
+        let parsed;
+        try { parsed = JSON.parse(line); } catch { continue; }
+        const info = parsed?.payload?.type === 'token_count' ? parsed.payload.info : null;
+        if (!info || typeof info !== 'object') continue;
+        const last = info.last_token_usage || null;
+        const total = info.total_token_usage || null;
+        const windowSize = Number(info.model_context_window || 0) || null;
+        const tsMs = parsed.timestamp ? Date.parse(parsed.timestamp) : 0;
+        out.push({ last, total, windowSize, tsMs });
+      }
+      return out;
+    };
+    const windows = stat.size > 65536 ? [65536, Math.min(stat.size, 524288)] : [stat.size];
+    let samples = [];
+    for (const readLen of windows) {
+      const start = stat.size - readLen;
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+      samples = parseSamples(buf.toString('utf8', 0, bytesRead));
+      if (samples.length) break;
+    }
+    let value = null;
+    if (samples.length) {
+      const latest = samples[samples.length - 1];
+      const lastIn = Number(latest.last?.input_tokens || 0);
+      const lastCached = Number(latest.last?.cached_input_tokens || 0);
+      const totalIn = Number(latest.total?.input_tokens || lastIn || 0);
+      const totalCached = Number(latest.total?.cached_input_tokens || lastCached || 0);
+      const totalOut = Number(latest.total?.output_tokens || latest.last?.output_tokens || 0);
+      const reasoningOut = Number(latest.total?.reasoning_output_tokens || latest.last?.reasoning_output_tokens || 0);
+      const contextWindow = latest.windowSize;
+      const contextTokens = lastIn || totalIn;
+      const contextPercent = contextWindow && contextTokens > 0
+        ? Math.min(100, Math.round((contextTokens / contextWindow) * 1000) / 10)
+        : null;
+      const cacheHitRate = totalIn > 0
+        ? Math.min(100, Math.round((totalCached / totalIn) * 1000) / 10)
+        : null;
+      const lastCacheHitRate = lastIn > 0
+        ? Math.min(100, Math.round((lastCached / lastIn) * 1000) / 10)
+        : null;
+
+      let cacheDropWarning = false;
+      if (samples.length >= 2) {
+        const prev = samples[samples.length - 2];
+        const prevIn = Number(prev.last?.input_tokens || 0);
+        const prevCached = Number(prev.last?.cached_input_tokens || 0);
+        const prevRate = prevIn > 0 ? (prevCached / prevIn) * 100 : null;
+        const deltaMs = latest.tsMs && prev.tsMs ? Math.abs(latest.tsMs - prev.tsMs) : 0;
+        if (prevRate != null && lastCacheHitRate != null && prevIn >= 20000 && lastIn >= 20000 &&
+            deltaMs <= 10 * 60 * 1000 && (prevRate - lastCacheHitRate) >= 40) {
+          cacheDropWarning = true;
+        }
+      }
+      value = {
+        contextTokens,
+        contextWindow,
+        contextPercent,
+        inputTokens: totalIn,
+        cachedInputTokens: totalCached,
+        outputTokens: totalOut,
+        reasoningTokens: reasoningOut,
+        cacheHitRate,
+        lastCacheHitRate,
+        cacheDropWarning,
+      };
+    }
+    if (ROLLOUT_TELEMETRY_CACHE.size >= MAX_TELEMETRY_CACHE_SIZE) {
+      const oldest = ROLLOUT_TELEMETRY_CACHE.keys().next().value;
+      if (oldest !== undefined) ROLLOUT_TELEMETRY_CACHE.delete(oldest);
+    }
+    ROLLOUT_TELEMETRY_CACHE.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function buildGlobalAnalytics(tasks, managedAgents, nowMs = Date.now()) {
+  const days = [];
+  const dayBuckets = new Map();
+  for (let i = 6; i >= 0; i--) {
+    const dt = new Date(nowMs - i * 86_400_000);
+    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const bucket = { date: key, label: `${dt.getMonth() + 1}/${dt.getDate()}`, tasks: 0, tokens: 0 };
+    days.push(bucket);
+    dayBuckets.set(key, bucket);
+  }
+
+  let totalTokens7d = 0;
+  let cacheWeightedNum = 0;
+  let cacheWeightedDen = 0;
+  let durationSumSec = 0;
+  let durationCount = 0;
+  let cacheDropCount = 0;
+  const modelCounts = new Map();
+
+  for (const t of tasks) {
+    if (t.isSubagent) continue;
+    const ts = Number(t.updatedAtMs || t.createdAtMs || 0);
+    if (ts) {
+      const dt = new Date(ts);
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      const bucket = dayBuckets.get(key);
+      if (bucket) {
+        bucket.tasks += 1;
+        bucket.tokens += Number(t.tokensUsed || 0);
+        totalTokens7d += Number(t.tokensUsed || 0);
+      }
+    }
+    if (t.model) modelCounts.set(t.model, (modelCounts.get(t.model) || 0) + 1);
+    if (t.durationSec > 0) {
+      durationSumSec += t.durationSec;
+      durationCount += 1;
+    }
+    if (t.telemetry?.inputTokens > 0) {
+      cacheWeightedNum += Number(t.telemetry.cachedInputTokens || 0);
+      cacheWeightedDen += Number(t.telemetry.inputTokens || 0);
+      if (t.telemetry.cacheDropWarning) cacheDropCount += 1;
+    }
+  }
+
+  const finishedManaged = managedAgents.filter(a => ['completed', 'cleaned', 'failed', 'timed_out', 'interrupted', 'stopped'].includes(a.status));
+  const succeededManaged = finishedManaged.filter(a => a.status === 'completed' || a.status === 'cleaned');
+  const successRate = finishedManaged.length
+    ? Math.round((succeededManaged.length / finishedManaged.length) * 1000) / 10
+    : null;
+  const avgCacheHitRate = cacheWeightedDen > 0
+    ? Math.round((cacheWeightedNum / cacheWeightedDen) * 1000) / 10
+    : null;
+  const avgDurationSec = durationCount > 0 ? Math.round(durationSumSec / durationCount) : 0;
+  const topModels = [...modelCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([model, count]) => ({ model, count }));
+
+  return {
+    days,
+    totalTokens7d,
+    avgCacheHitRate,
+    cacheDropCount,
+    avgDurationSec,
+    managedSuccessRate: successRate,
+    managedTotal: managedAgents.length,
+    topModels,
+  };
+}
 
 function staleInProgressThresholdMs() {
   const n = Number(process.env.CODEX_CONSOLE_STALE_TURN_MS);
@@ -778,6 +957,7 @@ export class CodexStore {
 
     const latestReplyRaw = unwrapStructuredReply(latestReplyText || row.preview || '');
     const latestReply = latestReplyRaw
+      .replace(/:codex-file-citation\{[^}]*path="([^"]+)"[^}]*\}/g, (_m, p) => path.basename(p))
       .replace(/\[([^\]]+)\]\([^)\s]+\)/g, '$1')
       .replace(/\s+/g, ' ')
       .trim()
@@ -819,6 +999,7 @@ export class CodexStore {
       settledAt: status.code === 'settled' ? (pref?.settledAt || null) : null,
       archived: Boolean(row.archived),
       tokensUsed: Number(goal?.tokens_used || row.tokens_used || 0),
+      telemetry: readRolloutTelemetry(row.rollout_path),
       durationSec,
       createdAtMs: createdMs,
       updatedAtMs: updatedMs,
@@ -849,6 +1030,8 @@ export class CodexStore {
             isolation: dispatchTask.isolation,
             sandbox: dispatchTask.sandbox,
             approvalPolicy: dispatchTask.approval_policy || null,
+            serviceTier: dispatchTask.service_tier || null,
+            warmup: dispatchTask.warmup || null,
             exitCode: status.code === 'running' ? null : dispatchTask.exit_code,
           }
         : null,
@@ -1182,6 +1365,7 @@ export class CodexStore {
       dbError,
       health,
       stats,
+      analytics: buildGlobalAnalytics(tasks, managedAgents, nowMs),
       filters: { projects, worktrees },
       tasks,
       managedAgents,
@@ -1497,11 +1681,21 @@ export class CodexStore {
     if (!latestError && (task.status.code === 'failed' || task.status.code === 'limited')) {
       const rec = resolved.dispatchRecord;
       const runResult = rec?.run_dir ? readDispatchRunResult(rec.run_dir) : null;
-      const fallbackMsg = rec?.error || (runResult?.report?.status === 'failed' ? runResult.report.summary : '') || '';
+      let fallbackMsg = rec?.error || runResult?.error || '';
+      let fallbackCode = task.status.code === 'limited' ? 'usageLimitExceeded' : null;
+      if (!fallbackMsg && rec?.status === 'timed_out') {
+        const exitCode = Number(runResult?.exit_code ?? rec?.exit_code ?? 0);
+        fallbackMsg = exitCode === 125
+          ? msg("Task stopped after exceeding the idle output timeout.")
+          : msg("Task timed out before finishing.");
+        fallbackCode = exitCode === 125 ? 'idle_timeout' : 'timed_out';
+      } else if (!fallbackMsg && runResult?.report?.status === 'failed') {
+        fallbackMsg = runResult.report.summary || '';
+      }
       if (fallbackMsg) {
         latestError = {
           message: fallbackMsg,
-          code: task.status.code === 'limited' ? 'usageLimitExceeded' : null,
+          code: fallbackCode,
           details: null,
           turnId: latestTurn?.turn_id || null,
         };

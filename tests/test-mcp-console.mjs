@@ -430,7 +430,22 @@ async function runTests() {
     ...process.env, CODEX_HOME: codexHome, CODEX_BIN: codexBin, AGY_MODELS_CACHE_FILE: '',
     AGY_DISPATCH_STATE_DIR: dispatchDir, AGY_DISPATCH_SCRIPT: script,
   };
-  const defaults = { locale: 'en', uiStyle: 'minimal', catEnabled: true, catLinkTaskStatus: false, progressCardEnabled: true, traceDisplayMode: 'grouped', autoCheckUpdates: true };
+  const defaults = {
+    locale: 'en',
+    uiStyle: 'minimal',
+    catEnabled: true,
+    catLinkTaskStatus: false,
+    progressCardEnabled: true,
+    traceDisplayMode: 'grouped',
+    autoCheckUpdates: true,
+    defaultModel: '',
+    defaultEffort: 'auto',
+    fastMode: false,
+    warmupMode: 'auto',
+    idleTimeoutSec: 180,
+    notifySound: false,
+    autoSortNeedsAttention: true,
+  };
   let client;
   try {
     createSyntheticCodexHome(codexHome, dispatchDir);
@@ -709,7 +724,16 @@ print(json.dumps(payload))
     await data('console_toggle_pin', { threadId: blockedTask.id, hidden: false });
     assert.equal((await snapshot()).stats.goalBlockedCount, 1);
 
-    const chosen = { locale: 'zh-CN', uiStyle: 'glow', catEnabled: false, catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded', autoCheckUpdates: false };
+    const chosen = {
+      ...defaults,
+      locale: 'zh-CN',
+      uiStyle: 'glow',
+      catEnabled: false,
+      catLinkTaskStatus: true,
+      progressCardEnabled: false,
+      traceDisplayMode: 'expanded',
+      autoCheckUpdates: false,
+    };
     await prefs('save', { uiStyle: 'glow', catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded', autoCheckUpdates: false });
     assert.deepEqual(await prefs('save', { catEnabled: false }), chosen);
     for (const patch of [{ locale: 'de' }, { uiStyle: 'unknown' }, { uiStyle: 'minimal', catEnabled: 'true' }, { unknown: 'field' },
@@ -772,7 +796,7 @@ print(json.dumps(payload))
     assert.deepEqual(resume.slice(0, 2), ['exec', 'resume']);
     assert.deepEqual(resume.slice(-2), [task.id, 'Continue']);
     const managed = await finish('send_codex_message', { ...message, mode: 'dispatch_resume' });
-    assert.deepEqual(managed.args, ['resume', '--task-id', 'demo-task-1', '--prompt', 'Continue']);
+    assert.deepEqual(managed.args, ['resume', '--task-id', 'demo-task-1', '--prompt', 'Continue', '--idle-timeout', '180']);
 
     const prompt = 'Compile the project';
     const spawn = (options = {}) => finish('spawn_codex_worker', { cwd: tmp, prompt, ...options });

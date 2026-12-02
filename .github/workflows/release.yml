@@ -56,7 +56,7 @@ jobs:
           node --no-warnings tests/test-wave1-guards.mjs
           node --no-warnings tests/test-wave2-hardening.mjs
           node --no-warnings tests/test-mcp-console.mjs
-          for suite in tests/test-wave3-*.mjs; do node --no-warnings "$suite"; done
+          for suite in tests/test-wave3-*.mjs tests/test-wave4-*.mjs; do node --no-warnings "$suite"; done
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Package Prebuilt UI Release Tarball

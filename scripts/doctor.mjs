@@ -63,19 +63,40 @@ async function main() {
   if (!gitRes.error && gitRes.status === 0) ok(`Git: ${(gitRes.stdout || '').trim()}`);
   else warn('git not found (required for Worktree isolation)');
 
-  // 3. Codex CLI & state DB
+  // 3. Codex CLI, login state & state DB
   const codexRes = IS_WIN
     ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'codex', '--version'], { encoding: 'utf8', windowsHide: true })
     : spawnSync('codex', ['--version'], { encoding: 'utf8' });
+  let codexAvailable = false;
   if (!codexRes.error && codexRes.status === 0) {
+    codexAvailable = true;
     ok(`Codex CLI: ${(codexRes.stdout || '').trim() || 'detected'}`);
   } else {
     warn('Codex CLI binary not found in standard paths');
+    if (process.platform === 'darwin') {
+      console.log('       Install Codex CLI (macOS): brew install --cask codex   # or: npm install -g @openai/codex');
+    } else if (IS_WIN) {
+      console.log('       Install Codex CLI (Windows): npm install -g @openai/codex');
+    } else {
+      console.log('       Install Codex CLI (Linux): npm install -g @openai/codex');
+    }
+    console.log('       Then sign in once: codex login');
   }
 
+  const authFile = path.join(codexHome, 'auth.json');
   const stateDb = path.join(codexHome, 'state_5.sqlite');
-  if (fs.existsSync(stateDb)) ok(`Codex state DB readable: ${stateDb}`);
-  else warn(`Codex state DB not found at ${stateDb} (run Codex at least once)`);
+  if (fs.existsSync(stateDb)) {
+    ok(`Codex state DB readable: ${stateDb}`);
+  } else {
+    warn(`Codex state DB not found at ${stateDb} (run Codex at least once)`);
+    if (codexAvailable && !fs.existsSync(authFile)) {
+      console.log('       Sign in to Codex CLI first: codex login');
+    }
+  }
+  if (codexAvailable && !fs.existsSync(authFile) && !process.env.OPENAI_API_KEY) {
+    warn(`Codex login credentials not found at ${authFile}`);
+    console.log('       Run: codex login');
+  }
 
   // 4. Installed plugins & artifacts
   const bootEntry = path.join(consoleDir, 'bin', 'boot.mjs');

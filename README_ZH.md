@@ -2,20 +2,36 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.1-7c3aed.svg" alt="Release v2.0.1" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.1.0-7c3aed.svg" alt="Release v2.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT 许可证" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI：Ubuntu、macOS 和 Windows" /> Ubuntu · macOS · Windows</a>
 </p>
 
 **给 Google Antigravity 里的 OpenAI Codex CLI 补上可视化控制台与 Computer Use 桥接。**
 
-*不用再到藏在各处的工作树里翻 `codex exec` 日志。在侧栏里就能查看所有线程、实时额度和内联差异，还能一键诊断卡点。*
+*不用再到藏在各处的工作树里翻 `codex exec` 日志。在侧栏里就能实时纠偏、直接审批命令、逐行批注代码差异，并查看近 7 天总览大盘。*
 
 ![前后对比：散落在多个终端的 Codex 任务，集中到一个 Antigravity 侧栏](img/before-after.png)
 
 ![操作演示：实时流、额度环、内联差异、一键诊断与停止、像素紫猫，最后发送到对话](img/demo-walkthrough.gif)
 
+## v2.1.0 实景界面
+
+![深色实时驾驶舱：双向实时纠偏与排队切换、命令审批卡片、上下文与缓存命中遥测、监听端口与实时计划进度](img/v21-cockpit-dark.png)
+
+![浅色总览大盘：近 7 天 Token 与任务趋势、受管成功率、主力模型分布与主次子代理协作拓扑](img/v21-overview-light.png)
+
 ## 60 秒快速上手
+
+### 推荐方式：AI 一句话自动安装（复制发给 Antigravity 即可）
+
+把下面这句话直接发给 **Google Antigravity**（或任意 AI 编程助手）：
+
+> 请读取 `https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/main/INSTALL_SKILL.md`，帮我自动安装 Antigravity Lead Codex，并在安装后运行 doctor 体检和 MCP 握手验收。
+
+### 零门槛离线演示
+
+安装前想先看看界面？直接用浏览器打开本地 [`plugins/codex-console/dist/app.html?demo=1&lang=zh-CN`](plugins/codex-console/dist/app.html?demo=1&lang=zh-CN) 即可体验全部核心视图（支持 `theme=dark` / `tab=overview`）。
 
 **核心安装（`codex-console`，推荐）。** 需要启用 MCP Apps 的 Google Antigravity、已加入 `PATH` 的 Node.js `>= 22.5` 与 `npm`，以及 Codex CLI。原生启动器 [`bin/boot.mjs`](plugins/codex-console/bin/boot.mjs) 会在 Node 22.5–22.12 上按需补上 `--experimental-sqlite`。Windows 无需 Bash。
 
@@ -41,22 +57,22 @@ curl -fsSL https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/mai
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.0.1.tar.gz
-cd antigravity-lead-codex-v2.0.1
+tar -xzf antigravity-lead-codex-v2.1.0.tar.gz
+cd antigravity-lead-codex-v2.1.0
 bash scripts/install.sh --console-only --no-build
 ```
 
-在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.1.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.0.1.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
+在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.1.0.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.1.0.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
 
 ## 核心亮点
 
-- **实时线程与进度卡**：追踪本地 Codex 会话，在当前侧栏就能看到运行中的线程正在做什么。
-- **额度环**：悬停查看五小时和每周的额度窗口，以及各自的重置时间。
-- **内联差异与发送审查到对话**：查看变更文件，把选中的审查上下文发回 Antigravity 对话。
-- **受管操作**：停止受管任务或后台操作、清理工作树、发起代码审查、查看实时事件日志，以及导出脱敏诊断。用 **诊断** 功能只读分析卡点。
-- **默认英文界面**：可在设置中切换为简体中文（`zh-CN`），无需重启。
-- **内置版本检测与更新**：支持定时静默检测远端发布版本（默认每 6 小时最多一次，可关闭），有新版本时在「设置」标签显示提醒角标，手动点击后校验完整性并同步更新相关插件，完成后尝试热重载或指引重启插件服务使新版本生效。
-- **像素紫猫**：点一下工具栏的小猫，它会跳起来，冒出「喵～」气泡。
+- **官方双向协议实时纠偏与审批**：直连本机官方 `codex app-server --stdio`，运行中支持 `Steer（实时纠偏）/ Queue（排队）` 一键切换（`Alt+S`），顶部即时呈现命令执行、文件改动、权限与提问审批卡片。
+- **差异审查闭环与受门禁保护的收尾**：支持在 Diff 逐行添加行内批注并一键发回对话或打包打回 Codex 返工；支持单文件撤回，以及带显式二次确认弹窗的受管 `agy-worker/*` 分支合并与创建 PR。
+- **多任务待处理驾驶舱与孤儿端口清理**：自动按「等待审批/阻塞 → 完结未读 → 运行中」置顶排序，支持 `Alt+]` / `Ctrl+Shift+]` 一键跳转下一个待处理任务、柔和提示音，并可扫描与安全关闭当前工作区遗留的监听端口。
+- **窄侧栏极简模式 + 宽屏总览大盘**：窄侧栏配备吸顶进度条、单任务上下文占比与缓存命中/骤降预警、以及 **Fast 极速档 / 对抗审查 / 卡壳救援** 快捷入口；宽屏自动切换总览大盘，呈现近 7 天趋势柱状图、受管成功率、主力模型分布与主次子代理协作拓扑。
+- **工作树极速预热与双看门狗**：隔离工作树优先采用写时复制 / 安全软链预热依赖（不污染工作区状态、不误删主仓依赖），内置 80% 软超时预警与无输出空闲超时看门狗，且插件级默认模型与策略绝不修改全局 `~/.codex/config.toml`。
+- **额度环与安全自更新**：悬停查看 5 小时/周额度、订阅套餐档位与免费重置券；自动校验远端发布包 SHA-256，存在运行中受管任务时自动推迟热重载。
+- **6 态星夜像素紫猫与双语热切换**：随任务实时切换待机、思考、编码、审查、完结欢呼、阻塞 6 种状态；默认英文，可在设置中即时切为简体中文（`zh-CN`）。
 
 ## 可选进阶组件
 

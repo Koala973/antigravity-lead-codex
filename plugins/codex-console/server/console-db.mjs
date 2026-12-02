@@ -11,6 +11,13 @@ const DEFAULT_UI_PREFS = Object.freeze({
   progressCardEnabled: true,
   traceDisplayMode: 'grouped',
   autoCheckUpdates: true,
+  defaultModel: '',
+  defaultEffort: 'auto',
+  fastMode: false,
+  warmupMode: 'auto',
+  idleTimeoutSec: 180,
+  notifySound: false,
+  autoSortNeedsAttention: true,
 });
 
 const DEFAULT_MAX_OPS = 500;
@@ -52,7 +59,11 @@ function validUiPref(key, value) {
   if (key === 'locale') return value === 'en' || value === 'zh-CN';
   if (key === 'uiStyle') return value === 'minimal' || value === 'glow';
   if (key === 'traceDisplayMode') return value === 'grouped' || value === 'expanded';
-  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates'].includes(key) && typeof value === 'boolean';
+  if (key === 'defaultModel') return typeof value === 'string' && value.length <= 160 && !/[\x00-\x1f]/.test(value);
+  if (key === 'defaultEffort') return ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value);
+  if (key === 'warmupMode') return ['auto', 'copy', 'symlink', 'off'].includes(value);
+  if (key === 'idleTimeoutSec') return Number.isInteger(value) && value >= 0 && value <= 3600;
+  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates', 'fastMode', 'notifySound', 'autoSortNeedsAttention'].includes(key) && typeof value === 'boolean';
 }
 
 export class ConsoleDB {
@@ -224,7 +235,10 @@ export class ConsoleDB {
   getUiPrefs() {
     const prefs = { ...DEFAULT_UI_PREFS };
     for (const { key, value } of this.db.prepare('SELECT key, value FROM ui_prefs').all()) {
-      const parsed = value === 'true' ? true : value === 'false' ? false : value;
+      let parsed = value === 'true' ? true : value === 'false' ? false : value;
+      if (key === 'idleTimeoutSec' && typeof parsed === 'string' && /^\d+$/.test(parsed)) {
+        parsed = Number(parsed);
+      }
       if (validUiPref(key, parsed)) prefs[key] = parsed;
     }
     return prefs;

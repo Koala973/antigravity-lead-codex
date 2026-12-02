@@ -788,6 +788,107 @@ class DispatchAndHookTests(unittest.TestCase):
         self.assertIsNone(final_rec.get("error"))
         self.assertIn("turn-", final_rec.get("active_run_dir", ""))
 
+    def _init_git_repo(self, name: str = "repo") -> pathlib.Path:
+        repo = self.root / name
+        repo.mkdir(parents=True, exist_ok=True)
+        for cmd in (
+            ["git", "init", "-b", "main"],
+            ["git", "config", "user.name", "Test"],
+            ["git", "config", "user.email", "test@example.invalid"],
+            ["git", "config", "commit.gpgsign", "false"],
+        ):
+            subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+        (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    def test_wave1_warmup_worktree_and_cleanup_links(self):
+        repo = self._init_git_repo("warm-repo")
+        nm = repo / "node_modules" / "pkg"
+        nm.mkdir(parents=True)
+        (nm / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "ignore node_modules"], cwd=repo, check=True, capture_output=True)
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        wt_sym, br_sym = self.dispatch.create_worktree(str(repo), "warm-sym", base_sha)
+        (wt_sym / "README.md").unlink()  # remove tracked file in worktree to verify ls-files tracked guard
+        run_sym = self.dispatch.RUNS_DIR / "warm-sym"
+        run_sym.mkdir(parents=True, exist_ok=True)
+        rep_sym = self.dispatch.warmup_worktree(str(repo), wt_sym, run_sym, mode="symlink", paths=["node_modules", "README.md", "../outside"])
+        self.assertEqual(rep_sym["mode"], "symlink")
+        self.assertTrue(any(item["path"] == "node_modules" and item["strategy"] in ("symlink", "junction") for item in rep_sym["warmed"]))
+        self.assertTrue((run_sym / "warmup.json").is_file())
+        self.assertTrue((wt_sym / "node_modules" / "pkg" / "index.js").exists())
+        self.assertTrue(any(item["path"] == "README.md" and item["reason"] == "tracked" for item in rep_sym["skipped"]))
+        subprocess.run(["git", "checkout", "--", "README.md"], cwd=wt_sym, check=True, capture_output=True)
+
+        self.dispatch.cleanup_warmup_links(str(wt_sym), str(run_sym))
+        self.assertFalse((wt_sym / "node_modules").exists())
+        self.assertFalse((wt_sym / "node_modules").is_symlink())
+        self.assertTrue((repo / "node_modules" / "pkg" / "index.js").is_file())
+        self.dispatch.remove_worktree(str(repo), str(wt_sym), br_sym, delete_branch=True, run_dir=str(run_sym))
+
+        wt_off, br_off = self.dispatch.create_worktree(str(repo), "warm-off", base_sha)
+        run_off = self.dispatch.RUNS_DIR / "warm-off"
+        run_off.mkdir(parents=True, exist_ok=True)
+        rep_off = self.dispatch.warmup_worktree(str(repo), wt_off, run_off, mode="off")
+        self.assertEqual(rep_off["warmed"], [])
+        self.assertFalse((run_off / "warmup.json").exists())
+        self.dispatch.remove_worktree(str(repo), str(wt_off), br_off, delete_branch=True, run_dir=str(run_off))
+
+    def test_wave1_idle_timeout_and_soft_timeout_warning(self):
+        ev_idle = self.root / "idle-events.jsonl"
+        rc, _out, err, timed_out = self.dispatch.run_subprocess_with_timeout(
+            [sys.executable, "-c", "import time; print('hello', flush=True); time.sleep(10)"],
+            cwd=self.root,
+            stdin_text="",
+            timeout=15,
+            idle_timeout=1,
+            stdout_log_path=ev_idle,
+        )
+        self.assertEqual(rc, 125)
+        self.assertTrue(timed_out)
+        self.assertIn("idle", err.lower())
+        self.assertIn("dispatcher.idle_timeout", ev_idle.read_text(encoding="utf-8"))
+
+        # Soft timeout emits dispatcher.soft_timeout_warning when timeout >= 30 and ratio reached
+        ev_soft = self.root / "soft-events.jsonl"
+        rc2, _out2, _err2, timed_out2 = self.dispatch.run_subprocess_with_timeout(
+            [sys.executable, "-c", "import time; time.sleep(1.5)"],
+            cwd=self.root,
+            stdin_text="",
+            timeout=30,
+            idle_timeout=0,
+            soft_timeout_ratio=0.01,
+            stdout_log_path=ev_soft,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertFalse(timed_out2)
+        self.assertIn("dispatcher.soft_timeout_warning", ev_soft.read_text(encoding="utf-8"))
+
+    def test_wave1_service_tier_and_adversarial_review(self):
+        repo = self._init_git_repo("tier-repo")
+        res_fast = self.cli(
+            "run", "--cwd", str(repo), "--isolation", "inplace",
+            "--service-tier", "fast", "--dry-run", "--prompt", "Implement helper",
+        )
+        self.assertEqual(res_fast["service_tier"], "priority")
+        self.assertIn('service_tier="priority"', res_fast["command"])
+
+        res_rev = self.cli(
+            "review", "--cwd", str(repo), "--adversarial",
+            "--service-tier", "fast", "--dry-run",
+        )
+        self.assertEqual(res_rev["sandbox"], "read-only")
+        self.assertIn('service_tier="priority"', res_rev["command"])
+        prompt_text = self.dispatch.build_worker_prompt("Do work", sandbox="workspace-write", timeout_sec=300)
+        self.assertIn("240s", prompt_text)
+
 
 if __name__ == "__main__":
     unittest.main()

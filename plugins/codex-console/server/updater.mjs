@@ -385,6 +385,7 @@ export class PluginUpdater {
     env = process.env,
     hotReloadFn = null,
     hotReloadDelayMs = 400,
+    getActiveOpsCount = null,
   } = {}) {
     this.pluginRoot = pluginRoot ? path.resolve(pluginRoot) : null;
     this.currentVersion = parseSemver(currentVersion)?.raw || String(currentVersion || '0.0.0');
@@ -400,6 +401,7 @@ export class PluginUpdater {
     this.env = env || process.env;
     this.hotReloadFn = typeof hotReloadFn === 'function' ? hotReloadFn : null;
     this.hotReloadDelayMs = Number.isFinite(hotReloadDelayMs) && hotReloadDelayMs >= 0 ? hotReloadDelayMs : 400;
+    this.getActiveOpsCount = typeof getActiveOpsCount === 'function' ? getActiveOpsCount : () => 0;
 
     this.applying = false;
     this.appliedUpdate = null;
@@ -476,6 +478,7 @@ export class PluginUpdater {
       hasUpdate,
       restartRequired: Boolean(pendingVersion),
       reloadTriggered: Boolean(this.appliedUpdate?.reloadTriggered),
+      reloadDeferred: Boolean(this.appliedUpdate?.reloadDeferred),
       checkedAtMs,
       autoCheckDue,
       installedComponents,
@@ -825,6 +828,7 @@ export class PluginUpdater {
         throw installErr;
       }
 
+      const activeOpsCount = Math.max(0, Number(this.getActiveOpsCount?.() || 0));
       const canLiveReload = Boolean(
         this.hotReloadFn || (
           this.env?.ANTIGRAVITY_CSRF_TOKEN &&
@@ -835,7 +839,10 @@ export class PluginUpdater {
         )
       );
       let reloadTriggered = false;
-      if (canLiveReload) {
+      let reloadDeferred = false;
+      if (canLiveReload && activeOpsCount > 0) {
+        reloadDeferred = true;
+      } else if (canLiveReload) {
         reloadTriggered = true;
         const invokeReload = this.hotReloadFn
           ? () => this.hotReloadFn()
@@ -854,6 +861,8 @@ export class PluginUpdater {
         checksumVerified,
         depsReinstalled,
         reloadTriggered,
+        reloadDeferred,
+        activeOpsCount,
       };
       this.applying = false;
 
@@ -867,6 +876,8 @@ export class PluginUpdater {
         depsReinstalled,
         restartRequired: true,
         reloadTriggered,
+        reloadDeferred,
+        activeOpsCount,
         updateInfo: this.getCachedState({ autoEnabled }),
       };
     } finally {

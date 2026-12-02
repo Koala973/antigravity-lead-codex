@@ -9,8 +9,8 @@ import { resolveCodexBin, validateBinaryOverride } from './engine-config.mjs';
 import { redactSensitiveText } from './console-db.mjs';
 import { pathHasSymlink, realPath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { safeGitArgs } from './git-args.mjs';
-import { consoleError, DIAGNOSE_BLOCKER_PROMPT, msg } from '../shared/server-messages.mjs';
-export { DIAGNOSE_BLOCKER_PROMPT } from '../shared/server-messages.mjs';
+import { consoleError, DIAGNOSE_BLOCKER_PROMPT, RESCUE_PROMPT, msg } from '../shared/server-messages.mjs';
+export { DIAGNOSE_BLOCKER_PROMPT, ADVERSARIAL_REVIEW_PROMPT, RESCUE_PROMPT, RESCUE_PLAN_PROMPT } from '../shared/server-messages.mjs';
 export { resolveCodexBin, resolveNodeBin } from './engine-config.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -412,6 +412,53 @@ export function openWorkspaceFile(root, relative) {
 }
 
 const VALID_APPROVAL_POLICIES = new Set(['on-request', 'on-failure', 'never']);
+const VALID_EFFORTS = new Set(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const VALID_SERVICE_TIERS = new Set(['auto', 'standard', 'fast', 'priority', 'flex']);
+const VALID_WARMUP_MODES = new Set(['auto', 'copy', 'symlink', 'off']);
+
+function normalizeModelArg(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return '';
+  if (hasControlChars(value) || value.startsWith('-') || value.length > 160) {
+    throw consoleError('invalid_model', 'Invalid model identifier.');
+  }
+  return value;
+}
+
+function normalizeEffortArg(raw) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!value || value === 'auto') return '';
+  return VALID_EFFORTS.has(value) ? value : '';
+}
+
+function normalizeServiceTier(raw, fastMode = false) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value && value !== 'auto' && VALID_SERVICE_TIERS.has(value)) {
+    if (value === 'standard') return { cli: '', dispatch: 'standard' };
+    if (value === 'fast') return { cli: 'priority', dispatch: 'fast' };
+    return { cli: value, dispatch: value };
+  }
+  if (fastMode) {
+    return { cli: 'priority', dispatch: 'fast' };
+  }
+  return { cli: '', dispatch: '' };
+}
+
+function normalizeWarmupModeArg(raw, fallback = 'auto') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value && VALID_WARMUP_MODES.has(value)) return value;
+  const fb = typeof fallback === 'string' ? fallback.trim().toLowerCase() : 'auto';
+  return VALID_WARMUP_MODES.has(fb) ? fb : 'auto';
+}
+
+function normalizeWarmupPathsArg(raw) {
+  if (!raw) return '';
+  const list = Array.isArray(raw) ? raw : String(raw).split(',');
+  return list
+    .map(item => String(item || '').trim())
+    .filter(item => item && !hasControlChars(item))
+    .join(',');
+}
 
 export class CodexRunner {
   constructor(consoleDb) {
@@ -419,6 +466,31 @@ export class CodexRunner {
     this.pythonBin = resolvePythonBin();
     this.activeOps = new Map();
     this.maxConcurrentOps = Math.max(1, Number(process.env.CODEX_CONSOLE_MAX_CONCURRENT_OPS) || 4);
+  }
+
+  _resolveExecDefaults({ model = '', effort = '', serviceTier = '', warmupMode = '', idleTimeoutSec = null } = {}) {
+    const prefs = this.consoleDb?.getUiPrefs?.() || {};
+    const effModel = normalizeModelArg(model) || normalizeModelArg(prefs.defaultModel);
+    const explicitEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+    const effEffort = explicitEffort === 'auto'
+      ? ''
+      : (normalizeEffortArg(explicitEffort) || normalizeEffortArg(prefs.defaultEffort));
+    const tier = normalizeServiceTier(serviceTier, Boolean(prefs.fastMode));
+    const explicitWarmup = typeof warmupMode === 'string' ? warmupMode.trim().toLowerCase() : '';
+    const effWarmupMode = normalizeWarmupModeArg(explicitWarmup, prefs.warmupMode || 'auto');
+    const warmupExplicit = Boolean(explicitWarmup && VALID_WARMUP_MODES.has(explicitWarmup));
+    const effIdleTimeoutSec = Number.isInteger(idleTimeoutSec) && idleTimeoutSec >= 0
+      ? idleTimeoutSec
+      : (Number.isInteger(prefs.idleTimeoutSec) && prefs.idleTimeoutSec >= 0 ? prefs.idleTimeoutSec : 0);
+    return {
+      model: effModel,
+      effort: effEffort,
+      serviceTierCli: tier.cli,
+      serviceTierDispatch: tier.dispatch,
+      warmupMode: effWarmupMode,
+      warmupExplicit,
+      idleTimeoutSec: effIdleTimeoutSec,
+    };
   }
 
   get codexBin() {
@@ -443,7 +515,7 @@ export class CodexRunner {
     }
   }
 
-  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, onClose, threadId = null, taskId = null, syncDispatchState = false }) {
+  _startManagedProcess({ opId, bin, args, cwd, env, timeoutMs, idleTimeoutMs = 0, onClose, threadId = null, taskId = null, syncDispatchState = false }) {
     let child;
     try {
       child = spawnNormalized(bin, args, {
@@ -461,16 +533,30 @@ export class CodexRunner {
       child,
       pgid: child.pid,
       timeoutHandle: null,
+      idleHandle: null,
       killTimer: null,
       stopping: false,
       stopReason: null,
       timedOut: false,
+      idleTimedOut: false,
       settled: false,
       threadId,
       taskId,
       syncDispatchState,
     };
     this.activeOps.set(opId, entry);
+
+    const resetIdleTimer = () => {
+      if (idleTimeoutMs <= 0 || entry.settled) return;
+      if (entry.idleHandle) clearTimeout(entry.idleHandle);
+      entry.idleHandle = setTimeout(() => {
+        if (entry.settled) return;
+        entry.idleTimedOut = true;
+        entry.timedOut = true;
+        entry.killTimer = killProcessTree(child);
+      }, idleTimeoutMs);
+      entry.idleHandle.unref?.();
+    };
 
     if (timeoutMs > 0) {
       entry.timeoutHandle = setTimeout(() => {
@@ -480,6 +566,7 @@ export class CodexRunner {
       }, timeoutMs);
       entry.timeoutHandle.unref?.();
     }
+    resetIdleTimer();
 
     let stdout = '';
     let stderr = '';
@@ -488,6 +575,7 @@ export class CodexRunner {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', text => {
+      resetIdleTimer();
       if (stdout.length < 250_000) {
         stdout += text.slice(0, 250_000 - stdout.length);
       } else {
@@ -495,6 +583,7 @@ export class CodexRunner {
       }
     });
     child.stderr.on('data', text => {
+      resetIdleTimer();
       if (stderr.length < 80_000) stderr += text.slice(0, 80_000 - stderr.length);
     });
     child.on('error', err => { startupError = err.message; });
@@ -503,6 +592,7 @@ export class CodexRunner {
       if (entry.settled) return;
       entry.settled = true;
       if (entry.timeoutHandle) clearTimeout(entry.timeoutHandle);
+      if (entry.idleHandle) clearTimeout(entry.idleHandle);
       if (entry.killTimer) clearTimeout(entry.killTimer);
       this.activeOps.delete(opId);
 
@@ -511,6 +601,9 @@ export class CodexRunner {
       if (entry.stopping) {
         status = 'stopped';
         errorText = entry.stopReason || msg('Stopped manually');
+      } else if (entry.idleTimedOut) {
+        status = 'timed_out';
+        errorText = msg('Execution received no output for {0}s; the process group was terminated.', Math.round(idleTimeoutMs / 1000)) + (stderr.trim() ? `\n${stderr.trim()}` : '');
       } else if (entry.timedOut) {
         status = 'timed_out';
         errorText = msg('Execution exceeded {0}s; the process group was terminated.', Math.round(timeoutMs / 1000)) + (stderr.trim() ? `\n${stderr.trim()}` : '');
@@ -536,6 +629,7 @@ export class CodexRunner {
           exitCode: code,
           signal: signal || null,
           timedOut: entry.timedOut,
+          idleTimedOut: entry.idleTimedOut,
           stopped: entry.stopping,
           stdoutTruncated,
         },
@@ -562,6 +656,7 @@ export class CodexRunner {
     entry.stopping = true;
     entry.stopReason = reason;
     if (entry.timeoutHandle) clearTimeout(entry.timeoutHandle);
+    if (entry.idleHandle) clearTimeout(entry.idleHandle);
     entry.killTimer = killProcessTree(entry.child);
     if (entry.syncDispatchState && entry.taskId) {
       updateDispatchTaskStatus({
@@ -601,6 +696,7 @@ export class CodexRunner {
       entry.stopping = true;
       entry.stopReason = reason;
       if (entry.timeoutHandle) clearTimeout(entry.timeoutHandle);
+      if (entry.idleHandle) clearTimeout(entry.idleHandle);
       killProcessTree(entry.child);
       if (entry.syncDispatchState && entry.taskId) {
         updateDispatchTaskStatus({
@@ -624,22 +720,70 @@ export class CodexRunner {
     }
   }
 
-  startReadonlyAsk({ threadId, prompt, cwd, opType = 'readonly_ask' }) {
+  startReadonlyAsk({
+    threadId,
+    prompt,
+    cwd,
+    opType = 'readonly_ask',
+    model = '',
+    effort = '',
+    serviceTier = '',
+    idleTimeoutSec = null,
+  }) {
     const question = (prompt || '').trim() || msg(DIAGNOSE_BLOCKER_PROMPT);
-    return this.startCodexExec({ threadId, prompt: question, cwd, opType, mode: 'fork_readonly' });
+    return this.startCodexExec({
+      threadId,
+      prompt: question,
+      cwd,
+      opType,
+      mode: 'fork_readonly',
+      model,
+      effort,
+      serviceTier,
+      idleTimeoutSec,
+    });
   }
 
-  startCodexExec({ threadId, prompt, cwd, opType, mode, dedupKey }) {
+  startCodexExec({
+    threadId,
+    prompt,
+    cwd,
+    opType,
+    mode,
+    dedupKey,
+    model = '',
+    effort = '',
+    serviceTier = '',
+    idleTimeoutSec = null,
+  }) {
     checkThreadId(threadId);
     this._assertConcurrencySlot();
+    const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec });
     const dir = safeCwd(cwd);
-    const op = this.consoleDb.createOp({ threadId, prompt, opType, mode, dedupKey, meta: { cwd: dir } });
+    const op = this.consoleDb.createOp({
+      threadId,
+      prompt,
+      opType,
+      mode,
+      dedupKey,
+      meta: {
+        cwd: dir,
+        model: eff.model || null,
+        effort: eff.effort || null,
+        serviceTier: eff.serviceTierCli || null,
+        idleTimeoutSec: eff.idleTimeoutSec,
+      },
+    });
     const output = path.join(privateTempDir(), 'codex-console-' + op.id + '.txt');
     const readonly = mode === 'fork_readonly';
     const args = ['exec', ...(readonly
       ? ['fork', '--ephemeral', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
       : ['resume', '-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"']),
-      '-c', 'sandbox_workspace_write.network_access=false', '--skip-git-repo-check', '-o', output, '--', threadId, prompt];
+      '-c', 'sandbox_workspace_write.network_access=false'];
+    if (eff.model) args.push('-m', eff.model);
+    if (eff.effort) args.push('-c', `model_reasoning_effort="${eff.effort}"`);
+    if (eff.serviceTierCli) args.push('-c', `service_tier="${eff.serviceTierCli}"`);
+    args.push('--skip-git-repo-check', '-o', output, '--', threadId, prompt);
     const timeoutMs = readonly
       ? envTimeout('CODEX_CONSOLE_READONLY_TIMEOUT_MS', 180_000)
       : envTimeout('CODEX_CONSOLE_EXEC_TIMEOUT_MS', 600_000);
@@ -651,6 +795,7 @@ export class CodexRunner {
       cwd: dir,
       env: buildExecEnv(),
       timeoutMs,
+      idleTimeoutMs: eff.idleTimeoutSec > 0 ? eff.idleTimeoutSec * 1000 : 0,
       onClose: result => {
         try {
           if (fs.existsSync(output)) {
@@ -676,6 +821,10 @@ export class CodexRunner {
     taskId = null,
     network = false,
     networkApproved = false,
+    model = '',
+    effort = '',
+    serviceTier = '',
+    idleTimeoutSec = null,
   }) {
     checkThreadId(threadId);
     const prompt = (message || '').trim();
@@ -683,7 +832,9 @@ export class CodexRunner {
     if (network && !networkApproved) {
       throw consoleError('network_confirmation', 'Network access requires explicit confirmation (networkApproved: true).');
     }
-    if (mode === 'readonly') return this.startReadonlyAsk({ threadId, prompt, cwd });
+    if (mode === 'readonly') {
+      return this.startReadonlyAsk({ threadId, prompt, cwd, model, effort, serviceTier, idleTimeoutSec });
+    }
 
     const dir = safeCwd(cwd);
     const dedupKey = this.consoleDb.makeDedupKey(threadId, mode, prompt);
@@ -697,15 +848,28 @@ export class CodexRunner {
       const script = dispatchScript({ strict: true });
       if (!taskId) throw consoleError('task_unlinked', 'A linked dispatch task ID is required to resume.');
       if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
+      const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec });
       const op = this.consoleDb.createOp({
         threadId,
         prompt,
         mode,
         opType: 'dispatch_resume',
         dedupKey,
-        meta: { cwd: dir, taskId, network: Boolean(network) },
+        meta: {
+          cwd: dir,
+          taskId,
+          network: Boolean(network),
+          model: eff.model || null,
+          effort: eff.effort || null,
+          serviceTier: eff.serviceTierDispatch || null,
+          idleTimeoutSec: eff.idleTimeoutSec,
+        },
       });
       const args = [script, 'resume', '--task-id', taskId, ...cliOption('--prompt', prompt)];
+      if (eff.model) args.push('--model', eff.model);
+      if (eff.effort) args.push('--effort', eff.effort);
+      if (eff.serviceTierDispatch) args.push('--service-tier', eff.serviceTierDispatch);
+      if (eff.idleTimeoutSec > 0) args.push('--idle-timeout', String(eff.idleTimeoutSec));
       if (network) args.push('--network', '--network-approved');
       this._startManagedProcess({
         opId: op.id,
@@ -724,7 +888,18 @@ export class CodexRunner {
       return op;
     }
     if (mode === 'resume') {
-      return this.startCodexExec({ threadId, prompt, cwd, opType: 'exec_resume', mode, dedupKey });
+      return this.startCodexExec({
+        threadId,
+        prompt,
+        cwd,
+        opType: 'exec_resume',
+        mode,
+        dedupKey,
+        model,
+        effort,
+        serviceTier,
+        idleTimeoutSec,
+      });
     }
     if (mode !== 'queue') throw consoleError('unknown_mode', 'Unknown message mode: {0}', mode);
 
@@ -779,8 +954,14 @@ export class CodexRunner {
 
   spawnWorker({
     cwd,
-    prompt,
+    prompt = '',
     model = '',
+    effort = '',
+    serviceTier = '',
+    warmupMode = '',
+    warmupPaths = null,
+    idleTimeoutSec = null,
+    preset = '',
     taskId = '',
     difficulty = 'auto',
     quality = 'smart',
@@ -792,7 +973,14 @@ export class CodexRunner {
     goalTitle = '',
   }) {
     const dir = (cwd || '').trim();
-    const instruction = (prompt || '').trim();
+    const isRescue = preset === 'rescue';
+    const rawPrompt = (prompt || '').trim();
+    const rescuePrefix = msg(RESCUE_PROMPT);
+    const instruction = isRescue
+      ? (rawPrompt
+          ? (rawPrompt.startsWith(rescuePrefix) || rawPrompt.startsWith(RESCUE_PROMPT) ? rawPrompt : `${rescuePrefix}\n\n${rawPrompt}`)
+          : rescuePrefix)
+      : rawPrompt;
     if (!dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
       throw consoleError('workdir_not_found', 'Working directory does not exist: {0}', dir || '(empty)');
     }
@@ -810,13 +998,22 @@ export class CodexRunner {
     const script = dispatchScript({ strict: true });
     if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
 
+    const eff = this._resolveExecDefaults({ model, effort, serviceTier, warmupMode, idleTimeoutSec });
+    const effectiveEffort = eff.effort || (isRescue ? 'high' : '');
+    const normalizedWarmupPaths = normalizeWarmupPathsArg(warmupPaths);
+
     const op = this.consoleDb.createOp({
       opType: 'spawn_worker',
       prompt: instruction,
-      mode: [quality, difficulty, isolation, ...(network ? ['net'] : [])].join('/'),
+      mode: [quality, difficulty, isolation, ...(isRescue ? ['rescue'] : []), ...(network ? ['net'] : [])].join('/'),
       meta: {
         cwd: dir,
-        model: model || null,
+        model: eff.model || null,
+        effort: effectiveEffort || null,
+        serviceTier: eff.serviceTierDispatch || null,
+        warmupMode: eff.warmupMode,
+        idleTimeoutSec: eff.idleTimeoutSec,
+        preset: isRescue ? 'rescue' : null,
         taskId: taskId || null,
         changeKey: changeKey || null,
         network: Boolean(network),
@@ -829,7 +1026,12 @@ export class CodexRunner {
       '--isolation', isolation, '--approval-policy', approvalPolicy, '--result-file', resultFile,
       ...cliOption('--prompt', instruction),
     ];
-    if (model.trim()) args.push('--model', model.trim());
+    if (eff.model) args.push('--model', eff.model);
+    if (effectiveEffort) args.push('--effort', effectiveEffort);
+    if (eff.serviceTierDispatch) args.push('--service-tier', eff.serviceTierDispatch);
+    if (eff.warmupExplicit || eff.warmupMode !== 'auto') args.push('--warmup-mode', eff.warmupMode);
+    if (normalizedWarmupPaths) args.push('--warmup-paths', normalizedWarmupPaths);
+    if (eff.idleTimeoutSec > 0) args.push('--idle-timeout', String(eff.idleTimeoutSec));
     if (network) args.push('--network', '--network-approved');
     if (taskId.trim()) args.push('--task-id', taskId.trim());
 
@@ -899,13 +1101,43 @@ export class CodexRunner {
     return op;
   }
 
-  startReview({ threadId, taskId, cwd }) {
+  startReview({
+    threadId,
+    taskId,
+    cwd,
+    mode = 'standard',
+    model = '',
+    effort = '',
+    serviceTier = '',
+    idleTimeoutSec = null,
+  }) {
     this._assertConcurrencySlot();
     const script = dispatchScript({ strict: true });
     if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
+    const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec });
+    const isAdversarial = mode === 'adversarial';
     const args = [script, 'review', '--cwd', cwd, '--approval-policy', 'never'];
     if (taskId) args.push('--task-id', taskId);
-    const op = this.consoleDb.createOp({ threadId, opType: 'dispatch_review', mode: 'read-only', prompt: msg('Review workspace changes.') });
+    if (isAdversarial) args.push('--adversarial');
+    if (eff.model) args.push('--model', eff.model);
+    if (eff.effort) args.push('--effort', eff.effort);
+    if (eff.serviceTierDispatch) args.push('--service-tier', eff.serviceTierDispatch);
+    if (eff.idleTimeoutSec > 0) args.push('--idle-timeout', String(eff.idleTimeoutSec));
+    const op = this.consoleDb.createOp({
+      threadId,
+      opType: 'dispatch_review',
+      mode: isAdversarial ? 'read-only/adversarial' : 'read-only',
+      prompt: isAdversarial ? msg('Adversarial review of workspace changes.') : msg('Review workspace changes.'),
+      meta: {
+        cwd,
+        taskId: taskId || null,
+        reviewMode: isAdversarial ? 'adversarial' : 'standard',
+        model: eff.model || null,
+        effort: eff.effort || null,
+        serviceTier: eff.serviceTierDispatch || null,
+        idleTimeoutSec: eff.idleTimeoutSec,
+      },
+    });
     this._startManagedProcess({
       opId: op.id, threadId, taskId, bin: this.pythonBin, args, cwd,
       env: buildExecEnv({ includeDispatchVars: true }),

@@ -2,20 +2,36 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.0.1-7c3aed.svg" alt="Release v2.0.1" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.1.0-7c3aed.svg" alt="Release v2.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI: Ubuntu, macOS, and Windows" /> Ubuntu · macOS · Windows</a>
 </p>
 
 **The missing visual console & Computer-Use bridge for OpenAI Codex CLI inside Google Antigravity.**
 
-*Stop hunting `codex exec` logs across hidden worktrees. See every thread, live quota, inline diff, and one-click diagnosis right in your side pane.*
+*Stop hunting `codex exec` logs across hidden worktrees. Steer active runs in real time, approve commands inline, review line-by-line diffs, and monitor 7-day analytics right in your side pane.*
 
 ![Before vs. after: scattered Codex terminals versus one Antigravity side pane](img/before-after.png)
 
 ![Walkthrough: live stream, quota ring, inline diff, one-click diagnose and stop, pixel violet cat, then send to chat](img/demo-walkthrough.gif)
 
+## Live Views (v2.1.0)
+
+![Dark mode live cockpit: bidirectional Queue/Steer control, command approval card, context and cache telemetry, listening ports, and live plan progress](img/v21-cockpit-dark.png)
+
+![Light mode Overview dashboard: 7-day token and task trends, managed success rate, top models, and parent-subagent topology](img/v21-overview-light.png)
+
 ## 60-Second Quick Start
+
+### Recommended: One-Sentence AI Install
+
+Copy and send this sentence directly to **Google Antigravity** (or any AI coding agent):
+
+> Read `https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/main/INSTALL_SKILL.md` and install Antigravity Lead Codex for me, then run the doctor check and verify the MCP handshake.
+
+### Offline Browser Demo (Zero Setup)
+
+Want to preview the interface before installing? Open [`plugins/codex-console/dist/app.html?demo=1`](plugins/codex-console/dist/app.html?demo=1) locally in any browser (supports `?demo=1&theme=dark&lang=zh-CN&tab=overview`).
 
 **Core installation (`codex-console`, recommended).** You need Google Antigravity with MCP Apps enabled, Node.js `>= 22.5` with `npm` on `PATH`, and Codex CLI. The native launcher [`bin/boot.mjs`](plugins/codex-console/bin/boot.mjs) adds `--experimental-sqlite` when needed on Node 22.5–22.12. Windows does not need Bash.
 
@@ -41,22 +57,22 @@ Download the tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.0.1.tar.gz
-cd antigravity-lead-codex-v2.0.1
+tar -xzf antigravity-lead-codex-v2.1.0.tar.gz
+cd antigravity-lead-codex-v2.1.0
 bash scripts/install.sh --console-only --no-build
 ```
 
-On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.0.1.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.0.1.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
+On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.1.0.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.1.0.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
 
 ## Core Highlights
 
-- **Live Threads & Progress Card** — follow local Codex sessions and see what a running thread is doing without switching terminals.
-- **Quota Ring** — hover to see the five-hour and weekly windows and when they reset.
-- **Inline Diff & Send Review to Chat** — inspect changed files and send selected review context to your Antigravity chat.
-- **Managed Actions** — stop managed runs or background actions, clean worktrees, run code review, follow live event logs, and export redacted diagnostics. Use **Diagnostics** for read-only blocker analysis.
-- **English-first UI** — switch to Simplified Chinese (`zh-CN`) in settings without restarting.
-- **In-App Release Updates** — checks GitHub Releases automatically (at most once every 6 hours, toggleable), highlights a badge on Settings when a newer release is out, verifies `SHA256SUMS.txt` on manual update, updates installed companion components, and triggers live reload or guides you to restart the plugin service.
-- **Pixel Violet Cat** — click the little cat in the toolbar to see it hop and show a “Meow~” bubble.
+- **Real-Time Bidirectional Steering & Approvals** — connects directly to the local official `codex app-server --stdio` channel for mid-turn **Steer / Queue** toggling (`Alt+S`) and interactive command, file-change, permission, and user-input approval cards.
+- **Inline Diff Review & Gated Finish** — add line-by-line review comments across files and send them to Chat or back to Codex for rework, revert single files, or merge/open a PR for managed `agy-worker/*` branches behind explicit double-confirmation modals.
+- **Needs-Attention Cockpit & Orphan Port Cleanup** — prioritizes pending approvals, blockers, and unread completions, jumps via `Alt+]` / `Ctrl+Shift+]`, plays optional soft Web Audio chimes, and detects/stops listening dev-server ports scoped strictly to the workspace.
+- **Narrow Side Pane + Wide Overview Dashboard** — stays ultra-clean in narrow panes with a sticky progress bar, context-occupancy bar, cache-hit rate & cache-drop alerts, and quick **Fast / Adversarial Review / Rescue** controls; expands on wide screens with a 7-day trend chart, top models, success rate, and parent–subagent topology.
+- **Fast Worktree Warmup & Watchdogs** — warms isolated worktrees via macOS CoW clone / Linux reflink / safe symlink (`warmup.json` exempt from dirty checks), adds 80% soft-timeout warnings and an idle-output watchdog, and keeps plugin execution defaults isolated from `~/.codex/config.toml`.
+- **Quota Ring & In-App Updates** — hover to inspect 5-hour/weekly windows, plan tier, and free reset credits; auto-checks GitHub Releases with SHA-256 verification and defers hot-reload while active tasks are running.
+- **6-State Starry-Night Pixel Purple Cat & Bilingual UI** — reacts live to `strolling`, `thinking`, `coding`, `reviewing`, `celebrating`, and `blocked` states; English-first with instant Simplified Chinese (`zh-CN`) switching.
 
 ## Optional Power-User Add-ons
 

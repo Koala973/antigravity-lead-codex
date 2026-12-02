@@ -54,7 +54,7 @@ The console creates `console.sqlite` under the configured `--data-dir` (normally
 
 | Table | Purpose |
 | --- | --- |
-| `ui_prefs` | Persisted `locale` (`en` by default, `zh-CN` optional), appearance, pixel-cat, progress-card, and trace-display preferences |
+| `ui_prefs` | Persisted `locale` (`en` by default, `zh-CN` optional), appearance, pixel-cat, progress-card, trace-display, and plugin-isolated execution defaults (`defaultModel`, `defaultEffort`, `fastMode`, `warmupMode`, `idleTimeoutSec`, `notifySound`, `autoSortNeedsAttention`) — never mutates `~/.codex/config.toml` |
 | `thread_prefs` | Pins, hidden state, and custom titles |
 | `console_ops` | Redacted operation audit/results, status, timing, metadata, and 60-second deduplication keys; stale running operations become `interrupted` on server restart |
 | `collab_bindings`, `collab_messages` | Change/goal-to-thread/task bindings and handoff notes |
@@ -86,11 +86,15 @@ The Console runner registers each managed child by operation ID, uses detached p
 
 The dispatcher persists `status: "running"` before launching Codex, uses `fcntl` on POSIX and `msvcrt.locking` on Windows for the state lock, writes UTF-8 with replacement decoding for subprocess output, and terminates the process group/tree on timeout. Full structured results go to `result.json` and optionally `--result-file`, so the Console does not mistake its 250 KB in-memory stdout cap for a blocked task.
 
-## 5. Read-only diagnosis and managed review
+## 5. Read-only diagnosis, bidirectional control, and managed review
 
-Read-only questions use an ephemeral Codex fork with `sandbox_mode="read-only"`, `approval_policy="never"`, network disabled, a finite timeout, and a private temporary output file. The original thread history is not appended to and the diagnostic sandbox cannot edit the workspace.
+Read-only questions use an ephemeral Codex fork with `sandbox_mode="read-only"`, `approval_policy="never"`, network disabled, a finite timeout, an idle-output watchdog, and a private temporary output file. The original thread history is not appended to and the diagnostic sandbox cannot edit the workspace.
 
-Managed code review is separate: `console_review` invokes `dispatch.py review --approval-policy never` in a registered workspace. Inline diffs are assembled from redacted before/after content with three lines of context; selected review material can be sent back through the host message capability.
+For live interactive sessions, `server/app-server-bridge.mjs` lazily launches the local official `codex app-server --stdio` binary with `buildExecEnv()` (zero proxy, zero credential access). It tracks active turns, live plan updates (`turn/plan/updated`), token usage (`thread/tokenUsage/updated`), and pending server approval/user-input requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `item/tool/requestUserInput`), and cleans up cleanly on disconnect or server shutdown.
+
+Managed code review is separate: `console_review` invokes `dispatch.py review --approval-policy never` (supporting `--adversarial` and `--service-tier`) in a registered workspace. Inline diffs are assembled from redacted before/after content with three lines of context and per-line numbers for line-level commenting. Mutating workspace actions (`console_revert_file`, `console_merge_branch`, `console_create_pr`, `console_stop_port`) all enforce strict registered-workspace / managed-branch confinement plus explicit confirmation flags (`confirmRevert`, `confirmMerge`, `confirmPushPr`, `confirmStop`).
+
+Worktree runs support fast dependency warmup (`warmup_worktree` in `dispatch.py`, macOS CoW `cp -cR` / Linux `--reflink` / safe symlink or junction), recording warmed paths in `runs/<task_id>/warmup.json` so dirty checks exempt them and cleanup safely unlinks symlinks without ever touching main repository files. `PluginUpdater` defers MCP hot-reload whenever active managed operations or bidirectional turns are running.
 
 ## 6. CU Bridge trust and repair flow
 

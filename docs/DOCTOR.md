@@ -87,13 +87,13 @@ From the repository root, pass an installed or source-tree launcher explicitly:
 ```bash
 node --no-warnings scripts/verify-mcp-handshake.mjs \
   plugins/codex-console/bin/boot.mjs \
-  --expected-version 2.0.1
+  --expected-version 2.1.0
 ```
 
 ```powershell
 node --no-warnings scripts/verify-mcp-handshake.mjs `
   plugins/codex-console/bin/boot.mjs `
-  --expected-version 2.0.1
+  --expected-version 2.1.0
 ```
 
 Optional flags are `--data-dir <dir>` and `--timeout-ms <milliseconds>`. Without `--data-dir`, the verifier creates and removes a temporary data directory. The launcher may also be `server/index.mjs` or, on Unix, `bin/run-server.sh`.

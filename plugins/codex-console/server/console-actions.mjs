@@ -7,8 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { buildExecEnv, openWorkspaceFile, redactWorkspaceText, updateDispatchTaskStatus } from './runner.mjs';
+import { redactSensitiveText } from './console-db.mjs';
 import { safeGitArgs } from './git-args.mjs';
-import { pathHasSymlink, pathWithin, realPath, samePath, stripExtendedPathPrefix } from './path-utils.mjs';
+import { pathHasSymlink, pathWithin, realPath, samePath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { consoleError, msg } from '../shared/server-messages.mjs';
 
 const exec = promisify(execFile);
@@ -313,6 +314,93 @@ async function stopVerifiedExternalDispatch(store, runner, record) {
   return { stopped: true, alreadyFinished: false };
 }
 
+function normalizeRelWarmupPath(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!cleaned || /[\x00-\x1f]/.test(cleaned)) return null;
+  const parts = cleaned.split('/').filter(Boolean);
+  if (!parts.length || parts.some(p => p === '.' || p === '..' || p === '.git')) return null;
+  return parts.join('/');
+}
+
+function readWarmupManifest(store, id) {
+  const runDir = path.join(path.dirname(store.dispatchFile), 'runs', id);
+  const handle = openWorkspaceFile(runDir, 'warmup.json');
+  if (!handle) return [];
+  try {
+    const size = Math.min(Number(handle.stat.size) || 0, 64 * 1024);
+    if (!size) return [];
+    const bytes = readBytes(handle.fd, 0, size);
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (!Array.isArray(parsed?.warmed)) return [];
+    return parsed.warmed
+      .map(item => ({
+        path: normalizeRelWarmupPath(item?.path),
+        strategy: typeof item?.strategy === 'string' ? item.strategy : '',
+      }))
+      .filter(item => item.path);
+  } catch {
+    return [];
+  } finally {
+    fs.closeSync(handle.fd);
+  }
+}
+
+function isWarmedStatusEntry(filePath, warmedPaths) {
+  if (!warmedPaths.length) return false;
+  const norm = String(filePath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!norm) return false;
+  return warmedPaths.some(w => norm === w || norm.startsWith(w + '/'));
+}
+
+function hasNonWarmedDirtyEntries(statusBytes, warmedPaths) {
+  if (!statusBytes?.length) return false;
+  const parts = statusBytes.toString('utf8').split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (entry.length < 4) continue;
+    const rawXy = entry.slice(0, 2);
+    const file = entry.slice(3);
+    if (rawXy[0] === 'R' || rawXy[0] === 'C') i++;
+    if ((rawXy === '??' || rawXy === '!!') && isWarmedStatusEntry(file, warmedPaths)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function cleanupWarmedWorktreeEntries(worktreeDir, warmedItems) {
+  if (!warmedItems.length) return;
+  const realWt = realPath(worktreeDir);
+  for (const item of warmedItems) {
+    const target = path.resolve(realWt, item.path);
+    const rel = path.relative(realWt, target);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+    const lstat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!lstat) continue;
+    if (item.strategy === 'symlink' || item.strategy === 'junction') {
+      // Never recursively remove symlink/junction targets (they point into the main repository).
+      try {
+        if (lstat.isSymbolicLink()) {
+          fs.unlinkSync(target);
+        } else if (process.platform === 'win32' && item.strategy === 'junction' && lstat.isDirectory()) {
+          fs.rmdirSync(target);
+        }
+      } catch { /* ignore */ }
+      continue;
+    }
+    if (['cow_clone', 'reflink', 'copy', 'file_copy'].includes(item.strategy)) {
+      if (lstat.isSymbolicLink()) continue;
+      try {
+        const realTarget = realPath(target);
+        if (!pathWithin(realWt, realTarget) || samePath(realWt, realTarget)) continue;
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty = false) {
   const { record, task } = ctx;
   const id = managedId(record);
@@ -331,12 +419,15 @@ async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty =
   if (samePath(entries[0][0].slice(9), dir) || !entries.some(row =>
     samePath(row[0].slice(9), dir) && row.includes('branch ' + ref))) throw pathError();
   const sha = (await git(dir, ['rev-parse', '--verify', 'HEAD'])).bytes.toString().trim();
+  const warmedItems = readWarmupManifest(store, id);
+  const warmedPaths = warmedItems.map(item => item.path);
   const dirty = (await git(dir, ['status', '--porcelain=v1', '-z', '--ignored', '--untracked-files=all', '--ignore-submodules=none'])).bytes;
   const flags = (await git(dir, ['ls-files', '-v', '-z'])).bytes.toString().split('\0');
-  const isDirty = Boolean(dirty.length || flags.some(row => /^[a-zS] /.test(row)));
+  const isDirty = Boolean(hasNonWarmedDirtyEntries(dirty, warmedPaths) || flags.some(row => /^[a-zS] /.test(row)));
   if (isDirty && !confirmDirty) throw consoleError('WORKTREE_DIRTY', 'The worktree contains local files or changes.');
   const merged = (await git(repo, ['merge-base', '--is-ancestor', sha, 'HEAD'], [0, 1])).code === 0;
   if (!merged && !confirmUnmerged) return { requiresConfirmation: true, branch, ...(isDirty ? { dirty: true } : {}) };
+  cleanupWarmedWorktreeEntries(dir, warmedItems);
   await git(repo, ['worktree', 'remove', ...(confirmDirty ? ['--force'] : []), '--', dir]);
   if ((await list()).some(row => row.includes('branch ' + ref))) throw pathError();
   // Delete only the revision inspected above, even if a competing writer moved the branch.
@@ -453,7 +544,325 @@ export const diffLimits = {
   filePath: z.string().min(1).max(512).optional(),
 };
 
-export function registerConsoleActions(server, { store, runner, consoleDb, guarded, ok, meta }) {
+function validateManagedWorktreeBranch(store, runner, ctx) {
+  const { record, task } = ctx;
+  if (!record || record.isolation !== 'worktree' || !record.worktree_path || !record.repo_root) {
+    throw consoleError('managed_worktree_required', 'Managed worktree branch is required for this operation.');
+  }
+  const id = managedId(record);
+  const repo = directory(record.repo_root);
+  const expected = worktreeLocation(path.dirname(store.dispatchFile), record);
+  const branch = 'agy-worker/' + id;
+  if (!samePath(expected, record.worktree_path) || record.branch !== branch || samePath(repo, expected)) {
+    throw consoleError('managed_worktree_required', 'Managed worktree branch is required for this operation.');
+  }
+  if (record.status === 'running' || [...runner.activeOps.values()].some(e => e.taskId === id || e.threadId === task.id)) {
+    throw consoleError('WORKTREE_ACTIVE', 'Stop the active task before cleaning its worktree.');
+  }
+  return { id, repo, worktreeDir: directory(expected), branch, record };
+}
+
+async function revertFile(ctx, { filePath, confirmRevert }) {
+  if (confirmRevert !== true) {
+    throw consoleError('revert_confirmation', 'File revert requires explicit confirmation (confirmRevert: true).');
+  }
+  const raw = String(filePath || '').replace(/\\/g, '/').trim();
+  if (!raw || raw.startsWith('/') || raw.startsWith('-') || /[\x00-\x1f]/.test(raw)) {
+    throw consoleError('invalid_revert_path', 'Invalid file path for revert.');
+  }
+  const parts = raw.split('/').filter(Boolean);
+  if (!parts.length || parts.some(p => p === '.' || p === '..' || p === '.git')) {
+    throw consoleError('invalid_revert_path', 'Invalid file path for revert.');
+  }
+  const rel = parts.join('/');
+  const dir = workspace(ctx);
+  const target = path.resolve(dir, rel);
+  const checkRel = path.relative(dir, target);
+  if (!checkRel || checkRel === '..' || checkRel.startsWith('..' + path.sep) || path.isAbsolute(checkRel)) {
+    throw consoleError('unsafe_revert_path', 'Cannot revert a file outside the registered workspace.');
+  }
+  const parentDir = path.dirname(target);
+  if (fs.existsSync(parentDir)) {
+    if (pathHasSymlink(parentDir)) {
+      throw consoleError('unsafe_revert_path', 'Cannot revert a file outside the registered workspace.');
+    }
+    const realParent = realPath(parentDir);
+    if (!pathWithin(dir, realParent)) {
+      throw consoleError('unsafe_revert_path', 'Cannot revert a file outside the registered workspace.');
+    }
+  }
+
+  const tracked = (await git(dir, ['ls-files', '--error-unmatch', '--', rel], [0, 1])).code === 0;
+  if (tracked) {
+    const inHead = (await git(dir, ['cat-file', '-e', `HEAD:${rel}`], [0, 128])).code === 0;
+    if (inHead) {
+      await git(dir, ['checkout', 'HEAD', '--', rel]);
+    } else {
+      await git(dir, ['rm', '-f', '--', rel]);
+    }
+    return { reverted: true, filePath: rel, tracked: true };
+  }
+
+  const lstat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (lstat) {
+    if (lstat.isSymbolicLink()) {
+      fs.unlinkSync(target);
+    } else {
+      const realTarget = realPath(target);
+      if (!sameResolvedPath(target, realTarget) || !pathWithin(dir, realTarget)) {
+        throw consoleError('unsafe_revert_path', 'Cannot revert a file outside the registered workspace.');
+      }
+      fs.rmSync(target, { recursive: lstat.isDirectory(), force: true });
+    }
+  }
+  return { reverted: true, filePath: rel, tracked: false };
+}
+
+async function mergeManagedBranch(store, runner, ctx, { confirmMerge }) {
+  if (confirmMerge !== true) {
+    throw consoleError('merge_confirmation', 'Merging a managed branch requires explicit confirmation (confirmMerge: true).');
+  }
+  const { repo, branch } = validateManagedWorktreeBranch(store, runner, ctx);
+  const statusBytes = (await git(repo, ['status', '--porcelain=v1', '-z'])).bytes;
+  if (statusBytes.length > 0) {
+    throw consoleError('main_repo_dirty', 'Main repository has uncommitted changes; commit or stash before merging.');
+  }
+  const targetBranch = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).bytes.toString('utf8').trim();
+  const opts = { cwd: repo, env: buildExecEnv(), timeout: 30_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true };
+  try {
+    await exec('git', safeGitArgs(['merge', '--no-ff', '--no-edit', branch], ['--no-optional-locks']), opts);
+  } catch (err) {
+    try {
+      await exec('git', safeGitArgs(['merge', '--abort']), opts);
+    } catch { /* ignore */ }
+    throw consoleError('merge_failed', 'Merge failed: {0}', redactSensitiveText((err.stderr || err.stdout || err.message || '').trim()).slice(0, 400));
+  }
+  const commitSha = (await git(repo, ['rev-parse', '--verify', 'HEAD'])).bytes.toString('utf8').trim();
+  return { merged: true, branch, targetBranch, commitSha };
+}
+
+async function createManagedPr(store, runner, ctx, { confirmPushPr, title, body, base, draft = false }) {
+  if (confirmPushPr !== true) {
+    throw consoleError('pr_confirmation', 'Creating a pull request pushes the branch and requires explicit confirmation (confirmPushPr: true).');
+  }
+  const { repo, branch, record } = validateManagedWorktreeBranch(store, runner, ctx);
+  if (base && (base.startsWith('-') || /[\x00-\x1f\s]/.test(base))) {
+    throw consoleError('unsafe_path', 'The path is outside the registered workspace or is unsafe.');
+  }
+  const opts = { cwd: repo, env: buildExecEnv(), timeout: 20_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true };
+  try {
+    await exec('gh', ['auth', 'status'], opts);
+  } catch {
+    throw consoleError('gh_unavailable', 'GitHub CLI (gh) is not installed or not authenticated.');
+  }
+  try {
+    await exec('git', safeGitArgs(['push', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`]), { ...opts, timeout: 45_000 });
+  } catch (err) {
+    throw consoleError('git_push_failed', 'Failed to push branch {0}: {1}', branch, redactSensitiveText((err.stderr || err.message || '').trim()).slice(0, 400));
+  }
+  const prTitle = (title || '').trim() || `codex: ${record.task_id}`;
+  const prBody = (body || '').trim() || `Managed Codex worktree branch \`${branch}\`.`;
+  const ghArgs = ['pr', 'create', '--head', branch, '--title', prTitle, '--body', prBody];
+  if (base?.trim()) ghArgs.push('--base', base.trim());
+  if (draft) ghArgs.push('--draft');
+  try {
+    const res = await exec('gh', ghArgs, { ...opts, timeout: 30_000 });
+    const out = (res.stdout || '').trim();
+    const urlMatch = out.match(/https?:\/\/\S+/);
+    const url = urlMatch ? urlMatch[0] : out;
+    return { created: true, branch, url, title: prTitle };
+  } catch (err) {
+    throw consoleError('pr_create_failed', 'Failed to create Pull Request: {0}', redactSensitiveText((err.stderr || err.message || '').trim()).slice(0, 400));
+  }
+}
+
+async function listWorkspacePorts(workspaceDir) {
+  const realDir = realPath(workspaceDir);
+  const env = buildExecEnv();
+  const ports = [];
+
+  if (process.platform === 'win32') {
+    try {
+      const psScript = [
+        '$conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess;',
+        '$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,CommandLine;',
+        '$map = @{}; foreach ($p in $procs) { $map[$p.ProcessId] = $p };',
+        '$out = foreach ($c in $conns) { $p = $map[$c.OwningProcess]; if ($p) { [pscustomobject]@{ pid = $c.OwningProcess; port = $c.LocalPort; host = $c.LocalAddress; name = $p.Name; cmd = $p.CommandLine } } };',
+        '$out | ConvertTo-Json -Compress',
+      ].join(' ');
+      const res = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        env, timeout: 6000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+      });
+      const parsed = JSON.parse((res.stdout || '[]').trim() || '[]');
+      const rows = Array.isArray(parsed) ? parsed : [parsed];
+      const needle = realDir.toLowerCase();
+      for (const row of rows) {
+        const pid = Number(row?.pid);
+        const port = Number(row?.port);
+        const cmd = String(row?.cmd || '');
+        if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(port) || port <= 0) continue;
+        if (pid === process.pid || pid === process.ppid) continue;
+        if (!cmd.toLowerCase().includes(needle)) continue;
+        ports.push({
+          pid,
+          port,
+          host: String(row.host || '127.0.0.1'),
+          command: redactSensitiveText(String(row.name || cmd).slice(0, 120)),
+          cwd: realDir,
+        });
+      }
+    } catch {
+      // Port inspection unavailable on this host
+    }
+    return { cwd: realDir, ports };
+  }
+
+  // POSIX (macOS / Linux): enumerate listening TCP sockets with lsof, falling back to ss on Linux
+  const listeners = new Map(); // pid -> [{ port, host, procName }]
+  const addListener = (pid, port, host, procName) => {
+    if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(port) || port <= 0) return;
+    if (pid === process.pid || pid === process.ppid) return;
+    const list = listeners.get(pid) || [];
+    if (!list.some(item => item.port === port)) {
+      list.push({ port, host: host || '*', procName: procName || '' });
+      listeners.set(pid, list);
+    }
+  };
+  try {
+    const res = await exec('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pcn'], {
+      env, timeout: 5000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8',
+    });
+    let curPid = null;
+    let curCmd = '';
+    for (const rawLine of String(res.stdout || '').split('\n')) {
+      if (!rawLine) continue;
+      const tag = rawLine[0];
+      const val = rawLine.slice(1);
+      if (tag === 'p') {
+        curPid = Number(val);
+        curCmd = '';
+      } else if (tag === 'c') {
+        curCmd = val;
+      } else if (tag === 'n' && Number.isInteger(curPid) && curPid > 1) {
+        const m = val.match(/^(.*):(\d+)$/);
+        if (m) addListener(curPid, Number(m[2]), m[1], curCmd);
+      }
+    }
+  } catch {
+    // Try ss fallback on Linux below
+  }
+
+  if (!listeners.size && process.platform === 'linux') {
+    try {
+      const res = await exec('ss', ['-ltnpH'], {
+        env, timeout: 5000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8',
+      });
+      for (const rawLine of String(res.stdout || '').split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const cols = line.split(/\s+/);
+        const addr = cols[3] || '';
+        const am = addr.match(/^(.*):(\d+)$/);
+        if (!am) continue;
+        const port = Number(am[2]);
+        const host = am[1] || '*';
+        const procRe = /"([^"]+)",pid=(\d+)/g;
+        let pm;
+        while ((pm = procRe.exec(line)) !== null) {
+          addListener(Number(pm[2]), port, host, pm[1]);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (!listeners.size) return { cwd: realDir, ports: [] };
+  const pids = [...listeners.keys()];
+  const cwdByPid = new Map();
+  const cmdByPid = new Map();
+
+  // Read process cwd via /proc on Linux or batch lsof on macOS
+  if (process.platform === 'linux') {
+    for (const pid of pids) {
+      try {
+        cwdByPid.set(pid, fs.realpathSync(`/proc/${pid}/cwd`));
+      } catch { /* permission denied or exited */ }
+    }
+  } else {
+    try {
+      const res = await exec('lsof', ['-a', '-p', pids.join(','), '-d', 'cwd', '-Fn'], {
+        env, timeout: 4000, maxBuffer: 1024 * 1024, encoding: 'utf8',
+      });
+      let p = null;
+      for (const line of String(res.stdout || '').split('\n')) {
+        if (!line) continue;
+        if (line[0] === 'p') p = Number(line.slice(1));
+        else if (line[0] === 'n' && Number.isInteger(p)) cwdByPid.set(p, line.slice(1));
+      }
+    } catch { /* ignore */ }
+  }
+
+  try {
+    const res = await exec('ps', ['-o', 'pid=,command=', '-p', pids.join(',')], {
+      env, timeout: 3000, maxBuffer: 1024 * 1024, encoding: 'utf8',
+    });
+    for (const line of String(res.stdout || '').split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (m) cmdByPid.set(Number(m[1]), m[2].trim());
+    }
+  } catch { /* ignore */ }
+
+  for (const [pid, items] of listeners) {
+    const procCwd = cwdByPid.get(pid) || '';
+    const cmdLine = cmdByPid.get(pid) || '';
+    let ownsWorkspace = false;
+    if (procCwd) {
+      try {
+        ownsWorkspace = pathWithin(realDir, realPath(procCwd));
+      } catch {
+        ownsWorkspace = false;
+      }
+    }
+    if (!ownsWorkspace && cmdLine && cmdLine.includes(realDir)) {
+      ownsWorkspace = true;
+    }
+    if (!ownsWorkspace) continue;
+    for (const item of items) {
+      ports.push({
+        pid,
+        port: item.port,
+        host: item.host,
+        command: redactSensitiveText((cmdLine || item.procName || 'process').slice(0, 140)),
+        cwd: procCwd || realDir,
+      });
+    }
+  }
+  ports.sort((a, b) => a.port - b.port);
+  return { cwd: realDir, ports };
+}
+
+async function stopWorkspacePort(ctx, { pid, confirmStop }) {
+  if (confirmStop !== true) {
+    throw consoleError('stop_port_confirmation', 'Stopping a port process requires explicit confirmation (confirmStop: true).');
+  }
+  const dir = workspace(ctx);
+  const scanned = await listWorkspacePorts(dir);
+  const matched = scanned.ports.find(item => item.pid === pid);
+  if (!matched || pid === process.pid || pid === process.ppid) {
+    throw consoleError('port_not_owned', 'Process {0} does not belong to the registered workspace.', pid);
+  }
+  if (process.platform === 'win32') {
+    await exec('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 5000, windowsHide: true });
+  } else {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (isPidAlive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+  return { stopped: true, pid, port: matched.port };
+}
+
+export function registerConsoleActions(server, { store, runner, consoleDb, appBridge = null, guarded, ok, meta }) {
   const thread = { threadId: z.string().min(1).max(256) };
   const cursor = z.object({ offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), stamp: z.string().regex(/^[a-f0-9]{24}$/), skipping: z.boolean() });
   function register(name, title, shape, handler) {
@@ -464,6 +873,10 @@ export function registerConsoleActions(server, { store, runner, consoleDb, guard
     ({ threadId, ...opts }) => collectGitDiff(taskContext(store, threadId), opts));
   register('console_stop', 'Stop managed operation', thread, async ({ threadId }) => {
     const { task, record } = taskContext(store, threadId);
+    if (appBridge?.getThreadBridgeState?.(task.id)?.activeTurnId) {
+      const interrupted = await appBridge.interruptTurn({ threadId: task.id });
+      if (interrupted?.interrupted) return { stopped: true, alreadyFinished: false, bridgeInterrupted: true };
+    }
     const result = runner.stopManagedTask({ threadId: task.id, taskId: record?.task_id });
     if (result.stopped) return { stopped: result.stopped, alreadyFinished: result.alreadyFinished };
     if (record?.status === 'running') {
@@ -475,11 +888,54 @@ export function registerConsoleActions(server, { store, runner, consoleDb, guard
   });
   register('console_clean_worktree', 'Clean managed worktree', { ...thread, confirmUnmerged: z.boolean().optional(), confirmDirty: z.boolean().optional() },
     ({ threadId, confirmUnmerged, confirmDirty }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged, confirmDirty));
-  register('console_review', 'Review workspace changes.', thread, ({ threadId }) => {
+  register('console_review', 'Review workspace changes.', {
+    ...thread,
+    mode: z.enum(['standard', 'adversarial']).optional(),
+    model: z.string().min(1).max(160).optional(),
+    effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+    serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional(),
+    idleTimeoutSec: z.number().int().min(0).max(3600).optional(),
+  }, ({ threadId, mode, model, effort, serviceTier, idleTimeoutSec }) => {
     const ctx = taskContext(store, threadId);
-    return { op: runner.startReview({ threadId: ctx.task.id, taskId: ctx.record && managedId(ctx.record), cwd: workspace(ctx) }) };
+    return {
+      op: runner.startReview({
+        threadId: ctx.task.id,
+        taskId: ctx.record && managedId(ctx.record),
+        cwd: workspace(ctx),
+        mode,
+        model,
+        effort,
+        serviceTier,
+        idleTimeoutSec,
+      }),
+    };
   });
   register('console_events', 'Task events', { ...thread, cursor: cursor.nullable().optional() },
     ({ threadId, cursor }) => readEvents(store, taskContext(store, threadId).record, cursor));
   register('console_diagnostics', 'Diagnostics bundle', {}, () => diagnostics(store, runner, consoleDb));
+  register('console_revert_file', 'Revert file changes', {
+    ...thread,
+    filePath: z.string().min(1).max(512),
+    confirmRevert: z.boolean(),
+  }, ({ threadId, filePath, confirmRevert }) => revertFile(taskContext(store, threadId), { filePath, confirmRevert }));
+  register('console_merge_branch', 'Merge managed branch', {
+    ...thread,
+    confirmMerge: z.boolean(),
+  }, ({ threadId, confirmMerge }) => mergeManagedBranch(store, runner, taskContext(store, threadId), { confirmMerge }));
+  register('console_create_pr', 'Create Pull Request', {
+    ...thread,
+    confirmPushPr: z.boolean(),
+    title: z.string().min(1).max(200).optional(),
+    body: z.string().max(16000).optional(),
+    base: z.string().min(1).max(120).optional(),
+    draft: z.boolean().optional(),
+  }, ({ threadId, confirmPushPr, title, body, base, draft }) =>
+    createManagedPr(store, runner, taskContext(store, threadId), { confirmPushPr, title, body, base, draft }));
+  register('console_list_ports', 'List listening ports', thread,
+    ({ threadId }) => listWorkspacePorts(workspace(taskContext(store, threadId))));
+  register('console_stop_port', 'Stop port process', {
+    ...thread,
+    pid: z.number().int().min(2).max(4194304),
+    confirmStop: z.boolean(),
+  }, ({ threadId, pid, confirmStop }) => stopWorkspacePort(taskContext(store, threadId), { pid, confirmStop }));
 }

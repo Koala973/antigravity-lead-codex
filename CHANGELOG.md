@@ -2,6 +2,50 @@
 
 All notable changes to **antigravity-lead-codex** will be documented in this file.
 
+## [2.1.0] - 2026-12-02
+
+### English
+
+#### What's New
+- Added real-time bidirectional control over the official local `codex app-server --stdio` channel: toggle **Queue / Steer** mid-turn (`Alt+S`), interrupt active live turns, stream live plan updates into the progress card, and approve or answer command, file-change, permission, and user-input prompts directly in the side pane.
+- Added line-by-line inline diff comments in the Changes tab with one-click **Send comments to Chat** and **Rework in Codex**, plus gated single-file revert and managed `agy-worker/*` branch merge / Pull Request actions protected by explicit double-confirmation modals.
+- Added an **Overview** analytics dashboard displaying 7-day token and task trends, managed subagent success rate, average duration, cache hit rate, top models, and interactive parent–subagent topology.
+- Added per-thread context occupancy bars, cache hit rate badges, cache-drop warnings, and quick controls for **Fast speed tier**, **Adversarial review**, **Rescue**, and workspace-scoped listening port inspection and cleanup.
+- Added automatic isolated worktree dependency warmup (preferring macOS copy-on-write clones and Linux reflinks with safe symlink fallback and clean unlinking), 80% soft-timeout warnings, an idle-output watchdog, and plugin-isolated execution defaults in Settings that never modify `~/.codex/config.toml`.
+- Added needs-attention task sorting, unread indicators, a `Needs attention` jump button (`Alt+]` / `Ctrl+Shift+]`), optional gentle Web Audio alerts, an upgraded 6-state Starry-Night pixel purple cat and icon set, one-sentence AI installation (`INSTALL_SKILL.md`), and zero-setup offline preview mode (`?demo=1`).
+
+#### Improvements
+- Deferred plugin hot-reloads automatically whenever managed tasks or interactive turns are running so updates never interrupt active work.
+- Rendered Codex inline file citation directives (`:codex-file-citation{...}`) as clickable file chips in messages and clean basenames in task list previews.
+- Kept long multi-subagent threads comfortable to read in both narrow side panes and wide desktop layouts by placing child subagents in a single scrollable rail and keeping completed progress cards collapsed by default.
+- Extended rollout telemetry scanning with a progressive tail fallback so long threads ending with large command outputs still report accurate context occupancy and cache hit rates.
+
+#### Fixes
+- Mapped legacy `execCommandApproval` and `applyPatchApproval` responses to their protocol-compliant decision values alongside v2 approval requests.
+- Displayed explicit timeout error messages for timed-out managed runs instead of mislabeling the worker's last normal progress summary as a failure reason.
+- Added a Linux `ss` fallback alongside `lsof` for workspace listening port detection, and tightened narrow side-pane spacing so all navigation tabs and bottom composer controls stay visible without clipping.
+
+### 简体中文
+
+#### 新增
+- 新增直连本机官方 `codex app-server --stdio` 协议的双向实时控制：运行中可随时一键切换「排队唤醒 / 实时纠偏」（快捷键 `Alt+S`）、中断当前实时轮次、在进度卡中实时同步执行计划，并在侧栏顶部直接处理命令执行、文件改动、权限申请与提问确认卡片。
+- 变更页新增逐行行内批注能力，支持一键「批注发回对话」或「打回 Codex 返工」，并新增单文件撤回以及仅限受管 `agy-worker/*` 工作树分支的「合并分支」与「创建 PR」操作（全部受显式二次确认弹窗与服务端校验保护）。
+- 新增「总览」仪表盘视图，展示近 7 天消耗与任务趋势柱状图、受管成功率、平均耗时、全局缓存命中率、主力模型分布及可点击跳转的主次子代理协作拓扑。
+- 任务详情新增上下文占用进度条、缓存命中率与缓存骤降提示，以及「极速档 / 对抗审查 / 卡壳救援 / 端口」快捷控制栏；支持扫描并安全停止当前工作区遗留的监听端口进程。
+- 新增隔离工作树依赖自动预热（优先写时复制，降级安全软链且清理时只解绑链接、不碰主仓真实文件）、80% 软超时预警与无输出空闲超时看门狗，并在设置页提供插件级独立默认模型与策略配置（绝不修改全局 `~/.codex/config.toml`）。
+- 新增「待我处理」置顶排序、未读圆点与快捷跳转（`Alt+]` / `Ctrl+Shift+]`）、可选柔和提示音、全新星夜紫猫图标与六态像素猫动画、AI 一句话自动安装指引（`INSTALL_SKILL.md`）以及零环境离线演示模式（`?demo=1`）。
+
+#### 优化
+- 插件内自动更新检测到存在运行中受管任务或实时轮次时自动推迟热重载，避免半路打断活任务。
+- 将 Codex 回复中的原始文件引用标记（`:codex-file-citation{...}`）渲染为可一键打开的文件胶囊，并在左侧任务摘要中自动提炼为简洁文件名。
+- 优化多子代理长线程在窄侧栏与宽屏下的阅读空间：子代理条改为单行横向滚动，已完成任务的进度卡片默认收起且不再常驻遮挡阅读区。
+- 遥测读取增加渐进尾部回退扫描，即使长线程末尾包含超大命令输出也能准确解析上下文占比与缓存命中率。
+
+#### 修复
+- 兼容旧版 `execCommandApproval` 与 `applyPatchApproval` 审批响应字段映射，确保不同版本协议下审批回执均有效。
+- 超时结束的受管任务改为展示明确的超时或无输出超时原因，不再把执行过程中最后一条正常进展当作失败报错显示。
+- 为 Linux 工作区端口扫描补齐 `ss` 回退路径，并优化窄侧栏顶部导航与底部输入栏排版，消除裁切与溢出。
+
 ## [2.0.1] - 2026-12-01
 
 ### English
