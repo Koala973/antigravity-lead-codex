@@ -2,7 +2,7 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.1.0-7c3aed.svg" alt="Release v2.1.0" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.2.0-7c3aed.svg" alt="Release v2.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT 许可证" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI：Ubuntu、macOS 和 Windows" /> Ubuntu · macOS · Windows</a>
 </p>
@@ -15,7 +15,7 @@
 
 ![操作演示：实时流、额度环、内联差异、一键诊断与停止、像素紫猫，最后发送到对话](img/demo-walkthrough.gif)
 
-## v2.1.0 实景界面
+## v2.2.0 实景界面
 
 ![深色实时驾驶舱：双向实时纠偏与排队切换、命令审批卡片、上下文与缓存命中遥测、监听端口与实时计划进度](img/v21-cockpit-dark.png)
 
@@ -57,12 +57,12 @@ curl -fsSL https://raw.githubusercontent.com/Koala973/antigravity-lead-codex/mai
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.1.0.tar.gz
-cd antigravity-lead-codex-v2.1.0
+tar -xzf antigravity-lead-codex-v2.2.0.tar.gz
+cd antigravity-lead-codex-v2.2.0
 bash scripts/install.sh --console-only --no-build
 ```
 
-在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.1.0.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.1.0.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
+在 Windows 上，先用 `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.2.0.tar.gz` 计算哈希并与 `SHA256SUMS.txt` 核对，再用 `tar.exe -xzf antigravity-lead-codex-v2.2.0.tar.gz` 解压。进入解压后的目录，运行 `.\scripts\install.ps1 --console-only --no-build`。
 
 ## 核心亮点
 

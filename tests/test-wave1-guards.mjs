@@ -92,7 +92,7 @@ function testWorkflowsAndCommunityFiles() {
 function testVersionConsistencyChecker() {
   const baseline = checkVersions({ root: ROOT });
   assert.equal(baseline.ok, true, `checkVersions failed: ${baseline.errors.join('; ')}`);
-  assert.equal(baseline.version, '2.1.0');
+  assert.equal(baseline.version, '2.2.0');
   const currentVersion = baseline.version;
 
   const tagOk = checkVersions({ root: ROOT, tag: `v${currentVersion}` });

@@ -2,7 +2,7 @@
 <h1 align="center">Antigravity Lead Codex</h1>
 <p align="center"><a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
-  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.1.0-7c3aed.svg" alt="Release v2.1.0" /></a>
+  <a href="https://github.com/Koala973/antigravity-lead-codex/releases"><img src="https://img.shields.io/badge/release-v2.2.0-7c3aed.svg" alt="Release v2.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <a href="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml"><img src="https://github.com/Koala973/antigravity-lead-codex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI: Ubuntu, macOS, and Windows" /> Ubuntu · macOS · Windows</a>
 </p>
@@ -15,7 +15,7 @@
 
 ![Walkthrough: live stream, quota ring, inline diff, one-click diagnose and stop, pixel violet cat, then send to chat](img/demo-walkthrough.gif)
 
-## Live Views (v2.1.0)
+## Live Views (v2.2.0)
 
 ![Dark mode live cockpit: bidirectional Queue/Steer control, command approval card, context and cache telemetry, listening ports, and live plan progress](img/v21-cockpit-dark.png)
 
@@ -57,12 +57,12 @@ Download the tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf antigravity-lead-codex-v2.1.0.tar.gz
-cd antigravity-lead-codex-v2.1.0
+tar -xzf antigravity-lead-codex-v2.2.0.tar.gz
+cd antigravity-lead-codex-v2.2.0
 bash scripts/install.sh --console-only --no-build
 ```
 
-On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.1.0.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.1.0.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
+On Windows, compare the hash from `Get-FileHash -Algorithm SHA256 antigravity-lead-codex-v2.2.0.tar.gz` with `SHA256SUMS.txt`, extract with `tar.exe -xzf antigravity-lead-codex-v2.2.0.tar.gz`, then run `.\scripts\install.ps1 --console-only --no-build` from the extracted directory.
 
 ## Core Highlights
 

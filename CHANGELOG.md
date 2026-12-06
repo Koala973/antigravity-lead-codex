@@ -2,6 +2,36 @@
 
 All notable changes to **antigravity-lead-codex** will be documented in this file.
 
+## [2.2.0] - 2026-12-07
+
+### English
+
+#### What's New
+- Added a persistent local live daemon (`live-daemon.mjs`) and dynamic `ask_brain` tool injection so managed Codex workers can ask mid-turn questions (`status: "waiting_brain"`), receive answers via `dispatch.py reply` or the side pane, and wake the parent conversation automatically without polling.
+- Added instant zero-blank console hydration: `open_codex_console` embeds the initial snapshot directly, renders the light/dark shell immediately before host handshake completion, and supports proxy-frame window handshakes without auto-resize collapse.
+
+#### Improvements
+- Reduced initial and polled snapshot wire payload sizes by trimming redundant fields, capping managed agent summaries, and short-circuiting unchanged `ifVersion` polls.
+- Tightened strict schema validation on all Console MCP tools, unified `zh-CN` UI/server localization checks, enforced Python/Node PreToolUse hook decision parity, and preserved `task-*` / `disk-*` identifiers during secret redaction.
+- Pruned redundant repository prose and duplicate locale references based on a blinded ablation study, retaining compact root and runtime plugin/skill instructions backed by automated invariant tests.
+
+#### Fixes
+- Fixed side-pane blank flashes on open and eliminated redundant startup snapshot round-trips and slow synchronous git/disk scans on cold boot.
+
+### 简体中文
+
+#### 新增
+- 新增常驻本地实时守护服务（`live-daemon.mjs`）与动态 `ask_brain` 提问工具注入：受管 Codex 子任务在轮次中途遇到卡点或需要确认时可挂起为 `waiting_brain`，支持通过 `dispatch.py reply` 或侧栏审批卡片直接作答，并在完结或提问时自动唤醒主对话。
+- 新增零白屏秒开渲染：`open_codex_console` 直接内嵌首屏初始快照，界面外壳先于宿主握手零毫秒渲染并自适应深浅色主题，兼容代理窗口握手且不塌缩。
+
+#### 优化
+- 大幅瘦身首屏与轮询快照体积，裁掉冗余字段并截断长摘要，配合 `ifVersion` 条件短路径减少重复传输。
+- 为全部 Console MCP 工具启用严格入参校验，统一双语词条与服务端翻译完整性检查，强化 Python 与 Node 命令拦截守卫一致性，并修正密钥脱敏正则以避免误伤 `task-*` 与 `disk-*` 标识。
+- 依据盲法消融实验结论精简仓库冗余说明文档与重复中文参考，将核心约束沉淀为自动化守卫测试，仅保留精简后的根目录规范与运行时插件/技能指令。
+
+#### 修复
+- 修复打开侧栏控制台偶发白屏的问题，消除冷启动阶段的重复快照请求与阻塞式同步扫描延迟。
+
 ## [2.1.0] - 2026-12-02
 
 ### English
