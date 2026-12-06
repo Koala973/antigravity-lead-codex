@@ -255,6 +255,7 @@ test('dispatch.py run + live-daemon + SharedLiveAppBridge + dispatch.py reply co
   execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.invalid'], { windowsHide: true });
   execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { windowsHide: true });
   execFileSync('git', ['-C', repoDir, 'config', 'commit.gpgsign', 'false'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'core.autocrlf', 'false'], { windowsHide: true });
   fs.writeFileSync(path.join(repoDir, 'pool.js'), 'export const maxPool = 10;\n');
   execFileSync('git', ['-C', repoDir, 'add', '.'], { windowsHide: true });
   execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init'], { windowsHide: true });
@@ -434,6 +435,8 @@ rl.on('line', (line) => {
     } catch { /* ignore */ }
     await delay(150);
     sharedBridge.shutdownAll();
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    } catch { /* best effort on Windows handle release */ }
   }
 });

@@ -220,7 +220,9 @@ function buildSnapshotResponse({ limit = 100, ifVersion = null } = {}) {
   const rawQuota = quotaTracker.getFastQuota();
   const updateInfo = updater.getCachedState({ autoEnabled: uiPrefs.autoCheckUpdates });
   const bridgeRev = appBridge.getRevision();
-  const quotaKey = `${rawQuota?.source || ''}:${rawQuota?.updatedAtMs || 0}:${rawQuota?.bottleneck?.remainingPercent ?? ''}`;
+  const quotaKey = rawQuota?.available
+    ? `${rawQuota.source || ''}:${rawQuota.updatedAtMs || 0}:${rawQuota.bottleneck?.remainingPercent ?? ''}`
+    : `none:${rawQuota?.source || 'none'}`;
   const updateKey = `${updateInfo?.status || ''}:${updateInfo?.latestVersion || ''}:${updateInfo?.restartRequired ? 1 : 0}:${updateInfo?.autoCheckDue ? 1 : 0}`;
   const locale = currentLocale();
   if (ifVersion) {

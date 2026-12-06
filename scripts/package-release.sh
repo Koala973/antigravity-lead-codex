@@ -62,9 +62,9 @@ STAGE="$TMP_STAGE/$PKG_NAME"
 mkdir -p "$STAGE"
 
 for f in LICENSE AGENTS.md README.md README_ZH.md INSTALL_SKILL.md CHANGELOG.md CONTRIBUTING.md SECURITY.md; do
-  [[ -f "$ROOT_DIR/$f" ]] && cp "$ROOT_DIR/$f" "$STAGE/"
+  if [[ -f "$ROOT_DIR/$f" ]]; then cp "$ROOT_DIR/$f" "$STAGE/"; fi
 done
-[[ -d "$ROOT_DIR/docs" ]] && cp -R "$ROOT_DIR/docs" "$STAGE/"
+if [[ -d "$ROOT_DIR/docs" ]]; then cp -R "$ROOT_DIR/docs" "$STAGE/"; fi
 cp -R "$ROOT_DIR/img" "$ROOT_DIR/scripts" "$STAGE/"
 cp -R "$ROOT_DIR/plugins" "$ROOT_DIR/skills" "$STAGE/"
 

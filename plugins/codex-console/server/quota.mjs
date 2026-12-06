@@ -251,7 +251,7 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = fa
     windows: [],
     credits: null,
     resetCreditsAvailable: 0,
-    updatedAtMs: now,
+    updatedAtMs: 0,
   };
   rolloutCache.set(sessionsDir, {
     cachedAtMs: now,

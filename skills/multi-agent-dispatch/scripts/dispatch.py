@@ -332,7 +332,7 @@ def _is_runnable_file(candidate: str) -> bool:
     if not os.path.isfile(candidate):
         return False
     if os.name == "nt":
-        return os.path.splitext(os.path.realpath(candidate))[1].lower() == ".exe"
+        return os.path.splitext(os.path.realpath(candidate))[1].lower() in (".exe", ".mjs")
     return os.access(candidate, os.X_OK)
 
 
@@ -623,9 +623,14 @@ def get_git_bin() -> str | None:
 
 
 def probe_version(cmd: list[str]) -> str | None:
+    exec_cmd = list(cmd)
+    if exec_cmd and exec_cmd[0].lower().endswith(".mjs"):
+        node_bin = get_node_bin()
+        if node_bin:
+            exec_cmd = [node_bin, *exec_cmd]
     try:
         proc = subprocess.run(
-            cmd,
+            exec_cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",

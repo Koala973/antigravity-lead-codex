@@ -232,7 +232,7 @@ test('console_snapshot conditional ifVersion short-circuits unchanged polls over
   sdb.close();
 
   const child = spawn(process.execPath, ['--no-warnings', BOOT_LAUNCHER, '--data-dir', dataDir], {
-    env: { ...process.env, CODEX_HOME: codexHome, AGY_DISPATCH_STATE_DIR: dispDir },
+    env: { ...process.env, CODEX_HOME: codexHome, CODEX_LIVE_DAEMON_DIR: dataDir, CODEX_BIN: '/nonexistent-codex', AGY_DISPATCH_STATE_DIR: dispDir },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -272,6 +272,7 @@ test('console_snapshot conditional ifVersion short-circuits unchanged polls over
     assert.equal(first.unchanged, undefined);
     assert.equal(first.tasks.length, 1);
 
+    await new Promise(r => setTimeout(r, 30));
     const second = (await rpc('tools/call', { name: 'console_snapshot', arguments: { limit: 40, ifVersion: first.version } })).structuredContent;
     assert.equal(second.unchanged, true);
     assert.equal(second.version, first.version);
