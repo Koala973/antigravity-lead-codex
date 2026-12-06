@@ -45,7 +45,7 @@ jobs:
           bash -n plugins/codex-console/bin/run-server.sh
           python3 -m py_compile skills/multi-agent-dispatch/scripts/dispatch.py
           python3 -m py_compile plugins/codex-auto-router/hooks/allow_dispatch.py
-          for f in plugins/codex-console/server/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
+          for f in plugins/codex-console/server/*.mjs plugins/codex-console/shared/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
             node --check "$f"
           done
           (cd plugins/codex-console && npm ci --no-audit --no-fund && npm run build:ui)
@@ -53,10 +53,10 @@ jobs:
 
       - name: Run Full Test Suite Before Packaging
         run: |
-          node --no-warnings tests/test-wave1-guards.mjs
-          node --no-warnings tests/test-wave2-hardening.mjs
-          node --no-warnings tests/test-mcp-console.mjs
-          for suite in tests/test-wave3-*.mjs tests/test-wave4-*.mjs; do node --no-warnings "$suite"; done
+          for suite in tests/test-*.mjs; do
+            echo "=== Running ${suite} ==="
+            node --no-warnings "$suite"
+          done
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Package Prebuilt UI Release Tarball

@@ -70,7 +70,7 @@ jobs:
           bash -n plugins/codex-console/bin/run-server.sh
           python -m py_compile skills/multi-agent-dispatch/scripts/dispatch.py
           python -m py_compile plugins/codex-auto-router/hooks/allow_dispatch.py
-          for f in plugins/codex-console/server/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
+          for f in plugins/codex-console/server/*.mjs plugins/codex-console/shared/*.mjs plugins/codex-console/bin/*.mjs plugins/codex-auto-router/hooks/*.mjs scripts/*.mjs tests/*.mjs; do
             node --check "$f"
           done
 
@@ -83,19 +83,13 @@ jobs:
       - name: Verify Built UI Bundle Matches Source
         run: git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --exit-code -- plugins/codex-console/dist/
 
-      - name: Run Wave 1 Hygiene & Guard Tests
-        run: node --no-warnings tests/test-wave1-guards.mjs
-
-      - name: Run Wave 2 Security, Process & Cross-Platform Tests
-        run: node --no-warnings tests/test-wave2-hardening.mjs
-
-      - name: Run MCP Server & Console Tests
-        run: node --no-warnings tests/test-mcp-console.mjs
-
-      - name: Run Wave 3 & Wave 4 acceptance tests
+      - name: Run All Node Guard, Console, UI & Invariant Suites
         shell: bash
         run: |
-          for suite in tests/test-wave3-*.mjs tests/test-wave4-*.mjs; do node --no-warnings "$suite"; done
+          for suite in tests/test-*.mjs; do
+            echo "=== Running ${suite} ==="
+            node --no-warnings "$suite"
+          done
 
       - name: Run Dispatcher & Hook Unit Tests
         run: python -m unittest discover -s tests -p "test_*.py" -v

@@ -1,11 +1,3 @@
----
-name: codex-console
-description: >-
-  Use the Antigravity Lead Codex MCP server and side-pane UI to visualize,
-  steer, answer mid-turn questions, and inspect live OpenAI Codex sessions and
-  isolated Git worktrees.
----
-
 # Antigravity Lead Codex（侧栏实时驾驶舱与双向控制桥）
 
 `codex-console`（显示名称 **Antigravity Lead Codex**）与共享双向守护进程 `live-daemon.mjs` 协同，打通 **Antigravity（主控大脑）⇄ OpenAI Codex（执行端）** 的实时可视与自动唤醒闭环：

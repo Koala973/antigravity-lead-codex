@@ -88,6 +88,7 @@ def _trusted_python_paths() -> set[str]:
         candidates.extend(
             [
                 os.path.expanduser("~/.local/bin/python3"),
+                os.path.expanduser("~/.local/bin/python"),
                 "/opt/homebrew/bin/python3",
                 "/usr/local/bin/python3",
                 "/usr/bin/python3",

@@ -292,11 +292,11 @@ server.registerTool(
     title: 'Antigravity Lead Codex',
     description:
       "Open the Antigravity and Codex console to inspect tasks and subagents, diagnose blockers, or send messages.",
-    inputSchema: {
+    inputSchema: z.object({
       tab: z.enum(['tasks', 'overview', 'subagents', 'collab', 'settings']).optional().describe("Initially active tab"),
       threadId: z.string().optional().describe("Codex session to focus"),
       query: z.string().optional().describe("Initial search query"),
-    },
+    }).strict(),
     _meta: PANE_META,
   },
   guarded(async (args = {}) => {
@@ -327,14 +327,14 @@ server.registerTool(
   {
     title: "List Codex tasks",
     description: "Find local Codex CLI, Desktop and worktree sessions, goal blockers and managed agents.",
-    inputSchema: {
+    inputSchema: z.object({
       query: z.string().optional().describe("Search by task, project, branch or path"),
       project: z.string().optional().describe("Filter by project"),
       status: z.string().optional().describe("Filter by status code, e.g. running, blocked, goal_active, exec_done, failed, interrupted or archived"),
       onlyExec: z.boolean().optional().describe("Show only CLI and worktree tasks"),
       includeSubagents: z.boolean().optional().describe("Include subagent threads"),
       limit: z.number().int().min(1).max(200).optional().describe("Maximum results (default 40)"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async (args = {}) => {
@@ -380,9 +380,9 @@ server.registerTool(
   {
     title: "Get Codex task details",
     description: "Read the session goal, recent messages, queue, operations and cross-session bindings.",
-    inputSchema: {
+    inputSchema: z.object({
       threadId: z.string().min(4).describe("Full Codex session UUID or eight-character prefix"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({ threadId }) => {
@@ -411,7 +411,7 @@ server.registerTool(
     title: "Ask a read-only question or diagnose a blocker",
     description:
       "Ask in a temporary read-only Codex session, run an adversarial review, build a rescue plan, or diagnose the current goal.",
-    inputSchema: {
+    inputSchema: z.object({
       threadId: z.string().min(4).describe("Target Codex session UUID"),
       prompt: z.string().optional().describe("Custom question (omit to diagnose the current blocker)"),
       preset: z.enum(['diagnose_blocker', 'adversarial_review', 'rescue_plan', 'custom']).optional().describe("Preset read-only prompt mode"),
@@ -420,7 +420,7 @@ server.registerTool(
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously for fast answers"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({ threadId, prompt, preset, model, effort, serviceTier, idleTimeoutSec, waitMs = 0 }) => {
@@ -468,7 +468,7 @@ server.registerTool(
   {
     title: "Send a message to Codex",
     description: "Deliver instructions via codex queue --resume, codex exec resume, dispatch.py resume or a read-only question.",
-    inputSchema: {
+    inputSchema: z.object({
       threadId: z.string().min(4).describe("Target Codex session UUID"),
       message: z.string().min(1).describe("Message or instructions to send"),
       mode: z.enum(['queue', 'steer', 'resume', 'dispatch_resume', 'readonly']).optional().describe("Delivery mode (default queue; steer directs an active interactive turn)"),
@@ -480,7 +480,7 @@ server.registerTool(
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({
@@ -551,7 +551,7 @@ server.registerTool(
     title: "Start a managed Codex subagent",
     description:
       "Start dispatch.py in an isolated Git worktree with structured handoff context. Tip: for long-running tasks that should automatically wake up the conversation on completion or mid-turn question, launch dispatch.py directly via run_command (WaitMsBeforeAsync: 500).",
-    inputSchema: {
+    inputSchema: z.object({
       cwd: z.string().min(1).describe("Absolute repository or working directory path"),
       prompt: z.string().min(1).describe("Task goal and instructions for the Codex worker"),
       title: z.string().max(160).optional().describe("Clean short task title shown in console"),
@@ -576,7 +576,7 @@ server.registerTool(
       changeKey: z.string().optional().describe("Optional change or goal key for cross-session binding"),
       goalTitle: z.string().optional().describe("Optional goal title"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async (args) => {
@@ -597,10 +597,10 @@ server.registerTool(
   {
     title: "Stop a background operation",
     description: "Stop a running diagnosis, resume or managed subagent process group.",
-    inputSchema: {
+    inputSchema: z.object({
       opId: z.string().min(3).describe("Background operation ID"),
       reason: z.string().optional().describe("Optional reason for stopping"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({ opId, reason }) => {
@@ -620,8 +620,8 @@ server.registerTool(
   {
     title: "Manage cross-session bindings",
     description:
-      "Link a change or BLACKBOARD task to a Codex session and record handoffs.",
-    inputSchema: {
+      "Link a change or structured goal to a Codex session and record handoffs.",
+    inputSchema: z.object({
       action: z.enum(['list', 'upsert', 'delete', 'log_message']),
       id: z.string().optional().describe("Binding ID to update, delete or log against"),
       changeKey: z.string().optional().describe("Change or task key (e.g. feat-codex-console)"),
@@ -635,7 +635,7 @@ server.registerTool(
       notes: z.string().optional(),
       messageContent: z.string().optional().describe("Handoff message for log_message"),
       author: z.string().optional(),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async (args) => {
@@ -685,10 +685,10 @@ server.registerTool(
   {
     title: 'Console Snapshot',
     description: "Read the live console snapshot (app only)",
-    inputSchema: {
+    inputSchema: z.object({
       limit: z.number().int().min(10).max(250).optional(),
       ifVersion: z.string().max(160).optional(),
-    },
+    }).strict(),
     _meta: APP_ONLY_META,
   },
   guarded(async ({ limit = 100, ifVersion = null } = {}) => {
@@ -702,7 +702,7 @@ server.registerTool(
   {
     title: "Console preferences",
     description: "Read, save or reset local console preferences.",
-    inputSchema: {
+    inputSchema: z.object({
       action: z.enum(['get', 'save', 'reset']).optional(),
       prefs: z.object({
         locale: z.enum(['en', 'zh-CN']).optional(),
@@ -720,7 +720,7 @@ server.registerTool(
         notifySound: z.boolean().optional(),
         autoSortNeedsAttention: z.boolean().optional(),
       }).strict().optional(),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({ action = 'get', prefs = {} } = {}) => {
@@ -781,7 +781,7 @@ server.registerTool(
   {
     title: 'Refresh Codex Quota Live',
     description: "Query live Codex quota windows and reset times (app only)",
-    inputSchema: {},
+    inputSchema: z.object({}).strict(),
     _meta: APP_ONLY_META,
   },
   guarded(async () => {
@@ -795,13 +795,13 @@ server.registerTool(
   {
     title: 'Toggle Pin / Hide / Settle / Rename Thread',
     description: "Pin, hide, settle/reopen or rename a session in the console database.",
-    inputSchema: {
+    inputSchema: z.object({
       threadId: z.string().min(4),
       pinned: z.boolean().optional(),
       hidden: z.boolean().optional(),
       settled: z.boolean().optional(),
       customTitle: z.string().optional(),
-    },
+    }).strict(),
     _meta: APP_ONLY_META,
   },
   guarded(async ({ threadId, pinned, hidden, settled, customTitle }) => {
@@ -828,10 +828,10 @@ server.registerTool(
   {
     title: 'Get Background Operation',
     description: "Inspect a background operation's status and output (optionally waiting up to waitMs)",
-    inputSchema: {
+    inputSchema: z.object({
       opId: z.string().min(3).describe("Background operation ID"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait if still running"),
-    },
+    }).strict(),
     _meta: BOTH_META,
   },
   guarded(async ({ opId, waitMs = 0 }) => {
@@ -848,7 +848,7 @@ server.registerTool(
   'console_git_inspect',
   {
     title: 'Inspect Git & Worktree',
-    description: "Inspect the session Git branch, changes and docs/BLACKBOARD.md.",
+    description: "Inspect the session Git branch, worktree state, and scoped file changes.",
     inputSchema: z.object({
       threadId: z.string().min(1).optional(),
       cwd: z.string().min(1).optional(),

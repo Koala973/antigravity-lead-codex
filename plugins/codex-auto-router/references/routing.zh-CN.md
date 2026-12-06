@@ -1,6 +1,6 @@
 # 主控与本机 Codex 协同规则（双向直连与自动唤醒版）
 
-本规则与仓库中的 [docs/CAPABILITIES.md](../../../docs/CAPABILITIES.md) 保持一致。
+本说明与英文主规则 [rules/AGENTS.md](../rules/AGENTS.md) 保持一致。
 
 ## 1. 角色分工与零阻塞派发
 - **主控（Antigravity · Brain）负责**：需求澄清、架构决策、前端视觉与交互打磨、<=50 行微改、审查返回差异与实测结果、本地分支自动合并与最终交付。
