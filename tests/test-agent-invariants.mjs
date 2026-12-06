@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { translate } from '../plugins/codex-console/shared/i18n.mjs';
 import serverZh from '../plugins/codex-console/shared/server-zh.mjs';
+import { redactSensitiveText } from '../plugins/codex-console/server/console-db.mjs';
 import { hostTools, workerTools } from '../plugins/codex-console/server/cu-contract.mjs';
 import { evaluateHook } from '../plugins/codex-auto-router/hooks/run_hook.mjs';
 
@@ -47,9 +48,19 @@ function resolvePythonExecutable() {
   throw new Error('Python 3.10+ interpreter is required to run hook parity invariants');
 }
 
+function cleanupTempDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  } catch {
+    setTimeout(() => {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }, 300).unref();
+  }
+}
+
 function startMcpServer({ dataDir, codexHome, dispDir }) {
   const child = spawn(process.execPath, ['--no-warnings', BOOT_LAUNCHER, '--data-dir', dataDir], {
-    env: { ...process.env, CODEX_HOME: codexHome, AGY_DISPATCH_STATE_DIR: dispDir },
+    env: { ...process.env, CODEX_HOME: codexHome, CODEX_LIVE_DAEMON_DIR: dataDir, AGY_DISPATCH_STATE_DIR: dispDir },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -162,11 +173,17 @@ test('hook configuration, Python/Node parity, and dispatch.py subcommand sets st
     process.env.PYTHON_BIN = pyBin;
     process.env.AGY_DISPATCH_SCRIPT = DISPATCH_PY;
 
+    const malformedBatch = path.join(tmp, 'batch-bad.json');
+    fs.writeFileSync(malformedBatch, '["not-an-object"]');
+
     const vectors = [
       ...[...dispatchSubs]
         .filter(cmd => cmd !== 'batch')
         .map(cmd => ({ toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" ${cmd}` } } })),
+      { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" status\n` } } },
+      { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" run -- --prompt hi` } } },
       { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" batch --manifest "${validBatch}"` } } },
+      { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" batch --manifest "${malformedBatch}"` } } },
       { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" batch --manifest "${path.join(tmp, 'missing.json')}"` } } },
       { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" run --dangerously-bypass-approvals-and-sandbox` } } },
       { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" run --sandbox danger-full-access` } } },
@@ -318,7 +335,7 @@ test('MCP tools enforce strict Zod schemas, _meta.ui.visibility partition, CU is
     assert.equal(rejectedExtraKey, true, 'Strict Zod inputSchema must reject undeclared arguments at runtime');
   } finally {
     await mcp.stop();
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    cleanupTempDir(tmp);
   }
 });
 
@@ -534,7 +551,7 @@ test('console_snapshot and open_codex_console wire payloads stay < 500 KB, omit 
     assert.ok(Buffer.byteLength(JSON.stringify(unchanged), 'utf8') < 256, 'unchanged ifVersion response must stay < 256 B');
   } finally {
     await mcp.stop();
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    cleanupTempDir(tmp);
   }
 });
 
@@ -661,4 +678,61 @@ test('markdown links, SKILL frontmatter, references/ isolation, and INSTALL_SKIL
       assert.ok(fs.existsSync(path.join(ROOT, scriptRel)), `Missing script referenced by INSTALL_SKILL.md: ${scriptRel}`);
     }
   }
+});
+
+test('post-ablation markdown deletions and strict byte budgets stay enforced', () => {
+  for (const removedRel of [
+    'docs/ARCHITECTURE.md',
+    'docs/BLACKBOARD.md',
+    'docs/CAPABILITIES.md',
+    'docs/CU_BRIDGE.md',
+    'docs/DOCTOR.md',
+    'docs/V2_UPGRADE_SPEC.md',
+    'plugins/codex-auto-router/references/routing.zh-CN.md',
+    'plugins/codex-console/skills/codex-console/references/console.zh-CN.md',
+  ]) {
+    assert.equal(
+      fs.existsSync(path.join(ROOT, removedRel)),
+      false,
+      `Pruned markdown file must stay deleted: ${removedRel}`,
+    );
+  }
+
+  const budgets = [
+    ['AGENTS.md', 600],
+    ['INSTALL_SKILL.md', 700],
+    ['plugins/codex-auto-router/rules/AGENTS.md', 1200],
+    ['skills/multi-agent-dispatch/SKILL.md', 1300],
+    ['plugins/codex-console/skills/codex-console/SKILL.md', 900],
+  ];
+  for (const [rel, maxBytes] of budgets) {
+    const full = path.join(ROOT, rel);
+    assert.ok(fs.existsSync(full), `Required runtime/root markdown file missing: ${rel}`);
+    const bytes = fs.statSync(full).size;
+    assert.ok(bytes <= maxBytes, `${rel} exceeded byte budget (${bytes} > ${maxBytes})`);
+  }
+
+  const installSkillLines = fs.readFileSync(path.join(ROOT, 'INSTALL_SKILL.md'), 'utf8').trimEnd().split(/\r?\n/);
+  assert.ok(installSkillLines.length <= 12, `INSTALL_SKILL.md must stay <= 12 lines (got ${installSkillLines.length})`);
+});
+
+test('redactSensitiveText redacts API/GitHub secrets without corrupting task-* or disk-* IDs', () => {
+  const openaiLike = ['sk', 'proj', 'abc12345678901234567890'].join('-') + '-';
+  const antLike = ['sk', 'ant', 'xyz12345678901234567890'].join('-');
+  const ghLike = ['ghp', '1234567890abcdefghij123456'].join('_');
+  const sample = [
+    `token=${openaiLike}`,
+    `raw ${antLike}`,
+    ghLike,
+    'task-20261206-164640-e8cd34abcdef01234567',
+    'disk-1234567890123456789012',
+  ].join(' | ');
+  const redacted = redactSensitiveText(sample);
+  assert.equal(redacted.includes(openaiLike), false);
+  assert.equal(redacted.includes(antLike), false);
+  assert.equal(redacted.includes(ghLike), false);
+  assert.ok(redacted.includes('token=[REDACTED_KEY]'));
+  assert.ok(redacted.includes('[REDACTED_GH_TOKEN]'));
+  assert.ok(redacted.includes('task-20261206-164640-e8cd34abcdef01234567'));
+  assert.ok(redacted.includes('disk-1234567890123456789012'));
 });

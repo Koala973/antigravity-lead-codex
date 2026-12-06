@@ -26,7 +26,7 @@ const DEFAULT_OPS_RETENTION_DAYS = 30;
 export function redactSensitiveText(text) {
   if (typeof text !== 'string' || !text) return text;
   return text
-    .replace(/\bsk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, '[REDACTED_KEY]')
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GH_TOKEN]')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_GH_PAT]')
     .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, '[REDACTED_API_KEY]')

@@ -81,11 +81,10 @@ bash scripts/install.sh --console-only --no-build
 
 - **`multi-agent-dispatch`**：在隔离的 Git 工作树中运行任务，使用跨平台锁，并在启动前先把运行预留记录写入台账。
 - **`codex-auto-router`**：提供大脑与执行端的协作规则，以及用于调度的跨平台 Hook 守卫。
-- **[CU Bridge](docs/CU_BRIDGE.md)**：让受管 Codex 任务申请只读 Computer Use 验证，形成回验闭环。主机、调度器、执行端与操作员的角色彼此隔离；凭据按任务发放、短期有效；敏感步骤交给人工；每个调度任务最多自动修复两轮。需要先配置 CU Bridge；它不会向执行端开放浏览器或桌面控制权。
+- **CU Bridge**：让受管 Codex 任务申请只读 Computer Use 验证，形成回验闭环。主机、调度器、执行端与操作员的角色彼此隔离；凭据按任务发放、短期有效；敏感步骤交给人工；每个调度任务最多自动修复两轮。需要先配置 CU Bridge；它不会向执行端开放浏览器或桌面控制权。
 
 ## 文档与验证
 
 从源码检出目录或解压后的 Release 目录运行诊断：macOS/Linux 用 `bash scripts/doctor.sh`，Windows 用 `.\scripts\doctor.ps1`。脚本会检查环境，并对 MCP 连接做冒烟测试。
 
-- [架构](docs/ARCHITECTURE.md) · [能力说明](docs/CAPABILITIES.md) · [CU Bridge](docs/CU_BRIDGE.md) · [诊断指南](docs/DOCTOR.md)
 - [变更日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md)

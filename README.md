@@ -81,11 +81,10 @@ Prefer to keep the console lightweight? Nothing else is required. To add dispatc
 
 - **`multi-agent-dispatch`** — run tasks in isolated Git worktrees, using cross-platform locks and a run ledger that records the reservation before launch.
 - **`codex-auto-router`** — Brain–Hand collaboration rules and a cross-platform hook guard for dispatch.
-- **[CU Bridge](docs/CU_BRIDGE.md)** — close the loop by having managed Codex tasks request read-only Computer Use verification. Host, dispatcher, worker, and operator roles are isolated, task credentials are short-lived, sensitive steps are handed to a human, and automatic repair is capped at two rounds per dispatch task. Requires CU Bridge configuration; it does not give workers browser or desktop control.
+- **CU Bridge** — close the loop by having managed Codex tasks request read-only Computer Use verification. Host, dispatcher, worker, and operator roles are isolated, task credentials are short-lived, sensitive steps are handed to a human, and automatic repair is capped at two rounds per dispatch task. Requires CU Bridge configuration; it does not give workers browser or desktop control.
 
 ## Documentation & Verification
 
 Run `bash scripts/doctor.sh` on macOS/Linux or `.\scripts\doctor.ps1` on Windows from a checkout or extracted release to check the environment and smoke-test the MCP connection.
 
-- [Architecture](docs/ARCHITECTURE.md) · [Capabilities](docs/CAPABILITIES.md) · [CU Bridge](docs/CU_BRIDGE.md) · [Doctor](docs/DOCTOR.md)
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
