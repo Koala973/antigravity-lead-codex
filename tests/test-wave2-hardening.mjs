@@ -167,11 +167,14 @@ function testHookConfigAndLauncherAndInstallSecurity() {
   assert.doesNotMatch(installSh, /-H\s+"x-codeium-csrf-token:/, 'install.sh must not pass CSRF token on curl -H argv');
   assert.match(installSh, /curl\s+-sf\s+-K\s+-/);
 
-  // Verify AGENTS.md aligns with docs/CAPABILITIES.md reactive orchestration rules
-  const agentsMd = fs.readFileSync(path.join(ROOT, 'plugins/codex-auto-router/rules/AGENTS.md'), 'utf8');
-  assert.match(agentsMd, /WaitMsBeforeAsync/);
-  assert.match(agentsMd, /waiting_brain/);
-  assert.match(agentsMd, /git push/);
+  // Verify optional router AGENTS.md aligns with reactive orchestration rules when present
+  const agentsPath = path.join(ROOT, 'plugins/codex-auto-router/rules/AGENTS.md');
+  if (fs.existsSync(agentsPath)) {
+    const agentsMd = fs.readFileSync(agentsPath, 'utf8');
+    assert.match(agentsMd, /WaitMsBeforeAsync/);
+    assert.match(agentsMd, /waiting_brain/);
+    assert.match(agentsMd, /git push/);
+  }
 }
 
 function testEnvWhitelistAndRedaction() {

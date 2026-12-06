@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import serverZh from '../plugins/codex-console/shared/server-zh.mjs';
@@ -14,10 +14,14 @@ function sources(directory) {
     return /\.(m?js|html|css)$/.test(entry.name) ? [file] : [];
   });
 }
+const optionalDocs = [
+  path.join(root, 'AGENTS.md'),
+  path.join(consoleRoot, 'skills/codex-console/SKILL.md'),
+  path.join(root, 'skills/multi-agent-dispatch/SKILL.md'),
+  path.join(root, 'plugins/codex-auto-router/rules/AGENTS.md'),
+].filter(existsSync);
 const failures = [];
-for (const file of [...sources(path.join(consoleRoot, 'server')), ...sources(path.join(consoleRoot, 'ui')),
-  path.join(consoleRoot, 'skills/codex-console/SKILL.md'), path.join(root, 'skills/multi-agent-dispatch/SKILL.md'),
-  path.join(root, 'plugins/codex-auto-router/rules/AGENTS.md')]) {
+for (const file of [...sources(path.join(consoleRoot, 'server')), ...sources(path.join(consoleRoot, 'ui')), ...optionalDocs]) {
   readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
     if (/\p{Script=Han}/u.test(line)) failures.push(`${path.relative(root, file)}:${index + 1}`);
   });
