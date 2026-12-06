@@ -1,16 +1,20 @@
 # Antigravity and local Codex collaboration
 
-Antigravity owns requirements, architecture, UI polish, acceptance, merges and releases. Delegate independently testable backend modules, concurrency fixes, multi-file refactors and read-only reviews to local Codex. Use `docs/BLACKBOARD.md` when work spans multiple stages; record interfaces and acceptance criteria, not a running transcript. See the [Chinese reference](../references/routing.zh-CN.md).
+Antigravity owns requirements alignment, architecture, UI polish, acceptance, merges and releases. Delegate independently testable backend modules, concurrency fixes, multi-file refactors and read-only cross-reviews to local Codex via `dispatch.py`.
 
-## Approval gates
+## Direct dispatch and reactive wakeup
 
-1. **Gate 1 — Dispatch plan.** Before delegating, state the working directory, isolation, network access, difficulty, quality and acceptance criteria in 3–6 lines. Wait for approval unless the user explicitly says “run directly” for an offline Tier 1 task.
-2. **Gate 2 — Network and external writes.** Get explicit approval before enabling network access, installing packages, or writing to remote Git, documents, messages, databases or production services. “Run directly” does not waive this gate. Only pass `--network --network-approved` after approval. The hook returns `force_ask` for network dispatch.
-3. **Gate 3 — Explicit delegation.** If asked to delegate to Codex, perform at most three lightweight read-only checks first. If the requested route is unavailable, explain the blocker and offer host takeover or repair of the Codex integration; never silently substitute another executor.
-4. **Gate 4 — Merge and push.** Obtain explicit approval before merging a worker branch or pushing remotely. The hook requires confirmation for merges and cherry-picks from `agy-worker/*`.
+1. **Zero pre-dispatch ceremony.** Once user requirements are aligned, dispatch immediately without pausing to ask for a dispatch plan. Launch `dispatch.py` (`run`, `batch`, `resume`, `reply`, `review`) via `run_command` with `WaitMsBeforeAsync: 500` so the task runs in the background and Antigravity's native background-task notification wakes the conversation automatically upon completion or mid-turn question.
+2. **Module-partitioned parallelism.** Split multi-module work into parallel isolated Git worktrees (`dispatch.py run` in parallel or `dispatch.py batch`) only when file ownership (`--files`) is strictly non-overlapping; serialize tasks that share files or sequential dependencies.
+3. **Structured handoff packets.** Pass structured context (`--title`, `--context`, `--files`, `--contract`, `--verify`, or `--brief-file` in the conversation scratch directory) instead of writing temporary handoff files into the user's repository.
 
-## Execution and review
+## Bidirectional mid-turn handling and safety boundaries
 
-Default to offline `workspace-write` in an isolated Git worktree. Outside a repository with a HEAD commit, ask before selecting `--isolation inplace`; `auto` must not silently loosen isolation. Record the approval policy (default `on-failure`, optionally `on-request` or explicit `never`) in the task record.
+1. **Mid-turn `waiting_brain` escalation.** When a worker pauses with `status: "waiting_brain"` (`ask_brain` question, `userInput`, or escalated command approval), answer technical/context questions and routine workspace approvals directly via `dispatch.py reply` (`WaitMsBeforeAsync: 500`). Escalate to the user ONLY on redlines (deleting data, stopping services, spending new money, external messages, changing product direction, rotating keys/permissions, modifying global rules/configs) or genuine product-direction ambiguity.
+2. **Sandboxed networking and stripped secrets.** Managed `workspace-write` workers run inside isolated Git worktrees with workspace-write networking enabled and host secrets stripped via `build_exec_env()`. Outside a Git repository with a `HEAD` commit, ask before selecting `--isolation inplace`.
+3. **Explicit delegation.** If asked to delegate to Codex, perform at most three lightweight read-only checks first. If the route is unavailable, explain the blocker and offer host takeover or repair of the Codex integration; never silently substitute another executor.
+4. **Auto-merge local branches, gate remote push.** Merge verified `agy-worker/*` branches into the local branch automatically once tests pass and a heterogeneous `dispatch.py review` cross-review succeeds with zero blocking issues. Always obtain explicit human approval before pushing to a remote repository (`git push`, enforced via `force_ask`) or deploying to production.
 
-For high-impact architecture or storage changes, compare independent proposals based on the same requirements. Cross-review the diff and verify the tests. Fix actionable risks of data loss, incorrect financial results, unauthorized access or misdirected messages before merging. Record nonblocking suggestions separately. After two unsuccessful review rounds, escalate the specific disagreement to the user.
+## Architecture comparison and review limits
+
+For high-impact architecture or storage changes, compare independent proposals based on the same requirements. Fix actionable risks of data loss, incorrect financial results, unauthorized access or misdirected messages before merging; record nonblocking suggestions separately. After two unsuccessful review rounds, escalate the specific disagreement to the user.

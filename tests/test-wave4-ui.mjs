@@ -49,6 +49,7 @@ test('O1/O5/O6/O7/O8 ?demo=1 offline mode works end-to-end across light/dark, en
     assert.equal(document.documentElement.lang, 'zh-CN');
     assert.ok(document.querySelector('.demo-pill'), 'demo pill shown');
     assert.ok(document.querySelector('.telemetry-strip'), 'context & cache telemetry shown');
+    assert.ok(document.querySelector('[aria-label="背景摘要"]'), 'structured handoff brief strip shown');
     assert.ok(document.querySelector('.steer-seg'), 'Queue / Steer live toggle shown');
     assert.ok(document.querySelector('.port-chip'), 'demo workspace port chip shown');
     const citationBtn = document.querySelector('.md-citation');
@@ -94,9 +95,14 @@ test('O1/O5/O6/O7/O8 ?demo=1 offline mode works end-to-end across light/dark, en
     assert.equal(document.querySelectorAll('.trend-col').length, 7);
     assert.ok(document.querySelectorAll('.topo-node').length >= 3);
 
-    // Alt+] jumps to a task needing attention
+    // Alt+] jumps to a task needing attention (demo-thread-3 waiting_brain with askBrain card)
     document.dispatchEvent(new window.KeyboardEvent('keydown', { key: ']', altKey: true, bubbles: true }));
-    await until(() => document.querySelector('.detail-pane'), 'jumped to attention task');
+    await until(() => document.querySelector('[data-approval-submit="req-ask-3"]'), 'jumped to waiting_brain askBrain card');
+    document.querySelector('[data-subtab="history"]').click();
+    assert.ok(document.body.textContent.includes('待答问题'), 'askBrain heading rendered in zh-CN');
+    assert.ok(document.body.textContent.includes('待答复'), 'Waiting for Brain badge rendered in zh-CN');
+    document.querySelector('[data-approval-submit="req-ask-3"]').click();
+    await until(() => !document.querySelector('[data-approval-submit="req-ask-3"]'), 'askBrain card answered and cleared');
     assert.equal(errors.length, 0, JSON.stringify(errors));
   } finally {
     window.close();

@@ -216,6 +216,59 @@ function readPackageVersion(dir) {
   }
 }
 
+function pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin = process.execPath }) {
+  let realNode = nodeBin;
+  try { realNode = fs.realpathSync(nodeBin); } catch { /* ignore */ }
+  const mcpPath = path.join(consoleDest, 'mcp_config.json');
+  if (fs.existsSync(mcpPath)) {
+    try {
+      const mcpCfg = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+      const entry = mcpCfg?.mcpServers?.codex_console;
+      if (entry && typeof entry === 'object') {
+        const home = os.homedir();
+        const preferred = IS_WIN
+          ? [path.dirname(realNode), path.dirname(nodeBin)]
+          : [
+              path.dirname(realNode),
+              path.dirname(nodeBin),
+              path.join(home, '.local', 'bin'),
+              path.join(home, '.npm-global', 'bin'),
+              path.join(home, '.volta', 'bin'),
+              '/opt/homebrew/bin',
+              '/usr/local/bin',
+              '/usr/bin',
+              '/bin',
+            ];
+        const existing = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+        const seen = new Set();
+        const merged = [];
+        for (const dir of [...preferred, ...existing]) {
+          const key = IS_WIN ? dir.toLowerCase() : dir;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(dir);
+        }
+        entry.command = realNode;
+        entry.env = { ...(entry.env || {}), PATH: merged.join(path.delimiter) };
+        fs.writeFileSync(mcpPath, JSON.stringify(mcpCfg, null, 2) + '\n');
+      }
+    } catch { /* ignore malformed custom config */ }
+  }
+  if (routerDest) {
+    const hooksPath = path.join(routerDest, 'hooks.json');
+    if (fs.existsSync(hooksPath)) {
+      try {
+        const hooksCfg = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+        const hookList = hooksCfg?.['allow-multi-agent-dispatch']?.PreToolUse?.[0]?.hooks;
+        if (Array.isArray(hookList) && hookList[0]) {
+          hookList[0].command = `"${realNode}" "\${PLUGIN_ROOT}/hooks/run_hook.mjs"`;
+          fs.writeFileSync(hooksPath, JSON.stringify(hooksCfg, null, 2) + '\n');
+        }
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 function copyDirClean(src, dest, { excludeNames = new Set() } = {}) {
   fs.mkdirSync(dest, { recursive: true });
   for (const existing of fs.readdirSync(dest, { withFileTypes: true })) {
@@ -811,6 +864,7 @@ export class PluginUpdater {
           updatedComponents.push('multi-agent-dispatch');
         }
 
+        pinInstalledPluginRuntime({ consoleDest, routerDest: installRouter ? routerDest : null });
         const finalVersion = readPackageVersion(consoleDest);
         if (finalVersion !== extractedVersion || !fs.existsSync(path.join(consoleDest, 'dist', 'app.html'))) {
           throw consoleError('install_verify_failed', 'Installed plugin verification failed after extraction.');

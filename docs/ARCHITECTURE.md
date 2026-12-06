@@ -66,11 +66,12 @@ Binding messages are batch-loaded rather than queried per binding, binding delet
 
 ### Policy is enforced below the hook
 
-The auto-router hook can auto-allow only a narrowly parsed, unchained offline dispatcher invocation through the current Python interpreter and configured script path. Network flags, networked batch manifests, and worker-branch merges/cherry-picks require confirmation; malformed or unrecognized commands defer to standard approval. This is a convenience gate, not the sole security boundary.
+The auto-router hook (`run_hook.mjs` / `allow_dispatch.py`) auto-allows pure, unchained dispatcher invocations through a trusted absolute Python interpreter and configured script path, and forces human confirmation (`force_ask`) on remote Git pushes (`git push`). Malformed or unrecognized commands defer to standard approval.
 
-`dispatch.py` independently enforces policy for `run`, every `batch` item, and `resume`; Console independently checks `spawn_codex_worker` and networked `dispatch_resume`:
+`dispatch.py` and the Console runner enforce sandbox and secret boundaries at execution time:
 
-- `--network` requires explicit `--network-approved`; MCP calls require both `network: true` and `networkApproved: true`. Network is valid only with `workspace-write`. Resume defaults to network disabled and never silently inherits an earlier network grant.
+- Managed `workspace-write` runs enable networking by default (`--no-network` disables it, e.g. for `read-only` tasks and `cu-recover` repairs). Filesystem isolation is never relaxed to `danger-full-access`.
+- Structured handoff briefs (`title`, `context`, `files`, `contract`, `verify`) are persisted in `runs/<task_id>/brief.json` and `state.json` without writing temporary handoff files into user repositories; `batch` rejects overlapping `files` ownership across concurrent writable tasks.
 - A writable `--isolation auto` task outside a Git repository with a `HEAD` fails closed. Direct modification requires explicit `--isolation inplace`; read-only auto tasks may run in place.
 - `approval_policy` is restricted to `on-request`, `on-failure`, or `never` (dispatcher default `on-failure`) and is persisted in task records.
 - `buildExecEnv()` in `server/runner.mjs` and `build_exec_env()` in `dispatch.py` construct minimal allowlisted environments instead of forwarding host secrets. Additional names require `AGY_ALLOWED_ENV_VARS`; CU credentials are passed only through their intended scoped channel. `CODEX_BIN`, `PYTHON_BIN`, and `AGY_DISPATCH_SCRIPT` overrides are validated.
@@ -90,7 +91,7 @@ The dispatcher persists `status: "running"` before launching Codex, uses `fcntl`
 
 Read-only questions use an ephemeral Codex fork with `sandbox_mode="read-only"`, `approval_policy="never"`, network disabled, a finite timeout, an idle-output watchdog, and a private temporary output file. The original thread history is not appended to and the diagnostic sandbox cannot edit the workspace.
 
-For live interactive sessions, `server/app-server-bridge.mjs` lazily launches the local official `codex app-server --stdio` binary with `buildExecEnv()` (zero proxy, zero credential access). It tracks active turns, live plan updates (`turn/plan/updated`), token usage (`thread/tokenUsage/updated`), and pending server approval/user-input requests (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`, `item/tool/requestUserInput`), and cleans up cleanly on disconnect or server shutdown.
+For live bidirectional sessions, `server/live-daemon.mjs` and `server/app-server-bridge.mjs` connect to the local official `codex app-server --stdio` binary with `buildExecEnv()` (zero credential exposure), enabling `experimentalApi: true` and dynamically injecting `ask_brain`. Both CLI background waiters (`dispatch.py run / batch / resume / reply`) and the Side Pane (`server/live-client.mjs`) share the same live control plane: routine workspace approvals auto-advance, while `ask_brain` questions, `requestUserInput`, and redline commands pause the live turn (`status: "waiting_brain"`) and wake Antigravity Brain immediately while staying visible and overrideable in the Side Pane.
 
 Managed code review is separate: `console_review` invokes `dispatch.py review --approval-policy never` (supporting `--adversarial` and `--service-tier`) in a registered workspace. Inline diffs are assembled from redacted before/after content with three lines of context and per-line numbers for line-level commenting. Mutating workspace actions (`console_revert_file`, `console_merge_branch`, `console_create_pr`, `console_stop_port`) all enforce strict registered-workspace / managed-branch confinement plus explicit confirmation flags (`confirmRevert`, `confirmMerge`, `confirmPushPr`, `confirmStop`).
 

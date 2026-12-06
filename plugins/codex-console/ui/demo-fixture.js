@@ -62,6 +62,27 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
     updatedAtMs: now,
   };
 
+  const poolBridge = {
+    connected: true,
+    threadId: 'demo-thread-3',
+    activeTurnId: 'turn-live-3',
+    turnStatus: 'inProgress',
+    pendingApprovals: [
+      {
+        requestId: 'req-ask-3',
+        method: 'item/tool/call',
+        kind: 'askBrain',
+        threadId: 'demo-thread-3',
+        turnId: 'turn-live-3',
+        question: 'Should staging maxConnections target 32 or 64?',
+        context: 'Staging Postgres currently caps connections at 40.',
+        options: ['32', '64'],
+      },
+    ],
+    lastDeltaText: '',
+    updatedAtMs: now - 60_000,
+  };
+
   const tasks = [
     {
       id: 'demo-thread-1',
@@ -96,6 +117,11 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
         worktreeExists: true,
         serviceTier: 'priority',
         warmup: { mode: 'auto', warmed: [{ path: 'node_modules', strategy: 'cow_clone' }] },
+        brief: {
+          files: ['src/auth/pkce.ts', 'tests/pkce.spec.ts'],
+          verify: ['npm run test:auth'],
+          contract: 'refreshSession(client: AuthClient): Promise<TokenPair>',
+        },
       },
     },
     {
@@ -160,8 +186,8 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
       isAgyDispatched: true,
       isManagedDispatch: true,
       changeKeys: [],
-      latestReply: 'Blocked on staging pool maxConnections decision (32 vs 64).',
-      status: { code: 'blocked', label: 'Blocked', tone: 'amber' },
+      latestReply: 'Waiting for Brain: staging pool maxConnections decision (32 vs 64).',
+      status: { code: 'blocked', label: 'Waiting for Brain', tone: 'warning' },
       telemetry: {
         contextTokens: 64000,
         contextWindow: 200000,
@@ -170,14 +196,16 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
         lastCacheHitRate: 93.0,
         cacheDropWarning: false,
       },
+      liveBridge: poolBridge,
       dispatchTask: {
         taskId: 'pg-pool',
-        status: 'blocked',
+        status: 'waiting_brain',
         isolation: 'worktree',
         branch: 'agy-worker/pg-pool',
         repoRoot: '/workspace/acme-api',
         worktreePath: '/workspace/.worktrees/acme-api/pg-pool',
         worktreeExists: true,
+        pendingInteractions: poolBridge.pendingApprovals,
       },
     },
     {
@@ -485,7 +513,7 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
         const childThreads = tasks.filter(t => t.parentThreadId === task.id);
         return {
           task,
-          liveBridge: task.id === 'demo-thread-1' ? primaryBridge : null,
+          liveBridge: task.id === 'demo-thread-1' ? primaryBridge : task.id === 'demo-thread-3' ? poolBridge : null,
           messages: messagesByThread.get(task.id) || [],
           ops: opsByThread.get(task.id) || [],
           bindings: bindings.filter(b => b.threadId === task.id),
@@ -510,8 +538,8 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
           git: {
             isGit: true,
             branch: task.branch || 'main',
-            hasBlackboard: task.id === 'demo-thread-1',
-            blackboardPath: '/workspace/acme-web/docs/BLACKBOARD.md',
+            hasBlackboard: false,
+            blackboardPath: null,
             files: task.id === 'demo-thread-1' ? demoDiffFiles.map(f => ({ file: f.path, xy: f.xy, absPath: f.absPath })) : [],
             totalFiles: task.id === 'demo-thread-1' ? demoDiffFiles.length : 0,
           },
@@ -536,7 +564,24 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
         return { uiPrefs: { ...prefs } };
       }
       if (name === 'console_respond_approval') {
-        primaryBridge.pendingApprovals = primaryBridge.pendingApprovals.filter(item => item.requestId !== String(args.requestId));
+        const reqId = String(args.requestId);
+        if (poolBridge.pendingApprovals.some(item => item.requestId === reqId)) {
+          poolBridge.pendingApprovals = poolBridge.pendingApprovals.filter(item => item.requestId !== reqId);
+          const poolTask = tasks.find(t => t.id === 'demo-thread-3');
+          if (poolTask) {
+            poolTask.status = { code: 'running', label: 'Running', tone: 'violet' };
+            if (poolTask.dispatchTask) {
+              poolTask.dispatchTask.status = 'running';
+              poolTask.dispatchTask.pendingInteractions = [];
+            }
+            poolTask.latestReply = `Received Brain answer (${args.answer || '32'}); updating staging pool config.`;
+          }
+          const list = messagesByThread.get('demo-thread-3') || [];
+          list.push({ id: `m-${Date.now()}`, type: 'userMessage', turnId: 't3', text: String(args.answer || '32'), createdAtMs: Date.now() });
+          messagesByThread.set('demo-thread-3', list);
+          return { responded: true, liveBridge: poolBridge };
+        }
+        primaryBridge.pendingApprovals = primaryBridge.pendingApprovals.filter(item => item.requestId !== reqId);
         return { responded: true, liveBridge: primaryBridge };
       }
       if (name === 'console_interrupt_turn') {

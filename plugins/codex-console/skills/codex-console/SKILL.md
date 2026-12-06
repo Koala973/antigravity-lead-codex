@@ -1,16 +1,16 @@
 ---
 name: codex-console
 description: >-
-  Inspect local Codex sessions, manage dispatched workers and track collaboration
-  bindings from the Antigravity side pane.
+  Inspect local Codex sessions, monitor live bidirectional app-server turns,
+  answer or override mid-turn questions, and manage dispatched worktrees from
+  the Antigravity side pane.
 ---
 
 # Antigravity Lead Codex
 
-Open `open_codex_console` with an optional `tab`, `threadId` or search `query`. The pane reads local Codex SQLite data and the dispatcher ledger; managed workers and other Codex sessions are grouped separately. For a guided tour in Chinese, see the [Chinese reference](./references/console.zh-CN.md).
+Open `open_codex_console` with an optional `tab`, `threadId` or search `query`. The pane syncs local Codex SQLite threads, the dispatcher ledger, and the shared live `codex app-server` daemon (`live-daemon.mjs`) in real time. For Chinese guidance, see [console.zh-CN.md](./references/console.zh-CN.md).
 
-- Use `list_codex_tasks` to filter by project or state, and `get_codex_task_detail` to inspect the activity stream, recorded progress steps, goal, worktree changes and previous operations. Progress summaries are computed locally without a model call.
-- Use `ask_codex_readonly` for a read-only question or blocker diagnosis. Use `send_codex_message` for an intentional message to the selected thread; inspect the target before delivery.
-- Use `spawn_codex_worker` for an approved managed task. Prefer an isolated Git worktree. Never silently switch to in-place editing.
-- Use `manage_collab_binding` to associate a change with a thread in `console.sqlite`. Set `ownerRole` to `codex`, `antigravity` or `shared`.
-- Use `console_ui_prefs` to read, save or reset appearance, pet, activity display, language and automatic update check settings. English is the default; choose Simplified Chinese in Settings to switch without reloading.
+- **Long-running worker orchestration with auto-wakeup**: Launch `dispatch.py` (`run`, `batch`, `reply`, `resume`) via `run_command` (`WaitMsBeforeAsync: 500`) so Antigravity automatically wakes up the conversation when Codex completes or pauses with `status: "waiting_brain"`. All live turns stream simultaneously in the side pane.
+- **Inspection & status**: Use `list_codex_tasks`, `get_codex_task_detail`, and `console_get_op` (supports `waitMs` up to `25000`) to inspect live progress, token telemetry, structured briefs, worktree diffs, and background operations.
+- **Bidirectional control & Q&A**: Use `console_respond_approval` or `dispatch.py reply` to answer `ask_brain` questions, user-input prompts, or escalated approvals; use `send_codex_message` (`mode: "steer"`) for real-time mid-turn steering; use `ask_codex_readonly` (supports `waitMs`) for read-only diagnosis or adversarial review.
+- **Bindings & preferences**: Use `manage_collab_binding` to associate changes/goals with threads in `console.sqlite`, and `console_ui_prefs` to read or update plugin-local execution and UI preferences.

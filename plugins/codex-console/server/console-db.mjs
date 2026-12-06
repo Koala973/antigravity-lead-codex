@@ -75,6 +75,11 @@ export class ConsoleDB {
     this.dbPath = path.join(dataDir, 'console.sqlite');
     this.db = new DatabaseSync(this.dbPath);
     this._lastPruneMs = 0;
+    this._mutationSeq = 0;
+    this._uiPrefsCache = null;
+    this._allPrefsCache = null;
+    this._opsCache = new Map();
+    this._bindingsCache = new Map();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 3000;
@@ -197,6 +202,106 @@ export class ConsoleDB {
     }
 
     this.pruneOldOps();
+    this._stmts = {
+      dataVersion: this.db.prepare('PRAGMA data_version'),
+      getUiPrefs: this.db.prepare('SELECT key, value FROM ui_prefs'),
+      upsertUiPref: this.db.prepare(`
+        INSERT INTO ui_prefs (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `),
+      getMeta: this.db.prepare('SELECT value, updated_at FROM app_meta WHERE key = ?'),
+      setMeta: this.db.prepare(`
+        INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `),
+      deleteMeta: this.db.prepare('DELETE FROM app_meta WHERE key = ?'),
+      getAllPrefs: this.db.prepare(`
+        SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
+        FROM thread_prefs
+      `),
+      getThreadPref: this.db.prepare(`
+        SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
+        FROM thread_prefs WHERE thread_id = ?
+      `),
+      getThreadPrefBasic: this.db.prepare(
+        'SELECT pinned, pinned_at, hidden, settled, settled_at, custom_title FROM thread_prefs WHERE thread_id = ?'
+      ),
+      upsertThreadPref: this.db.prepare(`
+        INSERT INTO thread_prefs (thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(thread_id) DO UPDATE SET
+          pinned = excluded.pinned,
+          pinned_at = excluded.pinned_at,
+          hidden = excluded.hidden,
+          settled = excluded.settled,
+          settled_at = excluded.settled_at,
+          custom_title = excluded.custom_title,
+          updated_at = excluded.updated_at
+      `),
+      findRecentDuplicate: this.db.prepare(`
+        SELECT id, status, started_at
+        FROM console_ops
+        WHERE dedup_key = ? AND started_at >= ? AND status IN ('running', 'succeeded')
+        ORDER BY started_at DESC
+        LIMIT 1
+      `),
+      insertOp: this.db.prepare(`
+        INSERT INTO console_ops (id, thread_id, op_type, prompt, mode, status, meta_json, dedup_key, started_at)
+        VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
+      `),
+      getOpTiming: this.db.prepare('SELECT started_at, meta_json FROM console_ops WHERE id = ?'),
+      finishOp: this.db.prepare(`
+        UPDATE console_ops
+        SET status = ?, output_text = ?, error_text = ?, meta_json = ?, finished_at = ?, duration_ms = ?
+        WHERE id = ?
+      `),
+      getOp: this.db.prepare('SELECT * FROM console_ops WHERE id = ?'),
+      listOpsByThread: this.db.prepare('SELECT * FROM console_ops WHERE thread_id = ? ORDER BY started_at DESC LIMIT ?'),
+      listOpsAll: this.db.prepare('SELECT * FROM console_ops ORDER BY started_at DESC LIMIT ?'),
+      getBinding: this.db.prepare('SELECT * FROM collab_bindings WHERE id = ?'),
+      listBindingsByThread: this.db.prepare('SELECT * FROM collab_bindings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT ?'),
+      listBindingsAll: this.db.prepare('SELECT * FROM collab_bindings ORDER BY updated_at DESC LIMIT ?'),
+      findBindingByKey: this.db.prepare(
+        "SELECT * FROM collab_bindings WHERE change_key = ? AND COALESCE(thread_id, '') = COALESCE(?, '') LIMIT 1"
+      ),
+      updateBinding: this.db.prepare(`
+        UPDATE collab_bindings
+        SET change_key = ?, goal_title = ?, thread_id = ?, task_id = ?,
+            owner_role = ?, status = ?, repo_path = ?, branch = ?, notes = ?, updated_at = ?
+        WHERE id = ?
+      `),
+      insertBinding: this.db.prepare(`
+        INSERT INTO collab_bindings (
+          id, change_key, goal_title, thread_id, task_id, owner_role,
+          status, repo_path, branch, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      deleteBindingMessages: this.db.prepare('DELETE FROM collab_messages WHERE binding_id = ?'),
+      deleteBinding: this.db.prepare('DELETE FROM collab_bindings WHERE id = ?'),
+      insertCollabMessage: this.db.prepare(`
+        INSERT INTO collab_messages (id, binding_id, thread_id, direction, author, content, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `),
+      touchBinding: this.db.prepare('UPDATE collab_bindings SET updated_at = ? WHERE id = ?'),
+    };
+  }
+
+  _bumpRevision() {
+    this._mutationSeq += 1;
+    this._uiPrefsCache = null;
+    this._allPrefsCache = null;
+    this._opsCache.clear();
+    this._bindingsCache.clear();
+  }
+
+  getRevision() {
+    let dv = 0;
+    try {
+      dv = Number(this._stmts?.dataVersion?.get()?.data_version || 0);
+    } catch {
+      dv = 0;
+    }
+    return `${this._mutationSeq}:${dv}`;
   }
 
   pruneOldOps({ maxRows = null, retentionDays = null } = {}) {
@@ -229,19 +334,25 @@ export class ConsoleDB {
     `).run(maxKeep);
     deleted += Number(overflow.changes || 0);
     this._lastPruneMs = Date.now();
+    if (deleted > 0) this._bumpRevision();
     return { deleted };
   }
 
   getUiPrefs() {
+    const rev = this.getRevision();
+    if (this._uiPrefsCache && this._uiPrefsCache.rev === rev) {
+      return { ...this._uiPrefsCache.value };
+    }
     const prefs = { ...DEFAULT_UI_PREFS };
-    for (const { key, value } of this.db.prepare('SELECT key, value FROM ui_prefs').all()) {
+    for (const { key, value } of this._stmts.getUiPrefs.all()) {
       let parsed = value === 'true' ? true : value === 'false' ? false : value;
       if (key === 'idleTimeoutSec' && typeof parsed === 'string' && /^\d+$/.test(parsed)) {
         parsed = Number(parsed);
       }
       if (validUiPref(key, parsed)) prefs[key] = parsed;
     }
-    return prefs;
+    this._uiPrefsCache = { rev, value: prefs };
+    return { ...prefs };
   }
 
   setUiPrefs(patch) {
@@ -252,29 +363,27 @@ export class ConsoleDB {
     for (const [key, value] of entries) {
       if (!validUiPref(key, value)) throw new TypeError(`Invalid UI preference: ${key}`);
     }
-    const write = this.db.prepare(`
-      INSERT INTO ui_prefs (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
-      for (const [key, value] of entries) write.run(key, String(value), now);
+      for (const [key, value] of entries) this._stmts.upsertUiPref.run(key, String(value), now);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
+    this._bumpRevision();
     return this.getUiPrefs();
   }
 
   resetUiPrefs() {
     this.db.exec('DELETE FROM ui_prefs');
+    this._bumpRevision();
     return this.getUiPrefs();
   }
 
   getMeta(key) {
-    const row = this.db.prepare('SELECT value, updated_at FROM app_meta WHERE key = ?').get(key);
+    const row = this._stmts.getMeta.get(key);
     if (!row) return null;
     try {
       return JSON.parse(row.value);
@@ -285,22 +394,22 @@ export class ConsoleDB {
 
   setMeta(key, value) {
     const now = Date.now();
-    this.db.prepare(`
-      INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `).run(key, JSON.stringify(value), now);
+    this._stmts.setMeta.run(key, JSON.stringify(value), now);
+    this._bumpRevision();
     return value;
   }
 
   deleteMeta(key) {
-    this.db.prepare('DELETE FROM app_meta WHERE key = ?').run(key);
+    this._stmts.deleteMeta.run(key);
+    this._bumpRevision();
   }
 
   getAllPrefs() {
-    const rows = this.db.prepare(`
-      SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
-      FROM thread_prefs
-    `).all();
+    const rev = this.getRevision();
+    if (this._allPrefsCache && this._allPrefsCache.rev === rev) {
+      return new Map(this._allPrefsCache.value);
+    }
+    const rows = this._stmts.getAllPrefs.all();
     const map = new Map();
     for (const row of rows) {
       map.set(row.thread_id, {
@@ -313,14 +422,12 @@ export class ConsoleDB {
         updatedAt: row.updated_at,
       });
     }
-    return map;
+    this._allPrefsCache = { rev, value: map };
+    return new Map(map);
   }
 
   getThreadPref(threadId) {
-    const row = this.db.prepare(`
-      SELECT thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at
-      FROM thread_prefs WHERE thread_id = ?
-    `).get(threadId);
+    const row = this._stmts.getThreadPref.get(threadId);
     if (!row) return null;
     return {
       pinned: Boolean(row.pinned),
@@ -335,9 +442,7 @@ export class ConsoleDB {
 
   setThreadPref(threadId, { pinned, hidden, settled, customTitle }) {
     const now = Date.now();
-    const existing = this.db.prepare(
-      'SELECT pinned, pinned_at, hidden, settled, settled_at, custom_title FROM thread_prefs WHERE thread_id = ?'
-    ).get(threadId);
+    const existing = this._stmts.getThreadPrefBasic.get(threadId);
 
     const nextHidden = hidden !== undefined ? (hidden ? 1 : 0) : (existing?.hidden ?? 0);
     const nextSettled = settled !== undefined ? (settled ? 1 : 0) : (existing?.settled ?? 0);
@@ -363,18 +468,8 @@ export class ConsoleDB {
       ? (customTitle && customTitle.trim() ? customTitle.trim() : null)
       : (existing?.custom_title ?? null);
 
-    this.db.prepare(`
-      INSERT INTO thread_prefs (thread_id, pinned, pinned_at, hidden, settled, settled_at, custom_title, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(thread_id) DO UPDATE SET
-        pinned = excluded.pinned,
-        pinned_at = excluded.pinned_at,
-        hidden = excluded.hidden,
-        settled = excluded.settled,
-        settled_at = excluded.settled_at,
-        custom_title = excluded.custom_title,
-        updated_at = excluded.updated_at
-    `).run(threadId, nextPinned, nextPinnedAt, nextHidden, nextSettled, nextSettledAt, nextTitle, now);
+    this._stmts.upsertThreadPref.run(threadId, nextPinned, nextPinnedAt, nextHidden, nextSettled, nextSettledAt, nextTitle, now);
+    this._bumpRevision();
 
     return {
       threadId,
@@ -397,13 +492,7 @@ export class ConsoleDB {
 
   findRecentDuplicate(dedupKey, windowMs = 60_000) {
     const cutoff = Date.now() - windowMs;
-    return this.db.prepare(`
-      SELECT id, status, started_at
-      FROM console_ops
-      WHERE dedup_key = ? AND started_at >= ? AND status IN ('running', 'succeeded')
-      ORDER BY started_at DESC
-      LIMIT 1
-    `).get(dedupKey, cutoff) || null;
+    return this._stmts.findRecentDuplicate.get(dedupKey, cutoff) || null;
   }
 
   createOp({ threadId = null, opType, prompt, mode = null, meta = null, dedupKey = null }) {
@@ -411,16 +500,14 @@ export class ConsoleDB {
     const now = Date.now();
     const cleanPrompt = redactSensitiveText(prompt);
     const cleanMeta = meta ? JSON.stringify(sanitizeMetaValue(meta)) : null;
-    this.db.prepare(`
-      INSERT INTO console_ops (id, thread_id, op_type, prompt, mode, status, meta_json, dedup_key, started_at)
-      VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
-    `).run(id, threadId, opType, cleanPrompt, mode, cleanMeta, dedupKey, now);
+    this._stmts.insertOp.run(id, threadId, opType, cleanPrompt, mode, cleanMeta, dedupKey, now);
+    this._bumpRevision();
     return this.getOp(id);
   }
 
   finishOp(id, { status, outputText = null, errorText = null, metaPatch = null }) {
     const now = Date.now();
-    const cur = this.db.prepare('SELECT started_at, meta_json FROM console_ops WHERE id = ?').get(id);
+    const cur = this._stmts.getOpTiming.get(id);
     if (!cur) return null;
     let nextMeta = cur.meta_json;
     if (metaPatch) {
@@ -435,11 +522,8 @@ export class ConsoleDB {
     const cleanOut = outputText == null ? null : redactSensitiveText(String(outputText));
     const cleanErr = errorText == null ? null : redactSensitiveText(String(errorText));
     const durationMs = Math.max(0, now - Number(cur.started_at || now));
-    this.db.prepare(`
-      UPDATE console_ops
-      SET status = ?, output_text = ?, error_text = ?, meta_json = ?, finished_at = ?, duration_ms = ?
-      WHERE id = ?
-    `).run(status, cleanOut, cleanErr, nextMeta, now, durationMs, id);
+    this._stmts.finishOp.run(status, cleanOut, cleanErr, nextMeta, now, durationMs, id);
+    this._bumpRevision();
 
     if (now - this._lastPruneMs > 5 * 60_000) {
       try { this.pruneOldOps(); } catch { /* ignore background prune error */ }
@@ -448,19 +532,21 @@ export class ConsoleDB {
   }
 
   getOp(id) {
-    const row = this.db.prepare('SELECT * FROM console_ops WHERE id = ?').get(id);
+    const row = this._stmts.getOp.get(id);
     return row ? this._formatOp(row) : null;
   }
 
   listOps({ threadId = null, limit = 30 } = {}) {
-    const rows = threadId
-      ? this.db.prepare(`
-          SELECT * FROM console_ops WHERE thread_id = ? ORDER BY started_at DESC LIMIT ?
-        `).all(threadId, limit)
-      : this.db.prepare(`
-          SELECT * FROM console_ops ORDER BY started_at DESC LIMIT ?
-        `).all(limit);
-    return rows.map((r) => this._formatOp(r));
+    if (!threadId) {
+      const rev = this.getRevision();
+      const cached = this._opsCache.get(limit);
+      if (cached && cached.rev === rev) return cached.value;
+      const rows = this._stmts.listOpsAll.all(limit).map((r) => this._formatOp(r));
+      if (this._opsCache.size >= 8) this._opsCache.clear();
+      this._opsCache.set(limit, { rev, value: rows });
+      return rows;
+    }
+    return this._stmts.listOpsByThread.all(threadId, limit).map((r) => this._formatOp(r));
   }
 
   _formatOp(row) {
@@ -533,19 +619,21 @@ export class ConsoleDB {
   }
 
   getBinding(id) {
-    const row = this.db.prepare('SELECT * FROM collab_bindings WHERE id = ?').get(id);
+    const row = this._stmts.getBinding.get(id);
     return row ? this._hydrateBindings([row])[0] : null;
   }
 
   listBindings({ threadId = null, limit = 100 } = {}) {
-    const rows = threadId
-      ? this.db.prepare(`
-          SELECT * FROM collab_bindings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT ?
-        `).all(threadId, limit)
-      : this.db.prepare(`
-          SELECT * FROM collab_bindings ORDER BY updated_at DESC LIMIT ?
-        `).all(limit);
-    return this._hydrateBindings(rows);
+    if (!threadId) {
+      const rev = this.getRevision();
+      const cached = this._bindingsCache.get(limit);
+      if (cached && cached.rev === rev) return cached.value;
+      const hydrated = this._hydrateBindings(this._stmts.listBindingsAll.all(limit));
+      if (this._bindingsCache.size >= 8) this._bindingsCache.clear();
+      this._bindingsCache.set(limit, { rev, value: hydrated });
+      return hydrated;
+    }
+    return this._hydrateBindings(this._stmts.listBindingsByThread.all(threadId, limit));
   }
 
   upsertBinding({
@@ -562,18 +650,11 @@ export class ConsoleDB {
   }) {
     const now = Date.now();
     const existing = id
-      ? this.db.prepare('SELECT * FROM collab_bindings WHERE id = ?').get(id)
-      : this.db.prepare(
-          "SELECT * FROM collab_bindings WHERE change_key = ? AND COALESCE(thread_id, '') = COALESCE(?, '') LIMIT 1"
-        ).get(changeKey, threadId || '');
+      ? this._stmts.getBinding.get(id)
+      : this._stmts.findBindingByKey.get(changeKey, threadId || '');
 
     if (existing) {
-      this.db.prepare(`
-        UPDATE collab_bindings
-        SET change_key = ?, goal_title = ?, thread_id = ?, task_id = ?,
-            owner_role = ?, status = ?, repo_path = ?, branch = ?, notes = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
+      this._stmts.updateBinding.run(
         changeKey || existing.change_key,
         goalTitle || existing.goal_title,
         threadId !== undefined ? threadId : existing.thread_id,
@@ -586,16 +667,12 @@ export class ConsoleDB {
         now,
         existing.id
       );
+      this._bumpRevision();
       return this.getBinding(existing.id);
     }
 
     const newId = `bnd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-    this.db.prepare(`
-      INSERT INTO collab_bindings (
-        id, change_key, goal_title, thread_id, task_id, owner_role,
-        status, repo_path, branch, notes, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    this._stmts.insertBinding.run(
       newId,
       changeKey,
       goalTitle || changeKey,
@@ -609,15 +686,17 @@ export class ConsoleDB {
       now,
       now
     );
+    this._bumpRevision();
     return this.getBinding(newId);
   }
 
   deleteBinding(id) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('DELETE FROM collab_messages WHERE binding_id = ?').run(id);
-      const res = this.db.prepare('DELETE FROM collab_bindings WHERE id = ?').run(id);
+      this._stmts.deleteBindingMessages.run(id);
+      const res = this._stmts.deleteBinding.run(id);
       this.db.exec('COMMIT');
+      if (res.changes > 0) this._bumpRevision();
       return { deleted: res.changes > 0, id };
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -628,13 +707,11 @@ export class ConsoleDB {
   addCollabMessage({ bindingId = null, threadId = null, direction = 'note', author = 'antigravity', content }) {
     const id = `msg_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const now = Date.now();
-    this.db.prepare(`
-      INSERT INTO collab_messages (id, binding_id, thread_id, direction, author, content, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, bindingId, threadId, direction, author, content, now);
+    this._stmts.insertCollabMessage.run(id, bindingId, threadId, direction, author, content, now);
     if (bindingId) {
-      this.db.prepare('UPDATE collab_bindings SET updated_at = ? WHERE id = ?').run(now, bindingId);
+      this._stmts.touchBinding.run(now, bindingId);
     }
+    this._bumpRevision();
     return { id, bindingId, threadId, direction, author, content, createdAt: now };
   }
 

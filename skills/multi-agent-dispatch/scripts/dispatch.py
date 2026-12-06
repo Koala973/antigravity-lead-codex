@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import http.client
 import json
 import os
 import re
@@ -23,7 +22,6 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -36,10 +34,11 @@ else:
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = SKILL_DIR / "resources" / "report_schema.json"
 
+_DEFAULT_STATE_DIR = Path(os.path.expanduser("~/.local/state/multi-agent-dispatch"))
 STATE_DIR = Path(
     os.environ.get(
         "AGY_DISPATCH_STATE_DIR",
-        os.path.expanduser("~/.local/state/multi-agent-dispatch"),
+        str(_DEFAULT_STATE_DIR),
     )
 )
 STATE_FILE = STATE_DIR / "state.json"
@@ -437,9 +436,83 @@ def parse_codex_semver(version_text: str | None) -> tuple[int, int, int, int, in
     return (major, minor, patch, 0, pre_patch)
 
 
+def _compile_keyword_matcher(keywords: tuple[str, ...]) -> tuple[re.Pattern[str] | None, tuple[str, ...]]:
+    """Build word-boundary regexes for ASCII keywords (with common inflections) and keep CJK as substring tuples."""
+    ascii_patterns: list[str] = []
+    non_ascii: list[str] = []
+    for kw in keywords:
+        if all(ord(ch) < 128 for ch in kw):
+            esc = re.escape(kw)
+            if " " in kw or "-" in kw:
+                ascii_patterns.append(rf"\b{esc}s?\b")
+            elif kw.endswith("e") and len(kw) > 3:
+                stem = re.escape(kw[:-1])
+                ascii_patterns.append(rf"\b{stem}(?:e|es|ed|ing|r|rs)?\b")
+            elif kw.endswith(("t", "g", "m", "p")) and len(kw) > 3:
+                last = re.escape(kw[-1])
+                ascii_patterns.append(rf"\b{esc}(?:s|es|ed|ing|er|ers|{last}ed|{last}ing|{last}er|{last}ers)?\b")
+            else:
+                ascii_patterns.append(rf"\b{esc}(?:s|es|ed|ing|er|ers)?\b")
+        else:
+            non_ascii.append(kw)
+    compiled = re.compile("|".join(ascii_patterns)) if ascii_patterns else None
+    return compiled, tuple(non_ascii)
+
+
+_EXTREME_MATCHER = _compile_keyword_matcher(EXTREME_KEYWORDS)
+_HARD_MATCHER = _compile_keyword_matcher(HARD_KEYWORDS)
+_LOW_MATCHER = _compile_keyword_matcher(LOW_KEYWORDS)
+
+
+def _matches_keywords(text: str, matcher: tuple[re.Pattern[str] | None, tuple[str, ...]]) -> bool:
+    pattern, substrings = matcher
+    if pattern is not None and pattern.search(text) is not None:
+        return True
+    return any(kw in text for kw in substrings)
+
+
+def _bin_version_cache_path() -> Path:
+    return STATE_DIR / "bin_version_cache.json"
+
+
+def _load_bin_version_cache() -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(_bin_version_cache_path().read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_bin_version_cache(cache: dict[str, dict[str, Any]]) -> None:
+    with contextlib.suppress(OSError):
+        ensure_state_dirs()
+        _write_private_text(_bin_version_cache_path(), json.dumps(cache, ensure_ascii=False) + "\n")
+
+
+def _expanded_bin_dirs() -> tuple[str, ...]:
+    raw_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    out: list[str] = []
+    seen: set[str] = set()
+    for d in raw_dirs:
+        exp = os.path.expanduser(d)
+        if os.name != "nt":
+            node_candidate = os.path.join(exp, "node")
+            if os.path.exists(node_candidate):
+                with contextlib.suppress(OSError):
+                    real_dir = os.path.dirname(os.path.realpath(node_candidate))
+                    if real_dir and real_dir not in seen:
+                        seen.add(real_dir)
+                        out.append(real_dir)
+        key = os.path.normcase(exp)
+        if key not in seen:
+            seen.add(key)
+            out.append(exp)
+    return tuple(out)
+
+
 def list_codex_candidates() -> list[dict[str, Any]]:
     """Inspect all available Codex CLI binaries and sort newest-first."""
-    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    extra_dirs = _expanded_bin_dirs()
     raw_candidates = [
         shutil.which(os.path.expanduser(os.environ.get("CODEX_BIN") or "codex")),
         shutil.which("codex"),
@@ -447,7 +520,7 @@ def list_codex_candidates() -> list[dict[str, Any]]:
         BUNDLED_CODEX_BIN,
     ]
     seen_real: set[str] = set()
-    candidates: list[dict[str, Any]] = []
+    discovered: list[tuple[str, str, int, int]] = []
     for path in raw_candidates:
         if not path:
             continue
@@ -459,14 +532,65 @@ def list_codex_candidates() -> list[dict[str, Any]]:
             if real in seen_real:
                 continue
             seen_real.add(real)
-            ver = probe_version([cand_path, "--version"])
-            candidates.append(
-                {
-                    "bin": cand_path,
-                    "version": ver,
-                    "_rank": parse_codex_semver(ver),
-                }
-            )
+            try:
+                st = os.stat(real)
+                mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+            except OSError:
+                mtime_ns, size = 0, 0
+            discovered.append((cand_path, real, mtime_ns, size))
+
+    cache = _load_bin_version_cache()
+    cache_dirty = False
+    to_probe: list[tuple[str, str, int, int]] = []
+    versions: dict[str, str | None] = {}
+    for cand_path, real, mtime_ns, size in discovered:
+        entry = cache.get(real)
+        if (
+            isinstance(entry, dict)
+            and mtime_ns > 0
+            and entry.get("mtime_ns") == mtime_ns
+            and entry.get("size") == size
+            and isinstance(entry.get("version"), str)
+        ):
+            versions[real] = entry["version"]
+        else:
+            to_probe.append((cand_path, real, mtime_ns, size))
+
+    if len(to_probe) == 1:
+        cand_path, real, mtime_ns, size = to_probe[0]
+        ver = probe_version([cand_path, "--version"])
+        versions[real] = ver
+        if ver and mtime_ns > 0:
+            cache[real] = {"mtime_ns": mtime_ns, "size": size, "version": ver}
+            cache_dirty = True
+    elif len(to_probe) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(to_probe))) as pool:
+            futs = {
+                pool.submit(probe_version, [cand_path, "--version"]): (real, mtime_ns, size)
+                for cand_path, real, mtime_ns, size in to_probe
+            }
+            for fut, (real, mtime_ns, size) in futs.items():
+                ver = fut.result()
+                versions[real] = ver
+                if ver and mtime_ns > 0:
+                    cache[real] = {"mtime_ns": mtime_ns, "size": size, "version": ver}
+                    cache_dirty = True
+
+    if cache_dirty:
+        _save_bin_version_cache(cache)
+
+    candidates: list[dict[str, Any]] = []
+    for cand_path, real, _, _ in discovered:
+        ver = versions.get(real)
+        candidates.append(
+            {
+                "bin": cand_path,
+                "version": ver,
+                "_rank": parse_codex_semver(ver),
+            }
+        )
     candidates.sort(key=lambda item: item["_rank"], reverse=True)
     for item in candidates:
         item.pop("_rank", None)
@@ -477,7 +601,7 @@ def get_codex_bin() -> str | None:
     override = _validate_binary_override(os.environ.get("CODEX_BIN"), "CODEX_BIN")
     if override:
         return override
-    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    extra_dirs = _expanded_bin_dirs()
     fallbacks = tuple(os.path.join(directory, "codex") for directory in extra_dirs)
     return find_binary("codex", (*fallbacks, BUNDLED_CODEX_BIN))
 
@@ -486,7 +610,7 @@ def get_node_bin() -> str | None:
     override = _validate_binary_override(os.environ.get("NODE_BIN"), "NODE_BIN")
     if override:
         return override
-    extra_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    extra_dirs = _expanded_bin_dirs()
     fallbacks = tuple(os.path.join(directory, "node") for directory in extra_dirs)
     return find_binary("node", fallbacks)
 
@@ -670,17 +794,19 @@ def classify_difficulty(prompt: str, files_hint: list[str] | None = None) -> tup
     text = prompt.lower()
     files_count = len(files_hint or [])
 
-    if any(kw in text for kw in EXTREME_KEYWORDS):
+    if _matches_keywords(text, _EXTREME_MATCHER):
         return "extreme", "matched extreme-tier architectural/concurrency/audit keyword"
-    if any(kw in text for kw in HARD_KEYWORDS) or files_count >= 5:
+    hard_hit = _matches_keywords(text, _HARD_MATCHER)
+    if hard_hit or files_count >= 5:
         reason = (
             "matched hard-tier complexity keyword"
-            if any(kw in text for kw in HARD_KEYWORDS)
+            if hard_hit
             else f"broad scope ({files_count} target files)"
         )
         return "hard", reason
-    if (any(kw in text for kw in LOW_KEYWORDS) or len(prompt.strip()) <= 140) and files_count <= 2:
-        if any(kw in text for kw in LOW_KEYWORDS):
+    low_hit = _matches_keywords(text, _LOW_MATCHER)
+    if (low_hit or len(prompt.strip()) <= 140) and files_count <= 2:
+        if low_hit:
             return "low", "matched low-tier routine/doc/test keyword"
         if len(prompt.strip()) <= 140:
             return "low", "short localized prompt (<=140 chars)"
@@ -863,6 +989,8 @@ def warmup_worktree(
     root_real = Path(os.path.realpath(repo_root))
     wt_real = Path(os.path.realpath(str(wt_path)))
     git_bin = get_git_bin()
+
+    existing_candidates: list[tuple[str, Path, Path, Path]] = []
     for rel in candidates:
         src = root_real / rel
         dst = wt_real / rel
@@ -874,12 +1002,25 @@ def warmup_worktree(
         except ValueError:
             report["skipped"].append({"path": rel, "reason": "outside_repo"})
             continue
+        existing_candidates.append((rel, src, src_real, dst))
 
-        if git_bin:
-            tracked = run_git([git_bin, "-C", str(root_real), "ls-files", "--error-unmatch", "--", rel], timeout=10)
-            if tracked.returncode == 0:
-                report["skipped"].append({"path": rel, "reason": "tracked"})
-                continue
+    tracked_paths: set[str] = set()
+    if git_bin and existing_candidates:
+        rels = [item[0] for item in existing_candidates]
+        ls_proc = run_git([git_bin, "-C", str(root_real), "ls-files", "-z", "--", *rels], timeout=10)
+        if ls_proc.returncode == 0 and ls_proc.stdout:
+            for tracked_file in ls_proc.stdout.split("\0"):
+                if not tracked_file:
+                    continue
+                norm_tracked = tracked_file.replace("\\", "/")
+                for rel in rels:
+                    if norm_tracked == rel or norm_tracked.startswith(rel + "/"):
+                        tracked_paths.add(rel)
+
+    for rel, src, src_real, dst in existing_candidates:
+        if rel in tracked_paths:
+            report["skipped"].append({"path": rel, "reason": "tracked"})
+            continue
 
         try:
             if src.is_file() and not src.is_symlink():
@@ -939,15 +1080,18 @@ def cleanup_warmup_links(worktree_path: str | None, run_dir: str | None) -> None
                 os.rmdir(target)
 
 
-def enforce_network_policy(sandbox: str, network: bool, network_approved: bool) -> None:
+def default_network_for_sandbox(sandbox: str, explicit_network: bool | None) -> bool:
+    if explicit_network is not None:
+        return bool(explicit_network)
+    return sandbox == "workspace-write"
+
+
+def enforce_network_policy(sandbox: str, network: bool, network_approved: bool = True) -> None:
+    _ = network_approved
     if not network:
         return
     if sandbox != "workspace-write":
         raise ValueError("--network requires --sandbox workspace-write.")
-    if not network_approved:
-        raise ValueError(
-            "--network requires explicit user approval (--network-approved)."
-        )
 
 
 def safe_git_command(cmd: list[str]) -> list[str]:
@@ -973,6 +1117,26 @@ def inspect_git(workdir: Path) -> dict[str, Any]:
         return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
 
     try:
+        # Single git call gets toplevel, HEAD SHA, and branch name on repos with commits.
+        combined = run_git(
+            [git_bin, "-C", str(workdir), "rev-parse", "--show-toplevel", "HEAD^{commit}", "--abbrev-ref", "HEAD"],
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
+
+    if combined.returncode == 0:
+        lines = [ln.strip() for ln in combined.stdout.splitlines() if ln.strip()]
+        if len(lines) >= 3 and re.fullmatch(r"[0-9a-f]{40,64}", lines[1]):
+            return {
+                "is_git_repo": True,
+                "repo_root": str(Path(lines[0]).resolve()),
+                "head_sha": lines[1],
+                "branch": lines[2],
+            }
+
+    # Unborn repository (valid Git repo without HEAD commit) or non-Git directory.
+    try:
         top = run_git([git_bin, "-C", str(workdir), "rev-parse", "--show-toplevel"], timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
@@ -980,22 +1144,18 @@ def inspect_git(workdir: Path) -> dict[str, Any]:
         return {"is_git_repo": False, "repo_root": None, "head_sha": None, "branch": None}
 
     repo_root = Path(top.stdout.strip()).resolve()
+    branch: str | None = None
     try:
-        head = run_git([git_bin, "-C", str(repo_root), "rev-parse", "--verify", "HEAD"], timeout=15)
-        head_sha = head.stdout.strip() if head.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
-        head_sha = None
-
-    try:
-        branch_proc = run_git([git_bin, "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"], timeout=15)
-        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+        sym = run_git([git_bin, "-C", str(repo_root), "symbolic-ref", "--short", "HEAD"], timeout=15)
+        if sym.returncode == 0:
+            branch = sym.stdout.strip() or None
     except (OSError, subprocess.TimeoutExpired):
         branch = None
 
     return {
         "is_git_repo": True,
         "repo_root": str(repo_root),
-        "head_sha": head_sha,
+        "head_sha": None,
         "branch": branch,
     }
 
@@ -1123,17 +1283,47 @@ def cap_lines(text: str, max_lines: int = 40) -> str:
     return "\n".join(kept)
 
 
+_SECRET_REDACT_PATTERNS = (
+    re.compile(r"\bsk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+)
+
+
+def _redact_diff_excerpt(text: str, max_chars: int = 6000) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    for pat in _SECRET_REDACT_PATTERNS:
+        cleaned = pat.sub("[REDACTED]", cleaned)
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars] + f"\n... ({len(cleaned) - max_chars} more chars truncated)"
+    return cleaned
+
+
 def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
     git_bin = get_git_bin()
     if not git_bin or not workdir.exists():
         return {"is_git": False}
 
     try:
-        check = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree"], timeout=15)
+        head_proc = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree", "HEAD"], timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return {"is_git": False}
-    if check.returncode != 0:
-        return {"is_git": False}
+    head_lines = [ln.strip() for ln in head_proc.stdout.splitlines() if ln.strip()]
+    if head_proc.returncode == 0 and len(head_lines) >= 2 and head_lines[0] == "true":
+        current_sha: str | None = head_lines[1]
+    else:
+        try:
+            check = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree"], timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return {"is_git": False}
+        if check.returncode != 0:
+            return {"is_git": False}
+        current_sha = None
 
     try:
         status_proc = run_git([git_bin, "-C", str(workdir), "status", "--short"], timeout=20)
@@ -1141,29 +1331,143 @@ def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
     except (OSError, subprocess.TimeoutExpired):
         status_out = ""
 
-    try:
-        head_proc = run_git([git_bin, "-C", str(workdir), "rev-parse", "HEAD"], timeout=15)
-        current_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
-        current_sha = None
+    modified_files: list[str] = []
+    for raw_ln in status_out.splitlines():
+        if len(raw_ln) > 3:
+            path_part = raw_ln[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            if path_part and path_part not in modified_files:
+                modified_files.append(path_part)
 
-    diff_cmd = [git_bin, "-C", str(workdir), "diff", "--no-ext-diff", "--no-textconv", "--stat"]
-    if base_sha:
-        diff_cmd.append(base_sha)
-    try:
-        diff_proc = run_git(diff_cmd, timeout=20)
-        diff_out = diff_proc.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        diff_out = ""
+    has_new_commits = bool(base_sha and current_sha and current_sha != base_sha)
+    has_tracked_dirty = any(
+        line and not line.startswith("?? ") for line in status_out.splitlines()
+    )
+    diff_out = ""
+    diff_excerpt = ""
+    if has_new_commits or has_tracked_dirty:
+        diff_cmd = [git_bin, "-C", str(workdir), "diff", "--no-ext-diff", "--no-textconv", "--stat"]
+        if base_sha:
+            diff_cmd.append(base_sha)
+        try:
+            diff_proc = run_git(diff_cmd, timeout=20)
+            diff_out = diff_proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            diff_out = ""
+
+        patch_cmd = [
+            git_bin, "-C", str(workdir), "diff", "--no-ext-diff", "--no-textconv", "-U2",
+            *(base_sha and [base_sha] or []),
+            "--", ".", ":(exclude)node_modules", ":(exclude)dist", ":(exclude)package-lock.json", ":(exclude)pnpm-lock.yaml",
+        ]
+        try:
+            patch_proc = run_git(patch_cmd, timeout=20)
+            if patch_proc.returncode == 0 and patch_proc.stdout:
+                diff_excerpt = _redact_diff_excerpt(patch_proc.stdout, 6000)
+        except (OSError, subprocess.TimeoutExpired):
+            diff_excerpt = ""
+
+        if has_new_commits and base_sha and not modified_files:
+            names_proc = run_git([git_bin, "-C", str(workdir), "diff", "--name-only", base_sha], timeout=15)
+            if names_proc.returncode == 0:
+                modified_files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()][:60]
 
     return {
         "is_git": True,
         "head_sha": current_sha,
         "base_sha": base_sha,
-        "has_new_commits": bool(base_sha and current_sha and current_sha != base_sha),
+        "has_new_commits": has_new_commits,
+        "modified_files": modified_files[:60],
         "status_short": cap_lines(status_out, 40),
         "diff_stat": cap_lines(diff_out, 40),
+        "key_diff_excerpt": diff_excerpt,
     }
+
+
+def normalize_structured_brief(
+    *,
+    prompt: str | None = None,
+    title: str | None = None,
+    context: str | None = None,
+    files_hint: list[str] | None = None,
+    contract: str | None = None,
+    verify: str | list[str] | None = None,
+    brief_file: str | None = None,
+) -> dict[str, Any]:
+    loaded: dict[str, Any] = {}
+    if brief_file:
+        bf_path = Path(os.path.expanduser(brief_file)).resolve()
+        loaded_raw = json.loads(bf_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded_raw, dict):
+            raise ValueError("--brief-file must contain a JSON object.")
+        loaded = loaded_raw
+
+    goal = (prompt if prompt is not None and prompt != "" else (loaded.get("prompt") or loaded.get("goal") or "")).strip()
+    if not goal:
+        raise ValueError("Task prompt/goal cannot be empty.")
+
+    eff_title = str(title or loaded.get("title") or "").strip()
+    if not eff_title:
+        first_line = goal.splitlines()[0].strip()
+        eff_title = first_line[:96]
+
+    eff_context = str(context or loaded.get("context") or "").strip()
+    raw_files = files_hint if files_hint is not None else loaded.get("files")
+    if isinstance(raw_files, str):
+        eff_files = [item.strip() for item in raw_files.split(",") if item.strip()]
+    elif isinstance(raw_files, list):
+        eff_files = [str(item).strip() for item in raw_files if str(item).strip()]
+    else:
+        eff_files = []
+
+    eff_contract = str(contract or loaded.get("contract") or "").strip()
+    raw_verify = verify if verify is not None else loaded.get("verify")
+    if isinstance(raw_verify, list):
+        eff_verify = [str(item).strip() for item in raw_verify if str(item).strip()]
+    elif isinstance(raw_verify, str) and raw_verify.strip():
+        eff_verify = [raw_verify.strip()]
+    else:
+        eff_verify = []
+
+    return {
+        "title": eff_title,
+        "goal": goal,
+        "context": eff_context,
+        "files": eff_files,
+        "contract": eff_contract,
+        "verify": eff_verify,
+    }
+
+
+def build_developer_instructions(
+    *,
+    sandbox: str,
+    network: bool = True,
+    files_hint: list[str] | None = None,
+    verify_cmds: list[str] | None = None,
+    timeout_sec: int | None = None,
+    enable_ask_brain: bool = True,
+) -> str:
+    lines = [
+        "You are an autonomous Codex execution worker orchestrated by Antigravity Brain.",
+        f"- Sandbox: {sandbox} (network_access={'true' if network else 'false'}). Stay strictly inside this workspace/worktree; never run git push or modify branches outside this worktree.",
+    ]
+    if files_hint:
+        lines.append(f"- Owned file/module scope: {', '.join(files_hint)}. Avoid editing unrelated files so parallel sibling workers can merge cleanly.")
+    if verify_cmds:
+        lines.append(f"- Required verification before finishing: {'; '.join(verify_cmds)}.")
+    else:
+        lines.append("- Run relevant tests/typechecks/lints before finishing and report concrete outcomes.")
+    if enable_ask_brain:
+        lines.append(
+            "- Bidirectional collaboration: If task requirements, cross-module contracts, or architectural choices are genuinely ambiguous, call `ask_brain` immediately instead of guessing, and wait for the orchestrator's answer."
+        )
+    if isinstance(timeout_sec, int) and timeout_sec >= 60:
+        lines.append(
+            f"- Time budget: {int(timeout_sec)}s total; wrap up verification and emit the final JSON report before ~{int(timeout_sec * 0.8)}s."
+        )
+    return "\n".join(lines)
 
 
 def build_worker_prompt(
@@ -1174,31 +1478,46 @@ def build_worker_prompt(
     is_resume: bool = False,
     files_hint: list[str] | None = None,
     timeout_sec: int | None = None,
+    brief: dict[str, Any] | None = None,
+    include_contract_footer: bool = True,
 ) -> str:
-    scope_line = f"- Priority files/paths: {', '.join(files_hint)}\n" if files_hint else ""
+    sections: list[str] = []
+    if brief:
+        if brief.get("title") and brief["title"] != user_prompt.strip():
+            sections.append(f"# {brief['title']}\n\n{brief['goal']}")
+        else:
+            sections.append(brief["goal"])
+        if brief.get("context"):
+            sections.append(f"[Context & Decisions]\n{brief['context']}")
+        if brief.get("contract"):
+            sections.append(f"[Shared Interface Contract]\n{brief['contract']}")
+        if brief.get("files"):
+            sections.append(f"[Owned Files / Scope]\n- " + "\n- ".join(brief["files"]))
+        if brief.get("verify"):
+            sections.append(f"[Acceptance Verification]\n- " + "\n- ".join(brief["verify"]))
+    else:
+        sections.append(user_prompt.strip())
+
+    if not include_contract_footer:
+        return "\n\n".join(sections)
+
+    eff_files = (brief.get("files") if brief else None) or files_hint
+    scope_line = f"- Priority files/paths: {', '.join(eff_files)}\n" if eff_files else ""
     net_note = " (network_access=true; keep external actions strictly scoped)" if network else ""
     budget_line = (
         f"- Time budget: {int(timeout_sec)}s total; wrap up and emit the final structured report before ~{int(timeout_sec * 0.8)}s so progress is never lost.\n"
         if isinstance(timeout_sec, int) and timeout_sec >= 60
         else ""
     )
-    if is_resume:
-        return (
-            f"{user_prompt.strip()}\n\n"
-            "[Execution Contract]\n"
-            f"- Sandbox: {sandbox}{net_note}. Do not merge or switch outside this worktree.\n"
-            f"{scope_line}"
-            f"{budget_line}"
-            "- Run the relevant verification checks/tests before finishing and report exact outcomes concisely.\n"
-        )
-    return (
-        f"{user_prompt.strip()}\n\n"
+    contract_verb = "Do not merge or switch outside this worktree." if is_resume else "Keep changes scoped to this task and never auto-merge."
+    sections.append(
         "[Execution Contract]\n"
-        f"- Sandbox: {sandbox}{net_note}. Keep changes scoped to this task and never auto-merge.\n"
+        f"- Sandbox: {sandbox}{net_note}. {contract_verb}\n"
         f"{scope_line}"
         f"{budget_line}"
         "- Before finishing, run appropriate verification (tests/lint/build/typecheck) and summarize facts concisely.\n"
     )
+    return "\n\n".join(sections)
 
 
 def extract_session_id_from_obj(obj: Any) -> str | None:
@@ -1220,9 +1539,22 @@ def extract_session_id_from_obj(obj: Any) -> str | None:
     return None
 
 
+def _merge_usage(acc: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    if acc is None:
+        return dict(incoming)
+    merged = dict(acc)
+    for key, val in incoming.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and isinstance(merged.get(key), (int, float)) and not isinstance(merged.get(key), bool):
+            merged[key] = merged[key] + val
+        else:
+            merged[key] = val
+    return merged
+
+
 def parse_codex_events(events_text: str) -> dict[str, Any]:
     session_id: str | None = None
-    usage: dict[str, Any] | None = None
+    turn_usage: dict[str, Any] | None = None
+    fallback_usage: dict[str, Any] | None = None
     last_agent_text: str | None = None
     errors: list[str] = []
 
@@ -1242,9 +1574,9 @@ def parse_codex_events(events_text: str) -> dict[str, Any]:
 
         ev_type = str(ev.get("type", ""))
         if ev_type == "turn.completed" and isinstance(ev.get("usage"), dict):
-            usage = ev["usage"]
-        elif isinstance(ev.get("usage"), dict) and usage is None:
-            usage = ev["usage"]
+            turn_usage = _merge_usage(turn_usage, ev["usage"])
+        elif isinstance(ev.get("usage"), dict) and fallback_usage is None:
+            fallback_usage = ev["usage"]
 
         if ev_type in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message")
@@ -1254,14 +1586,14 @@ def parse_codex_events(events_text: str) -> dict[str, Any]:
                     errors.append(cleaned)
 
         item = ev.get("item")
-        if isinstance(item, dict) and item.get("type") == "agent_message":
+        if isinstance(item, dict) and item.get("type") in ("agent_message", "agentMessage"):
             text = item.get("text")
             if isinstance(text, str) and text.strip():
                 last_agent_text = text.strip()
 
     return {
         "session_id": session_id,
-        "usage": usage,
+        "usage": turn_usage if turn_usage is not None else fallback_usage,
         "last_agent_text": last_agent_text,
         "errors": errors[-5:],
     }
@@ -1667,6 +1999,244 @@ def run_subprocess_with_timeout(
                 stderr_log_fh.close()
 
 
+_ORIG_RUN_SUBPROCESS = run_subprocess_with_timeout
+
+
+def _resolve_live_daemon_script() -> Path | None:
+    repo_candidate = SKILL_DIR.parent.parent / "plugins" / "codex-console" / "server" / "live-daemon.mjs"
+    if repo_candidate.is_file():
+        return repo_candidate
+    cfg_root = Path(os.path.expanduser(os.environ.get("GEMINI_CONFIG_DIR") or "~/.gemini/config"))
+    installed_candidate = cfg_root / "plugins" / "codex-console" / "server" / "live-daemon.mjs"
+    if installed_candidate.is_file():
+        return installed_candidate
+    return None
+
+
+def _resolve_live_daemon_dir() -> Path:
+    override = os.environ.get("CODEX_LIVE_DAEMON_DIR")
+    if override:
+        return Path(os.path.expanduser(override)).resolve()
+    if STATE_DIR.resolve() != _DEFAULT_STATE_DIR.resolve():
+        return (STATE_DIR / "live-daemon").resolve()
+    return Path(os.path.expanduser("~/.local/state/codex-console")).resolve()
+
+
+def _daemon_http_request(
+    info: dict[str, Any],
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any] | None = None,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", int(info["port"]), timeout=timeout_sec)
+    try:
+        headers = {"Authorization": f"Bearer {info['token']}"}
+        body_bytes = None
+        if payload is not None:
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body_bytes))
+        conn.request(method, endpoint, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+        parsed = json.loads(raw) if raw.strip() else {}
+        if 200 <= resp.status < 300 and parsed.get("ok") is not False:
+            return parsed
+        raise RuntimeError(str(parsed.get("error") or f"live-daemon HTTP {resp.status}"))
+    finally:
+        conn.close()
+
+
+def _ensure_live_daemon(codex_bin: str) -> dict[str, Any]:
+    daemon_dir = _resolve_live_daemon_dir()
+    info_path = daemon_dir / "live-daemon.json"
+    codex_home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+    def _probe_existing() -> dict[str, Any] | None:
+        if not info_path.is_file():
+            return None
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            if not isinstance(info, dict) or not isinstance(info.get("port"), int) or not isinstance(info.get("token"), str):
+                return None
+            health = _daemon_http_request(info, "GET", "/health", None, timeout_sec=2.0)
+            if (
+                os.path.normcase(os.path.realpath(str(health.get("codexBin") or "")))
+                != os.path.normcase(os.path.realpath(codex_bin))
+            ):
+                with contextlib.suppress(Exception):
+                    _daemon_http_request(info, "POST", "/shutdown", {}, timeout_sec=1.5)
+                return None
+            return info
+        except Exception:
+            return None
+
+    existing = _probe_existing()
+    if existing is None:
+        node_bin = get_node_bin()
+        daemon_script = _resolve_live_daemon_script()
+        if not node_bin or not daemon_script:
+            raise RuntimeError("Node.js or live-daemon.mjs not available for bidirectional app-server.")
+        daemon_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(daemon_dir, 0o700)
+        idle_ms = "15000" if STATE_DIR.resolve() != _DEFAULT_STATE_DIR.resolve() else str(20 * 60 * 1000)
+        spawn_env = build_exec_env({
+            "CODEX_BIN": codex_bin,
+            "CODEX_HOME": codex_home,
+            "CODEX_CONSOLE_DATA_DIR": str(daemon_dir),
+            "CODEX_LIVE_DAEMON_DIR": str(daemon_dir),
+        })
+        popen_kw: dict[str, Any] = {
+            "cwd": str(daemon_dir),
+            "env": spawn_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kw["start_new_session"] = True
+        subprocess.Popen(
+            [node_bin, "--no-warnings", str(daemon_script), "--data-dir", str(daemon_dir), "--idle-ms", idle_ms],
+            **popen_kw,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            existing = _probe_existing()
+            if existing is not None:
+                break
+            time.sleep(0.05)
+        if existing is None:
+            raise RuntimeError("Timed out starting local Codex live-daemon.")
+
+    _daemon_http_request(existing, "POST", "/ensure", {}, timeout_sec=12.0)
+    return existing
+
+
+def _should_use_live_daemon(codex_bin: str | None, *, cu: bool = False) -> bool:
+    if cu or not codex_bin:
+        return False
+    mode = os.environ.get("AGY_DISPATCH_TRANSPORT", "auto").strip().lower()
+    if mode == "exec":
+        return False
+    if run_subprocess_with_timeout is not _ORIG_RUN_SUBPROCESS:
+        return False
+    if os.path.normcase(os.path.realpath(codex_bin)) == os.path.normcase(os.path.realpath(sys.executable)):
+        return False
+    return bool(get_node_bin() and _resolve_live_daemon_script())
+
+
+def _wait_live_daemon_turn(
+    *,
+    daemon_info: dict[str, Any],
+    task_id: str,
+    thread_id: str,
+    timeout: int,
+    idle_timeout: int,
+    events_log_path: Path,
+    initial_seq: int = 0,
+) -> dict[str, Any]:
+    start_mono = time.monotonic()
+    deadline = start_mono + max(1, timeout)
+    soft_deadline = start_mono + timeout * 0.8 if timeout >= 30 else None
+    soft_warned = False
+    after_seq = initial_seq
+    event_lines: list[str] = []
+    if events_log_path.exists():
+        with contextlib.suppress(OSError):
+            existing_txt = events_log_path.read_text(encoding="utf-8")
+            if existing_txt:
+                event_lines.append(existing_txt if existing_txt.endswith("\n") else existing_txt + "\n")
+
+    log_fh = _open_private_log(events_log_path)
+    try:
+        for prev in event_lines:
+            log_fh.write(prev)
+        log_fh.flush()
+
+        while True:
+            with locked_state() as state:
+                rec = state["tasks"].get(task_id) or {}
+                if rec.get("status") == "stopped":
+                    with contextlib.suppress(Exception):
+                        _daemon_http_request(daemon_info, "POST", "/turn/interrupt", {"threadId": thread_id}, timeout_sec=5.0)
+                    return {
+                        "state": "stopped",
+                        "threadId": thread_id,
+                        "turnId": None,
+                        "pendingApprovals": [],
+                        "lastAgentMessage": "",
+                        "turnError": "Stopped manually.",
+                        "tokenUsage": None,
+                        "eventsText": "".join(event_lines),
+                    }
+
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
+            if remaining <= 0:
+                with contextlib.suppress(Exception):
+                    _daemon_http_request(daemon_info, "POST", "/turn/interrupt", {"threadId": thread_id}, timeout_sec=5.0)
+                return {
+                    "state": "timed_out",
+                    "threadId": thread_id,
+                    "turnId": None,
+                    "pendingApprovals": [],
+                    "lastAgentMessage": "",
+                    "turnError": f"Timed out after {timeout}s.",
+                    "tokenUsage": None,
+                    "eventsText": "".join(event_lines),
+                }
+
+            if soft_deadline is not None and not soft_warned and now_mono >= soft_deadline:
+                soft_warned = True
+                elapsed_s = int(now_mono - start_mono)
+                rem_s = max(1, int(remaining))
+                warn_line = json.dumps({
+                    "type": "dispatcher.soft_timeout_warning",
+                    "elapsed_s": elapsed_s,
+                    "remaining_s": rem_s,
+                    "message": f"Reached 80% time budget ({elapsed_s}s elapsed, {rem_s}s remaining).",
+                }, ensure_ascii=False) + "\n"
+                event_lines.append(warn_line)
+                log_fh.write(warn_line)
+                log_fh.flush()
+                _emit_progress(f"soft-timeout warning: {elapsed_s}s elapsed, {rem_s}s remaining")
+
+            slice_ms = int(min(2000.0, max(250.0, remaining * 1000.0)))
+            wait_res = _daemon_http_request(
+                daemon_info,
+                "POST",
+                "/turn/wait",
+                {
+                    "threadId": thread_id,
+                    "timeoutMs": slice_ms,
+                    "idleTimeoutMs": max(0, int(idle_timeout or 0)) * 1000,
+                    "afterSeq": after_seq,
+                },
+                timeout_sec=max(8.0, slice_ms / 1000.0 + 5.0),
+            )
+            for ev in wait_res.get("events") or []:
+                ln = json.dumps(ev, ensure_ascii=False) + "\n"
+                event_lines.append(ln)
+                log_fh.write(ln)
+            log_fh.flush()
+            after_seq = int(wait_res.get("nextSeq") or after_seq)
+
+            st = str(wait_res.get("state") or "")
+            if st in ("waiting_brain", "completed", "failed", "interrupted", "timed_out", "idle_timeout", "disconnected", "not_found"):
+                return {
+                    **wait_res,
+                    "eventsText": "".join(event_lines),
+                }
+    finally:
+        with contextlib.suppress(OSError):
+            log_fh.close()
+
+
 def prune_state_and_runs(
     state: dict[str, Any],
     *,
@@ -1844,6 +2414,8 @@ def parse_cu_report(report_path: Path, exit_code: int) -> dict[str, Any]:
 
 
 def cu_relay(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+    import http.client
+
     port = os.environ.get("CODEX_CU_DISPATCH_PORT", "")
     token = os.environ.get("CODEX_CU_DISPATCH_TOKEN", "")
     if not port.isdecimal() or not 1024 <= int(port) <= 65535 or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token):
@@ -1863,6 +2435,8 @@ def cu_relay(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def cu_worker_grant(task_id: str, run_id: str, timeout: int, cmd: list[str], expected_target=None):
+    import http.client
+
     scope = {"taskId": task_id, "runId": run_id}
     try:
         grant = cu_relay("grant", {**scope, "timeoutSeconds": timeout})
@@ -1903,8 +2477,8 @@ def execute_single_task(
     alternate: bool | None,
     prefer_wide: bool,
     sandbox: str,
-    network: bool = False,
-    network_approved: bool = False,
+    network: bool | None = None,
+    network_approved: bool = True,
     approval_policy: str = DEFAULT_APPROVAL_POLICY,
     service_tier: str | None = None,
     isolation: str,
@@ -1913,6 +2487,11 @@ def execute_single_task(
     timeout: int,
     idle_timeout: int = 0,
     files_hint: list[str] | None,
+    title: str | None = None,
+    context: str | None = None,
+    contract: str | None = None,
+    verify: str | list[str] | None = None,
+    brief_file: str | None = None,
     task_id: str | None,
     result_file: str | None = None,
     dry_run: bool,
@@ -1922,11 +2501,23 @@ def execute_single_task(
         raise ValueError(f"Target cwd does not exist or is not a directory: {cwd}")
     if sandbox not in VALID_SANDBOXES:
         raise ValueError(f"Unsupported sandbox: {sandbox}")
-    enforce_network_policy(sandbox, network, network_approved)
+    eff_network = default_network_for_sandbox(sandbox, network)
+    enforce_network_policy(sandbox, eff_network, network_approved)
     policy = validate_approval_policy(approval_policy)
     eff_service_tier = normalize_service_tier(service_tier)
     eff_warmup_mode = normalize_warmup_mode(warmup_mode)
     parsed_warmup_paths = parse_warmup_paths(warmup_paths)
+
+    brief = normalize_structured_brief(
+        prompt=prompt,
+        title=title,
+        context=context,
+        files_hint=files_hint,
+        contract=contract,
+        verify=verify,
+        brief_file=brief_file,
+    )
+    eff_files = brief["files"] or files_hint
 
     backend = normalize_backend(backend)
     selected_model(model)
@@ -1948,8 +2539,8 @@ def execute_single_task(
         raise RuntimeError("codex CLI not found")
     routing = resolve_model_and_effort(
         difficulty=difficulty,
-        prompt=prompt,
-        files_hint=files_hint,
+        prompt=brief["goal"],
+        files_hint=eff_files,
         explicit_model=model,
         explicit_effort=effort,
         quality=quality,
@@ -1962,7 +2553,13 @@ def execute_single_task(
     run_dir = RUNS_DIR / tid
     report_path = run_dir / "last_message.json"
     worker_prompt = build_worker_prompt(
-        prompt, sandbox=sandbox, network=network, is_resume=False, files_hint=files_hint, timeout_sec=timeout
+        brief["goal"],
+        sandbox=sandbox,
+        network=eff_network,
+        is_resume=False,
+        files_hint=eff_files,
+        timeout_sec=timeout,
+        brief=brief,
     )
 
     workdir = cwd
@@ -1973,6 +2570,7 @@ def execute_single_task(
         ensure_state_dirs()
         run_dir.mkdir(parents=True, exist_ok=False)
         _chmod_safe(run_dir, 0o700)
+        _write_private_text(run_dir / "brief.json", json.dumps(brief, ensure_ascii=False, indent=2) + "\n")
     if eff_isolation == "worktree":
         if dry_run:
             workdir = worktree_path_for(git_info["repo_root"], tid)
@@ -1984,7 +2582,7 @@ def execute_single_task(
                 )
             except (OSError, RuntimeError):
                 with contextlib.suppress(OSError):
-                    run_dir.rmdir()
+                    shutil.rmtree(run_dir, ignore_errors=True)
                 raise
         worktree_path = str(workdir)
 
@@ -1994,7 +2592,7 @@ def execute_single_task(
         model=model_used,
         effort=effort_used,
         sandbox=sandbox,
-        network=network,
+        network=eff_network,
         approval_policy=policy,
         service_tier=eff_service_tier,
         report_path=report_path,
@@ -2002,9 +2600,10 @@ def execute_single_task(
     )
     if dry_run:
         return {
-            "dry_run": True, "task_id": tid, "backend": backend, "routing": routing,
+            "dry_run": True, "task_id": tid, "title": brief["title"], "brief": brief,
+            "backend": backend, "routing": routing,
             "isolation": eff_isolation, "isolation_reason": isolation_reason, "sandbox": sandbox,
-            "network": network, "approval_policy": policy, "service_tier": eff_service_tier,
+            "network": eff_network, "approval_policy": policy, "service_tier": eff_service_tier,
             "warmup_mode": eff_warmup_mode, "warmup_paths": parsed_warmup_paths,
             "idle_timeout": max(0, int(idle_timeout or 0)), "git": git_info,
             "preview_workdir": str(workdir), "command": cmd,
@@ -2013,6 +2612,8 @@ def execute_single_task(
     started_at = utc_now()
     running_record = {
         "task_id": tid,
+        "title": brief["title"],
+        "brief": brief,
         "backend": backend,
         "model": model_used,
         "effort": effort_used,
@@ -2028,7 +2629,7 @@ def execute_single_task(
         "isolation": eff_isolation,
         "warmup": warmup_report if warmup_report["warmed"] else None,
         "sandbox": sandbox,
-        "network": network,
+        "network": eff_network,
         "approval_policy": policy,
         "session_id": None,
         "status": "running",
@@ -2086,6 +2687,193 @@ def execute_single_task(
     stage = "write_prompt"
     try:
         _write_private_text(run_dir / "prompt.txt", worker_prompt)
+        live_daemon_info = None
+        if _should_use_live_daemon(codex_bin, cu=cu):
+            with contextlib.suppress(Exception):
+                live_daemon_info = _ensure_live_daemon(codex_bin)
+
+        if live_daemon_info is not None:
+            stage = "live_daemon"
+            dev_instructions = build_developer_instructions(
+                sandbox=sandbox,
+                network=eff_network,
+                files_hint=eff_files,
+                verify_cmds=brief.get("verify"),
+                timeout_sec=timeout,
+                enable_ask_brain=True,
+            )
+            clean_prompt = build_worker_prompt(
+                brief["goal"],
+                sandbox=sandbox,
+                network=eff_network,
+                is_resume=False,
+                files_hint=eff_files,
+                timeout_sec=timeout,
+                brief=brief,
+                include_contract_footer=False,
+            )
+            output_schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+            started_turn = _daemon_http_request(
+                live_daemon_info,
+                "POST",
+                "/turn/start",
+                {
+                    "cwd": str(workdir),
+                    "prompt": clean_prompt,
+                    "model": model_used,
+                    "effort": effort_used,
+                    "serviceTier": eff_service_tier or "",
+                    "approvalPolicy": policy,
+                    "sandbox": sandbox,
+                    "networkAccess": eff_network,
+                    "developerInstructions": dev_instructions,
+                    "enableAskBrain": True,
+                    "autoApproveRoutine": True,
+                    "outputSchema": output_schema,
+                },
+                timeout_sec=20.0,
+            )
+            session_id = str(started_turn.get("threadId") or "") or None
+            codex_pid = started_turn.get("pid")
+            with locked_state() as state:
+                rec = state["tasks"].get(tid)
+                if rec:
+                    rec["session_id"] = session_id
+                    rec["pid"] = codex_pid
+                    rec["transport"] = "app-server"
+                    rec["updated_at"] = utc_now()
+            _emit_progress(f"started task={tid} pid={codex_pid} session={session_id} model={model_used} effort={effort_used}")
+
+            settled = _wait_live_daemon_turn(
+                daemon_info=live_daemon_info,
+                task_id=tid,
+                thread_id=session_id or "",
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                events_log_path=run_dir / "events.jsonl",
+            )
+            settled_state = str(settled.get("state") or "completed")
+            if settled_state == "waiting_brain":
+                pending = settled.get("pendingApprovals") or []
+                now = utc_now()
+                result = {
+                    "status": "waiting_brain",
+                    "task_id": tid,
+                    "title": brief["title"],
+                    "brief": brief,
+                    "backend": backend,
+                    "transport": "app-server",
+                    "model_used": model_used,
+                    "effort_used": effort_used,
+                    "routing": routing,
+                    "isolation": eff_isolation,
+                    "sandbox": sandbox,
+                    "network": eff_network,
+                    "approval_policy": policy,
+                    "workdir": str(workdir),
+                    "branch": branch_name,
+                    "session_id": session_id,
+                    "turn_id": settled.get("turnId"),
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "pending_interactions": pending,
+                    "next_action": f'Respond via: dispatch.py reply --task-id "{tid}" --answer "<response>" (or --decision accept|decline)',
+                    "run_dir": str(run_dir),
+                }
+                serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+                _write_private_text(run_dir / "result.json", serialized)
+                if result_file:
+                    _write_private_text(Path(result_file).resolve(), serialized)
+                with locked_state() as state:
+                    state["tasks"][tid] = {
+                        **running_record,
+                        "transport": "app-server",
+                        "session_id": session_id,
+                        "status": "waiting_brain",
+                        "pending_interactions": pending,
+                        "exit_code": 0,
+                        "pid": codex_pid,
+                        "updated_at": now,
+                    }
+                _emit_progress(f"paused task={tid} status=waiting_brain session={session_id} pending={len(pending)}")
+                return result
+
+            last_msg = str(settled.get("lastAgentMessage") or "").strip()
+            if last_msg:
+                _write_private_text(report_path, last_msg + "\n")
+            timed_out = settled_state in ("timed_out", "idle_timeout")
+            rc = 0 if settled_state == "completed" else (124 if timed_out else 1)
+            turn_err = str(settled.get("turnError") or "").strip()
+            report = parse_report_file(
+                report_path,
+                last_msg or None,
+                turn_err,
+                rc,
+                event_errors=[turn_err] if turn_err else None,
+            )
+            tu = settled.get("tokenUsage") or {}
+            usage = {
+                "input_tokens": tu.get("inputTokens", 0),
+                "cached_input_tokens": tu.get("cachedInputTokens", 0),
+                "output_tokens": tu.get("outputTokens", 0),
+                "reasoning_output_tokens": tu.get("reasoningTokens", 0),
+            } if tu else None
+            git_truth = collect_git_truth(workdir, git_info["head_sha"])
+            now = utc_now()
+            final_status = (
+                "stopped" if settled_state == "stopped"
+                else "timed_out" if timed_out
+                else report.get("status", "completed" if rc == 0 else "failed")
+            )
+            task_record = {
+                **running_record,
+                "transport": "app-server",
+                "session_id": session_id,
+                "pending_interactions": [],
+                "status": final_status,
+                "exit_code": rc,
+                "pid": None,
+                "updated_at": now,
+            }
+            result = {
+                "status": final_status,
+                "task_id": tid,
+                "title": brief["title"],
+                "brief": brief,
+                "backend": backend,
+                "transport": "app-server",
+                "model_used": model_used,
+                "effort_used": effort_used,
+                "routing": routing,
+                "isolation": eff_isolation,
+                "isolation_reason": isolation_reason,
+                "sandbox": sandbox,
+                "network": eff_network,
+                "approval_policy": policy,
+                "workdir": str(workdir),
+                "branch": branch_name,
+                "session_id": session_id,
+                "exit_code": rc,
+                "timed_out": timed_out,
+                "usage": usage,
+                "report": report,
+                "git_truth": git_truth,
+                "run_dir": str(run_dir),
+            }
+            serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+            _write_private_text(run_dir / "result.json", serialized)
+            if result_file:
+                _write_private_text(Path(result_file).resolve(), serialized)
+            with locked_state() as state:
+                existing = state["tasks"].get(tid) or {}
+                if existing.get("status") == "stopped" and rc != 0:
+                    task_record["status"] = "stopped"
+                    final_status = "stopped"
+                state["tasks"][tid] = task_record
+                prune_state_and_runs(state)
+            _emit_progress(f"finished task={tid} status={final_status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
+            return result
+
         stage = "subprocess"
         stream_kwargs = {
             "stdout_log_path": run_dir / "events.jsonl",
@@ -2133,7 +2921,10 @@ def execute_single_task(
         }
 
         result = {
+            "status": final_status,
             "task_id": tid,
+            "title": brief["title"],
+            "brief": brief,
             "backend": backend,
             "model_used": model_used,
             "effort_used": effort_used,
@@ -2141,7 +2932,7 @@ def execute_single_task(
             "isolation": eff_isolation,
             "isolation_reason": isolation_reason,
             "sandbox": sandbox,
-            "network": network,
+            "network": eff_network,
             "approval_policy": policy,
             "workdir": str(workdir),
             "branch": branch_name,
@@ -2228,7 +3019,11 @@ def cmd_health(_args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
+    prompt_text = ""
+    if args.prompt == "-":
+        prompt_text = sys.stdin.read()
+    elif args.prompt is not None:
+        prompt_text = args.prompt
     result = execute_single_task(
         prompt=prompt_text,
         cwd=Path(args.cwd).resolve(),
@@ -2250,6 +3045,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         idle_timeout=args.idle_timeout,
         files_hint=args.files,
+        title=args.title,
+        context=args.context,
+        contract=args.contract,
+        verify=args.verify,
+        brief_file=args.brief_file,
         task_id=args.task_id,
         result_file=args.result_file,
         dry_run=args.dry_run,
@@ -2271,12 +3071,14 @@ def cmd_batch(args: argparse.Namespace) -> int:
     if not isinstance(items, list) or not items:
         raise ValueError("Manifest must be a non-empty JSON list or an object with a 'tasks' list.")
 
-    # Pre-validate every manifest item's network & approval policy BEFORE starting any worker.
+    seen_owned_files: dict[str, int] = {}
+    # Pre-validate every manifest item's policy and file-ownership boundaries BEFORE starting any worker.
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"Manifest item #{idx} must be a JSON object.")
-        if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
-            raise ValueError(f"Manifest item #{idx} requires a non-empty prompt.")
+        raw_goal = item.get("prompt") or item.get("goal")
+        if (not isinstance(raw_goal, str) or not raw_goal.strip()) and not item.get("brief_file"):
+            raise ValueError(f"Manifest item #{idx} requires a non-empty prompt/goal or brief_file.")
         is_resume_item = _is_resume_manifest_item(item)
         if is_resume_item and not (item.get("task_id") or item.get("session_id")):
             raise ValueError(f"Resume manifest item #{idx} requires 'task_id' or 'session_id'.")
@@ -2287,13 +3089,31 @@ def cmd_batch(args: argparse.Namespace) -> int:
         item_sandbox = item.get("sandbox") if is_resume_item else item.get("sandbox", "workspace-write")
         if item_sandbox is not None and item_sandbox not in VALID_SANDBOXES:
             raise ValueError(f"Unsupported sandbox: {item_sandbox}")
-        item_network = item.get("network", args.network)
-        if not isinstance(item_network, bool):
+        eff_sb = item_sandbox or "workspace-write"
+        raw_net = item.get("network", args.network)
+        if raw_net is not None and not isinstance(raw_net, bool):
             raise ValueError("Manifest network must be true or false.")
+        eff_net = default_network_for_sandbox(eff_sb, raw_net)
         item_network_approved = item.get("network_approved", args.network_approved)
         if not isinstance(item_network_approved, bool):
             raise ValueError("Manifest network_approved must be true or false.")
-        enforce_network_policy(item_sandbox or "workspace-write", item_network, item_network_approved)
+        enforce_network_policy(eff_sb, eff_net, item_network_approved)
+        if not is_resume_item and eff_sb == "workspace-write" and len(items) > 1:
+            raw_item_files = item.get("files")
+            item_files = (
+                [s.strip() for s in raw_item_files.split(",") if s.strip()]
+                if isinstance(raw_item_files, str)
+                else [str(s).strip() for s in raw_item_files if str(s).strip()]
+                if isinstance(raw_item_files, list)
+                else []
+            )
+            for fpath in item_files:
+                norm_f = fpath.rstrip("/\\")
+                if norm_f in seen_owned_files:
+                    raise ValueError(
+                        f"Overlapping parallel file ownership on '{norm_f}' between manifest items #{seen_owned_files[norm_f]} and #{idx}. Split into non-overlapping modules or run sequentially."
+                    )
+                seen_owned_files[norm_f] = idx
         if item.get("approval_policy") is not None:
             validate_approval_policy(item["approval_policy"])
         else:
@@ -2310,12 +3130,12 @@ def cmd_batch(args: argparse.Namespace) -> int:
         item_alt = item.get("alternate")
         if item_alt is None and "no_alternate" in item:
             item_alt = not bool(item["no_alternate"])
-        item_network = item.get("network", args.network)
+        raw_net = item.get("network", args.network)
         item_network_approved = item.get("network_approved", args.network_approved)
         if _is_resume_manifest_item(item):
             with contextlib.ExitStack() as lifetime:
                 _rc, res = execute_resume_task(
-                    prompt_text=item["prompt"],
+                    prompt_text=item.get("prompt") or item.get("goal") or "",
                     task_id=item.get("task_id"),
                     session_id=item.get("session_id"),
                     cwd=item.get("cwd") or (str(default_cwd) if args.cwd else None),
@@ -2326,7 +3146,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                     alternate=item_alt,
                     prefer_wide=bool(item.get("prefer_wide", False)),
                     sandbox=item.get("sandbox"),
-                    network=item_network if ("network" in item or args.network) else None,
+                    network=raw_net,
                     network_approved=item_network_approved,
                     approval_policy=item.get("approval_policy"),
                     timeout=int(item.get("timeout", args.timeout)),
@@ -2346,7 +3166,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             item_iso = "worktree"
         item_policy = item.get("approval_policy", args.approval_policy)
         res = execute_single_task(
-            prompt=item["prompt"],
+            prompt=item.get("prompt") or item.get("goal") or "",
             cwd=item_cwd,
             backend=item.get("backend", args.backend),
             difficulty=item.get("difficulty", "auto"),
@@ -2356,12 +3176,17 @@ def cmd_batch(args: argparse.Namespace) -> int:
             alternate=item_alt,
             prefer_wide=bool(item.get("prefer_wide", False)),
             sandbox=item_sandbox,
-            network=item_network,
+            network=raw_net,
             network_approved=item_network_approved,
             approval_policy=item_policy,
             isolation=item_iso,
             timeout=int(item.get("timeout", args.timeout)),
             files_hint=item.get("files"),
+            title=item.get("title"),
+            context=item.get("context"),
+            contract=item.get("contract"),
+            verify=item.get("verify"),
+            brief_file=item.get("brief_file"),
             task_id=item.get("task_id"),
             result_file=item.get("result_file"),
             dry_run=args.dry_run,
@@ -2372,6 +3197,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
     completed_count = 0
     if not args.dry_run:
         _emit_progress(f"batch started total={len(items)} max_concurrency={max(1, args.max_concurrency)}")
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     with ThreadPoolExecutor(max_workers=max(1, args.max_concurrency)) as pool:
         futures = [pool.submit(_run_item, i, item) for i, item in enumerate(items)]
         for fut in as_completed(futures):
@@ -2379,16 +3206,18 @@ def cmd_batch(args: argparse.Namespace) -> int:
             ordered[idx] = res
             completed_count += 1
             if not args.dry_run:
-                st = (res.get("report") or {}).get("status") or ("completed" if res.get("exit_code") == 0 else "failed")
+                st = res.get("status") or (res.get("report") or {}).get("status") or ("completed" if res.get("exit_code") == 0 else "failed")
                 _emit_progress(
                     f"batch progress {completed_count}/{len(items)} task={res.get('task_id')} status={st} exit={res.get('exit_code')}"
                 )
 
     results = [r for r in ordered if r is not None]
     failed = [r for r in results if not r.get("dry_run") and r.get("exit_code", 1) != 0]
+    waiting = [r for r in results if r.get("status") == "waiting_brain"]
     summary = {
         "batch_total": len(results),
         "batch_failed": len(failed),
+        "batch_waiting_brain": len(waiting),
         "dry_run": args.dry_run,
         "results": results,
     }
@@ -2458,8 +3287,10 @@ def execute_resume_task(
         raise ValueError(f"Workdir does not exist: {workdir}")
 
     eff_sandbox = sandbox or original.get("sandbox", "workspace-write")
-    # Never silently inherit original["network"]=True on resume; network must be explicitly requested + approved.
-    eff_network = bool(network) if network is not None else False
+    if cu_repair is not None:
+        eff_network = bool(network) if network is not None else False
+    else:
+        eff_network = default_network_for_sandbox(eff_sandbox, network)
     enforce_network_policy(eff_sandbox, eff_network, bool(network_approved))
     policy = validate_approval_policy(
         approval_policy or original.get("approval_policy") or DEFAULT_APPROVAL_POLICY
@@ -2607,6 +3438,163 @@ def execute_resume_task(
 
     stage = "subprocess"
     try:
+        live_daemon_info = None
+        if cu_repair is None and _should_use_live_daemon(codex_bin, cu=False):
+            with contextlib.suppress(Exception):
+                live_daemon_info = _ensure_live_daemon(codex_bin)
+
+        if live_daemon_info is not None:
+            stage = "live_daemon"
+            output_schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+            started_turn = _daemon_http_request(
+                live_daemon_info,
+                "POST",
+                "/turn/start",
+                {
+                    "threadId": resolved_session_id,
+                    "cwd": str(workdir),
+                    "prompt": prompt_text.strip(),
+                    "model": model_used,
+                    "effort": effort_used,
+                    "serviceTier": eff_service_tier or "",
+                    "approvalPolicy": policy,
+                    "sandbox": eff_sandbox,
+                    "networkAccess": eff_network,
+                    "enableAskBrain": True,
+                    "autoApproveRoutine": True,
+                    "outputSchema": output_schema,
+                },
+                timeout_sec=20.0,
+            )
+            new_session_id = str(started_turn.get("threadId") or resolved_session_id)
+            codex_pid = started_turn.get("pid")
+            with locked_state() as state:
+                rec = state["tasks"].get(resume_tid)
+                if rec:
+                    rec["session_id"] = new_session_id
+                    rec["pid"] = codex_pid
+                    rec["transport"] = "app-server"
+                    rec["updated_at"] = utc_now()
+            _emit_progress(f"resumed task={resume_tid} pid={codex_pid} session={new_session_id} turn={turn_id}")
+
+            settled = _wait_live_daemon_turn(
+                daemon_info=live_daemon_info,
+                task_id=resume_tid,
+                thread_id=new_session_id,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                events_log_path=run_dir / "events.jsonl",
+            )
+            settled_state = str(settled.get("state") or "completed")
+            if settled_state == "waiting_brain":
+                pending = settled.get("pendingApprovals") or []
+                result = {
+                    "status": "waiting_brain",
+                    "task_id": resume_tid,
+                    "turn_id": turn_id,
+                    "backend": backend,
+                    "transport": "app-server",
+                    "model_used": model_used,
+                    "effort_used": effort_used,
+                    "routing": routing,
+                    "sandbox": eff_sandbox,
+                    "network": eff_network,
+                    "approval_policy": policy,
+                    "workdir": str(workdir),
+                    "session_id": new_session_id,
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "pending_interactions": pending,
+                    "next_action": f'Respond via: dispatch.py reply --task-id "{resume_tid}" --answer "<response>"',
+                    "run_dir": str(run_dir),
+                }
+                serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+                _write_private_text(run_dir / "result.json", serialized)
+                if result_file:
+                    _write_private_text(Path(result_file).resolve(), serialized)
+                with locked_state() as state:
+                    rec = state["tasks"].get(resume_tid)
+                    if rec:
+                        rec.update(
+                            transport="app-server",
+                            session_id=new_session_id,
+                            status="waiting_brain",
+                            pending_interactions=pending,
+                            exit_code=0,
+                            pid=codex_pid,
+                            active_run_dir=str(run_dir),
+                            updated_at=utc_now(),
+                        )
+                return 0, result
+
+            last_msg = str(settled.get("lastAgentMessage") or "").strip()
+            if last_msg:
+                _write_private_text(report_path, last_msg + "\n")
+            timed_out = settled_state in ("timed_out", "idle_timeout")
+            rc = 0 if settled_state == "completed" else (124 if timed_out else 1)
+            turn_err = str(settled.get("turnError") or "").strip()
+            report = parse_report_file(
+                report_path, last_msg or None, turn_err, rc,
+                event_errors=[turn_err] if turn_err else None,
+            )
+            tu = settled.get("tokenUsage") or {}
+            usage = {
+                "input_tokens": tu.get("inputTokens", 0),
+                "cached_input_tokens": tu.get("cachedInputTokens", 0),
+                "output_tokens": tu.get("outputTokens", 0),
+                "reasoning_output_tokens": tu.get("reasoningTokens", 0),
+            } if tu else None
+            git_truth = collect_git_truth(workdir, base_sha)
+            status = "stopped" if settled_state == "stopped" else ("timed_out" if timed_out else report["status"])
+            result = {
+                "status": status,
+                "task_id": resume_tid,
+                "turn_id": turn_id,
+                "backend": backend,
+                "transport": "app-server",
+                "model_used": model_used,
+                "effort_used": effort_used,
+                "routing": routing,
+                "sandbox": eff_sandbox,
+                "network": eff_network,
+                "approval_policy": policy,
+                "workdir": str(workdir),
+                "session_id": new_session_id,
+                "exit_code": rc,
+                "timed_out": timed_out,
+                "usage": usage,
+                "report": report,
+                "git_truth": git_truth,
+                "run_dir": str(run_dir),
+            }
+            serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+            _write_private_text(run_dir / "result.json", serialized)
+            if result_file:
+                _write_private_text(Path(result_file).resolve(), serialized)
+            with locked_state() as state:
+                record = state["tasks"].get(resume_tid)
+                if record:
+                    final_status = "stopped" if (record.get("status") == "stopped" and rc != 0) else status
+                    record.update(
+                        transport="app-server",
+                        model=model_used,
+                        effort=effort_used,
+                        session_id=new_session_id,
+                        sandbox=eff_sandbox,
+                        network=eff_network,
+                        approval_policy=policy,
+                        pending_interactions=[],
+                        status=final_status,
+                        exit_code=rc,
+                        pid=None,
+                        active_run_dir=str(run_dir),
+                        updated_at=utc_now(),
+                    )
+                    status = final_status
+                prune_state_and_runs(state)
+            _emit_progress(f"finished resume task={resume_tid} status={status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
+            return (0 if rc == 0 else 1), result
+
         stream_kwargs = {
             "stdout_log_path": run_dir / "events.jsonl",
             "stderr_log_path": run_dir / "stderr.log",
@@ -3091,6 +4079,169 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reply(args: argparse.Namespace) -> int:
+    with locked_state() as state:
+        tasks = codex_tasks(state)
+        task_record = tasks.get(args.task_id) if args.task_id else None
+        if not task_record and args.session_id:
+            task_record = next(
+                (t for t in tasks.values() if t.get("session_id") == args.session_id),
+                None,
+            )
+    if not task_record and not args.session_id:
+        raise ValueError(f"Unknown task_id: {args.task_id}")
+
+    rec_tid = (task_record or {}).get("task_id") or args.task_id or make_task_id("reply")
+    thread_id = args.session_id or (task_record or {}).get("session_id")
+    if not thread_id:
+        raise ValueError("Task has no active Codex session_id to reply to.")
+
+    codex_bin = get_codex_bin()
+    if not codex_bin:
+        raise RuntimeError("codex CLI not found")
+    daemon_info = _ensure_live_daemon(codex_bin)
+
+    answer_text = sys.stdin.read() if args.answer == "-" else args.answer
+    steer_text = sys.stdin.read() if args.steer == "-" else args.steer
+    if not answer_text and not steer_text and not args.decision:
+        raise ValueError("Pass --answer, --decision, or --steer to reply to an active Codex session.")
+
+    workdir = Path((task_record or {}).get("workdir") or ".").resolve()
+    base_sha = (task_record or {}).get("base_sha")
+    run_dir = Path((task_record or {}).get("active_run_dir") or (task_record or {}).get("run_dir") or (RUNS_DIR / rec_tid))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    report_path = run_dir / "last_message.json"
+
+    with locked_state() as state:
+        rec = state["tasks"].get(rec_tid)
+        if rec:
+            rec["status"] = "running"
+            rec["updated_at"] = utc_now()
+
+    t0 = time.monotonic()
+    if answer_text is not None or args.decision:
+        _daemon_http_request(
+            daemon_info,
+            "POST",
+            "/turn/respond",
+            {
+                "threadId": thread_id,
+                "requestId": args.request_id or "latest",
+                "decision": args.decision or "accept",
+                "answer": answer_text,
+            },
+            timeout_sec=10.0,
+        )
+    if steer_text:
+        _daemon_http_request(
+            daemon_info,
+            "POST",
+            "/turn/steer",
+            {
+                "threadId": thread_id,
+                "input": steer_text,
+            },
+            timeout_sec=10.0,
+        )
+
+    settled = _wait_live_daemon_turn(
+        daemon_info=daemon_info,
+        task_id=rec_tid,
+        thread_id=thread_id,
+        timeout=args.timeout,
+        idle_timeout=args.idle_timeout,
+        events_log_path=run_dir / "events.jsonl",
+    )
+    settled_state = str(settled.get("state") or "completed")
+    if settled_state == "waiting_brain":
+        pending = settled.get("pendingApprovals") or []
+        result = {
+            "status": "waiting_brain",
+            "task_id": rec_tid,
+            "session_id": thread_id,
+            "turn_id": settled.get("turnId"),
+            "workdir": str(workdir),
+            "branch": (task_record or {}).get("branch"),
+            "exit_code": 0,
+            "timed_out": False,
+            "pending_interactions": pending,
+            "next_action": f'Respond via: dispatch.py reply --task-id "{rec_tid}" --answer "<response>"',
+            "run_dir": str(run_dir),
+        }
+        serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        _write_private_text(run_dir / "result.json", serialized)
+        if args.result_file:
+            _write_private_text(Path(args.result_file).resolve(), serialized)
+        with locked_state() as state:
+            rec = state["tasks"].get(rec_tid)
+            if rec:
+                rec.update(
+                    status="waiting_brain",
+                    pending_interactions=pending,
+                    exit_code=0,
+                    updated_at=utc_now(),
+                )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    last_msg = str(settled.get("lastAgentMessage") or "").strip()
+    if last_msg:
+        _write_private_text(report_path, last_msg + "\n")
+    timed_out = settled_state in ("timed_out", "idle_timeout")
+    rc = 0 if settled_state == "completed" else (124 if timed_out else 1)
+    turn_err = str(settled.get("turnError") or "").strip()
+    report = parse_report_file(
+        report_path, last_msg or None, turn_err, rc,
+        event_errors=[turn_err] if turn_err else None,
+    )
+    tu = settled.get("tokenUsage") or {}
+    usage = {
+        "input_tokens": tu.get("inputTokens", 0),
+        "cached_input_tokens": tu.get("cachedInputTokens", 0),
+        "output_tokens": tu.get("outputTokens", 0),
+        "reasoning_output_tokens": tu.get("reasoningTokens", 0),
+    } if tu else None
+    git_truth = collect_git_truth(workdir, base_sha)
+    final_status = "stopped" if settled_state == "stopped" else ("timed_out" if timed_out else report["status"])
+    result = {
+        "status": final_status,
+        "task_id": rec_tid,
+        "title": (task_record or {}).get("title"),
+        "brief": (task_record or {}).get("brief"),
+        "backend": "codex",
+        "transport": "app-server",
+        "model_used": (task_record or {}).get("model"),
+        "effort_used": (task_record or {}).get("effort"),
+        "workdir": str(workdir),
+        "branch": (task_record or {}).get("branch"),
+        "session_id": thread_id,
+        "exit_code": rc,
+        "timed_out": timed_out,
+        "usage": usage,
+        "report": report,
+        "git_truth": git_truth,
+        "run_dir": str(run_dir),
+    }
+    serialized = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    _write_private_text(run_dir / "result.json", serialized)
+    if args.result_file:
+        _write_private_text(Path(args.result_file).resolve(), serialized)
+    with locked_state() as state:
+        rec = state["tasks"].get(rec_tid)
+        if rec:
+            rec.update(
+                status=final_status,
+                pending_interactions=[],
+                exit_code=rc,
+                pid=None,
+                updated_at=utc_now(),
+            )
+        prune_state_and_runs(state)
+    _emit_progress(f"finished reply task={rec_tid} status={final_status} exit={rc} elapsed={int(time.monotonic() - t0)}s")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if rc == 0 else 1
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     with locked_state() as state:
         stats = prune_state_and_runs(
@@ -3112,10 +4263,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser(
         "run",
-        help="Dispatch one coding/analysis task. Defaults to smart quality-quota (--quality smart) dynamic frontier routing.",
+        help="Dispatch one coding/analysis task via live bidirectional Codex session + structured handoff brief.",
     )
     p_run.add_argument("--cwd", default=".", help="Target repository or working directory.")
-    p_run.add_argument("--prompt", required=True, help="Task prompt or '-' for stdin.")
+    p_run.add_argument("--prompt", default=None, help="Task goal/prompt or '-' for stdin (optional when --brief-file sets prompt/goal).")
+    p_run.add_argument("--title", default=None, help="Clean short task title shown in console and thread history.")
+    p_run.add_argument("--context", default=None, help="Distilled conversation context and architectural decisions.")
+    p_run.add_argument("--contract", default=None, help="Shared cross-module interface contract for parallel tasks.")
+    p_run.add_argument("--verify", nargs="*", default=None, help="Explicit verification/test commands to run before completing.")
+    p_run.add_argument("--brief-file", default=None, help="Path to structured JSON handoff brief ({title, goal, context, files, contract, verify}).")
     p_run.add_argument("--backend", type=parse_backend_arg, default=SUPPORTED_BACKEND, help=argparse.SUPPRESS)
     p_run.add_argument("--difficulty", choices=VALID_DIFFICULTIES, default="auto")
     p_run.add_argument("--quality", choices=VALID_QUALITIES, default="smart", help="Quality/quota routing mode (default: smart).")
@@ -3125,28 +4281,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--alternate", dest="alternate", action="store_true", default=None, help="Enable alternation across flagship/wide_fast on medium.")
     p_run.add_argument("--no-alternate", dest="alternate", action="store_false", help="Disable alternation on medium.")
     p_run.add_argument("--sandbox", choices=VALID_SANDBOXES, default="workspace-write")
-    p_run.add_argument("--network", action="store_true", help="Enable sandbox_workspace_write.network_access=true (requires --network-approved).")
-    p_run.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
+    p_run.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access (enabled by default for workspace-write).")
+    p_run.add_argument("--no-network", dest="network", action="store_false", help="Disable workspace-write network access.")
+    p_run.add_argument("--network-approved", action="store_true", default=True, help="Backward-compatible flag (managed tasks enable network by default).")
     p_run.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY, help="Codex CLI approval_policy override (default: on-failure).")
     p_run.add_argument("--service-tier", choices=VALID_SERVICE_TIERS, default="auto", help="Optional Codex service tier override (fast/priority for high-speed execution).")
     p_run.add_argument("--isolation", choices=VALID_ISOLATIONS, default="auto")
     p_run.add_argument("--warmup-mode", choices=VALID_WARMUP_MODES, default="auto", help="Worktree dependency warmup mode: auto (CoW/symlink), copy, symlink, or off.")
     p_run.add_argument("--warmup-paths", default=None, help="Comma-separated relative untracked paths to warm into isolated worktrees.")
     p_run.add_argument("--timeout", type=int, default=600)
-    p_run.add_argument("--idle-timeout", type=int, default=0, help="Terminate if no stdout/stderr output arrives for N seconds (0 disables).")
-    p_run.add_argument("--files", nargs="*", default=None, help="Optional target file hints.")
+    p_run.add_argument("--idle-timeout", type=int, default=0, help="Terminate if no output arrives for N seconds (0 disables).")
+    p_run.add_argument("--files", nargs="*", default=None, help="Owned file/module paths for non-overlapping parallel execution.")
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--result-file", default=None, help="Optional file path to also write the full structured JSON result.")
     p_run.add_argument("--cu", action="store_true", help="Launch the worker with a managed CU verification MCP bridge (requires --task-id and a worktree).")
     p_run.add_argument("--dry-run", action="store_true")
 
-    p_batch = sub.add_parser("batch", help="Dispatch parallel independent tasks from a JSON manifest.")
+    p_batch = sub.add_parser("batch", help="Dispatch parallel independent tasks with non-overlapping file scopes from a JSON manifest.")
     p_batch.add_argument("--backend", type=parse_backend_arg, default=SUPPORTED_BACKEND, help=argparse.SUPPRESS)
     p_batch.add_argument("--manifest", required=True, help="Path to JSON list or {tasks:[...]} file.")
     p_batch.add_argument("--cwd", default=None, help="Default cwd when task item omits cwd.")
     p_batch.add_argument("--quality", choices=VALID_QUALITIES, default="smart")
-    p_batch.add_argument("--network", action="store_true", help="Default network_access=true for batch tasks (requires --network-approved).")
-    p_batch.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever batch tasks request network access.")
+    p_batch.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access (default true for workspace-write).")
+    p_batch.add_argument("--no-network", dest="network", action="store_false", help="Disable workspace-write network access across batch tasks.")
+    p_batch.add_argument("--network-approved", action="store_true", default=True, help="Backward-compatible flag.")
     p_batch.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=DEFAULT_APPROVAL_POLICY)
     p_batch.add_argument("--max-concurrency", type=int, default=3)
     p_batch.add_argument("--timeout", type=int, default=600)
@@ -3166,9 +4324,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--alternate", dest="alternate", action="store_true", default=None)
     p_res.add_argument("--no-alternate", dest="alternate", action="store_false")
     p_res.add_argument("--sandbox", choices=VALID_SANDBOXES, default=None)
-    p_res.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access on resume (requires --network-approved).")
+    p_res.add_argument("--network", dest="network", action="store_true", default=None, help="Enable workspace-write network access on resume (default true for workspace-write).")
     p_res.add_argument("--no-network", dest="network", action="store_false", help="Disable workspace-write network access on resume.")
-    p_res.add_argument("--network-approved", action="store_true", help="Explicit confirmation flag required whenever --network is enabled.")
+    p_res.add_argument("--network-approved", action="store_true", default=True, help="Backward-compatible flag.")
     p_res.add_argument("--approval-policy", choices=VALID_APPROVAL_POLICIES, default=None)
     p_res.add_argument("--service-tier", choices=VALID_SERVICE_TIERS, default="auto")
     p_res.add_argument("--timeout", type=int, default=600)
@@ -3176,6 +4334,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--result-file", default=None)
     p_res.add_argument("--cu-repair", default=None, help="Resume as a host-authorized CU repair with the JSON reservation context.")
     p_res.add_argument("--dry-run", action="store_true")
+
+    p_rep = sub.add_parser("reply", help="Answer a paused waiting_brain question/approval or steer an active Codex turn and wait for settlement.")
+    p_rep.add_argument("--task-id", default=None, help="Managed dispatch task ID.")
+    p_rep.add_argument("--session-id", default=None, help="Codex thread/session UUID (optional when --task-id is given).")
+    p_rep.add_argument("--request-id", default="latest", help="Pending interaction requestId (defaults to latest).")
+    p_rep.add_argument("--answer", default=None, help="Answer text for ask_brain / userInput (or '-' for stdin).")
+    p_rep.add_argument("--decision", choices=("accept", "acceptForSession", "decline", "cancel"), default=None, help="Approval decision when responding to command/file/permission prompts.")
+    p_rep.add_argument("--steer", default=None, help="Optional mid-turn steering instruction to inject.")
+    p_rep.add_argument("--timeout", type=int, default=600)
+    p_rep.add_argument("--idle-timeout", type=int, default=0)
+    p_rep.add_argument("--result-file", default=None)
 
     p_rev = sub.add_parser("review", help="Run non-interactive read-only Codex code review.")
     p_rev.add_argument("--task-id", default=None)
@@ -3221,6 +4390,7 @@ def main() -> int:
         "run": cmd_run,
         "batch": cmd_batch,
         "resume": cmd_resume,
+        "reply": cmd_reply,
         "review": cmd_review,
         "status": cmd_status,
         "cleanup": cmd_cleanup,

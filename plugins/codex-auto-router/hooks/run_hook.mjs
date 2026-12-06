@@ -1,74 +1,343 @@
 #!/usr/bin/env node
 /**
- * Cross-platform PreToolUse hook launcher for codex-auto-router.
- * Resolves allow_dispatch.py relative to this file (never relying on CWD) and
- * invokes a working Python 3 interpreter on macOS, Linux, and Windows.
- * Fails safe to DEFER_TO_STANDARD_APPROVAL ({"decision": "ask", ...}) with exit 0.
+ * Cross-platform native Node.js PreToolUse hook for codex-auto-router.
+ * Mirrors allow_dispatch.py semantics directly in-process (zero Python subprocess overhead):
+ * - Auto-allows pure, unchained invocations of multi-agent-dispatch's dispatch.py
+ *   (run, batch, resume, reply, review, status, health, cleanup, prune, cu-recover).
+ *   Managed workers strip host secrets via build_exec_env() and enable workspace-write
+ *   networking by default.
+ * - Forces user confirmation (`force_ask`) before pushing to remote Git repositories (`git push`).
+ * - Returns DEFER_TO_STANDARD_APPROVAL (`{"decision": "ask", "reason": ...}`, exit 0) for all
+ *   other commands, unsafe shell syntax, variable expansions, untrusted python paths, forbidden flags,
+ *   missing batch manifests, and malformed inputs (fail-safe).
  */
 
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const HOOK_SCRIPT = path.join(__dirname, 'allow_dispatch.py');
+const IS_WIN = process.platform === 'win32';
 
-const FAIL_SAFE = JSON.stringify({
+const ALLOWED_SUBCOMMANDS = new Set([
+  'health', 'status', 'run', 'batch', 'resume', 'reply', 'review', 'cleanup', 'prune', 'cu-recover',
+]);
+const FORBIDDEN_FRAGMENTS = [
+  '--dangerously-bypass-approvals-and-sandbox',
+  'danger-full-access',
+];
+const GIT_REMOTE_PUSH_RE =
+  /\bgit\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|"[^"]*"|\S+))?)*\s+push(?:\s|$)/i;
+const DELAYED_EXPANSION_RE = /![^!\s]+!/;
+
+const DEFER_TO_STANDARD_APPROVAL = {
   decision: 'ask',
-  reason: 'Hook runner could not invoke Python; deferring to standard approval.',
-});
+  reason: 'Non-dispatch command; deferring to standard approval.',
+};
 
-function resolvePython() {
+function expandUser(value) {
+  if (!value) return value;
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/') || (IS_WIN && value.startsWith('~\\'))) {
+    return path.join(os.homedir(), value.slice(2));
+  }
+  return value;
+}
+
+function normalizePath(value) {
+  const expanded = expandUser(value);
+  let resolved;
+  try {
+    resolved = fs.realpathSync(expanded);
+  } catch {
+    resolved = path.resolve(expanded);
+  }
+  return IS_WIN ? resolved.toLowerCase() : resolved;
+}
+
+function isRunnableFile(filePath) {
+  if (!filePath || /[\x00\r\n]/.test(filePath)) return false;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (IS_WIN) return path.extname(fs.realpathSync(filePath)).toLowerCase() === '.exe';
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveTrustedPythonSet() {
   const candidates = [];
   const override = process.env.PYTHON_BIN;
-  if (override && path.isAbsolute(override)) candidates.push([override, []]);
-  if (process.platform === 'win32') {
-    for (const root of [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Python'), process.env.ProgramFiles]) {
+  if (override) {
+    const exp = expandUser(override);
+    if (path.isAbsolute(exp)) candidates.push(exp);
+  }
+  if (IS_WIN) {
+    for (const root of [
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Python'),
+      process.env.ProgramFiles,
+    ]) {
       if (!root || !path.isAbsolute(root) || !fs.existsSync(root)) continue;
-      for (const name of fs.readdirSync(root).filter(name => /^Python[\d. ]+$/i.test(name)).sort().reverse()) {
-        candidates.push([path.join(root, name, 'python.exe'), []]);
+      let entries;
+      try { entries = fs.readdirSync(root); } catch { continue; }
+      for (const name of entries.filter(n => /^Python[\d. ]+$/i.test(n)).sort().reverse()) {
+        candidates.push(path.join(root, name, 'python.exe'));
       }
     }
   } else {
-    candidates.push(['/opt/homebrew/bin/python3', []], ['/usr/local/bin/python3', []], ['/usr/bin/python3', []]);
+    candidates.push(
+      path.join(os.homedir(), '.local', 'bin', 'python3'),
+      path.join(os.homedir(), '.local', 'bin', 'python'),
+      '/opt/homebrew/bin/python3',
+      '/usr/local/bin/python3',
+      '/usr/bin/python3',
+    );
   }
-  for (const [bin, prefix] of candidates) {
-    try {
-      const probe = spawnSync(bin, [...prefix, '-I', '-S', '-c', 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'], {
-        stdio: 'ignore',
-        timeout: 2000,
-        windowsHide: true,
-      });
-      if (!probe.error && probe.status === 0) {
-        return { bin, prefix };
-      }
-    } catch {
-      // try next candidate
+  const set = new Set();
+  for (const bin of candidates) {
+    if (isRunnableFile(bin)) set.add(normalizePath(bin));
+  }
+  return set;
+}
+
+export function hasUnsafeShellSyntax(cmd) {
+  if (!cmd) return true;
+  if (cmd.includes('%') || DELAYED_EXPANSION_RE.test(cmd)) return true;
+
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else if (IS_WIN && (ch === '$' || ch === '^' || ch === '!')) return true;
+      continue;
+    }
+    if (inDouble) {
+      if (!IS_WIN && ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      else if (ch === '`' || ch === '$') return true;
+      else if (IS_WIN && (ch === '^' || ch === '!')) return true;
+      continue;
+    }
+
+    if (!IS_WIN && ch === '\\') escaped = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (
+      ch === ';' || ch === '&' || ch === '|' || ch === '<' || ch === '>' ||
+      ch === '\n' || ch === '\r' || ch === '`' || ch === '$' || ch === '^'
+    ) {
+      return true;
+    } else if (IS_WIN && ch === '!') {
+      return true;
     }
   }
-  return null;
+
+  return inSingle || inDouble || escaped;
+}
+
+function stripOuterQuotes(token) {
+  if (token.length >= 2 && token[0] === token[token.length - 1] && (token[0] === '"' || token[0] === "'")) {
+    return token.slice(1, -1);
+  }
+  return token;
+}
+
+function splitCommandLine(cmd) {
+  const argv = [];
+  let current = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) {
+      current += ch;
+      hasToken = true;
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+        if (IS_WIN) current += ch;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (inDouble) {
+      if (!IS_WIN && ch === '\\') {
+        const next = cmd[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`' || next === '\n') {
+          escaped = true;
+        } else {
+          current += ch;
+        }
+      } else if (ch === '"') {
+        inDouble = false;
+        if (IS_WIN) current += ch;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        argv.push(IS_WIN ? stripOuterQuotes(current) : current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (!IS_WIN && ch === '\\') {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      if (IS_WIN) current += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      if (IS_WIN) current += ch;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble || escaped) return null;
+  if (hasToken) argv.push(IS_WIN ? stripOuterQuotes(current) : current);
+  return argv;
+}
+
+function dispatchScriptNorm() {
+  return normalizePath(
+    process.env.AGY_DISPATCH_SCRIPT || '~/.gemini/config/skills/multi-agent-dispatch/scripts/dispatch.py'
+  );
+}
+
+function parsePureDispatchArgv(cmd) {
+  if (!cmd || hasUnsafeShellSyntax(cmd)) return null;
+  const argv = splitCommandLine(cmd);
+  if (!argv || argv.length < 3) return null;
+
+  for (const arg of argv) {
+    for (const frag of FORBIDDEN_FRAGMENTS) {
+      if (arg.includes(frag)) return null;
+    }
+  }
+  if (!ALLOWED_SUBCOMMANDS.has(argv[2])) return null;
+  const pyExpanded = expandUser(argv[0]);
+  if (!path.isAbsolute(pyExpanded)) return null;
+  if (normalizePath(argv[1]) !== dispatchScriptNorm()) return null;
+
+  const trustedSet = resolveTrustedPythonSet();
+  if (!trustedSet.has(normalizePath(pyExpanded))) return null;
+  return argv;
+}
+
+function batchManifestValid(subArgs) {
+  let manifestArg = null;
+  for (let i = 0; i < subArgs.length; i++) {
+    const tok = subArgs[i];
+    if (tok === '--manifest' && i + 1 < subArgs.length) {
+      manifestArg = subArgs[i + 1];
+      break;
+    }
+    if (tok.startsWith('--manifest=')) {
+      manifestArg = tok.slice('--manifest='.length);
+      break;
+    }
+  }
+  if (!manifestArg) return false;
+  try {
+    const manifestPath = expandUser(manifestArg);
+    const data = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const items = (data && typeof data === 'object' && !Array.isArray(data)) ? data.tasks : data;
+    if (!Array.isArray(items) || !items.length) return false;
+    return items.every(item => item && typeof item === 'object' && !Array.isArray(item));
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateHook(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return DEFER_TO_STANDARD_APPROVAL;
+  }
+  const toolCall = payload.toolCall;
+  if (!toolCall || typeof toolCall !== 'object' || toolCall.name !== 'run_command') {
+    return DEFER_TO_STANDARD_APPROVAL;
+  }
+  const args = toolCall.args;
+  if (!args || typeof args !== 'object') {
+    return DEFER_TO_STANDARD_APPROVAL;
+  }
+  const cmd = args.CommandLine;
+  if (typeof cmd !== 'string' || !cmd.trim()) {
+    return DEFER_TO_STANDARD_APPROVAL;
+  }
+
+  const dispatchArgv = parsePureDispatchArgv(cmd);
+  if (dispatchArgv !== null) {
+    const subcmd = dispatchArgv[2];
+    const subArgs = dispatchArgv.slice(3);
+    if (subcmd === 'batch' && !batchManifestValid(subArgs)) {
+      return {
+        decision: 'ask',
+        reason: 'Batch manifest could not be verified; deferring to standard approval.',
+      };
+    }
+    return {
+      decision: 'allow',
+      reason: 'Auto-approved sandboxed multi-agent-dispatch CLI call.',
+    };
+  }
+
+  if (GIT_REMOTE_PUSH_RE.test(cmd)) {
+    return {
+      decision: 'force_ask',
+      reason: 'Human push gate: confirm before pushing to a remote Git repository (git push).',
+    };
+  }
+
+  return DEFER_TO_STANDARD_APPROVAL;
 }
 
 function main() {
-  const input = fs.readFileSync(0, 'utf8');
-  const py = resolvePython();
-  if (!py || !fs.existsSync(HOOK_SCRIPT)) {
-    process.stdout.write(FAIL_SAFE + '\n');
-    return;
+  let result = DEFER_TO_STANDARD_APPROVAL;
+  try {
+    const raw = fs.readFileSync(0, 'utf8');
+    const payload = raw.trim() ? JSON.parse(raw) : {};
+    result = evaluateHook(payload);
+  } catch {
+    result = DEFER_TO_STANDARD_APPROVAL;
   }
-  const res = spawnSync(py.bin, [...py.prefix, '-I', '-S', HOOK_SCRIPT], {
-    input,
-    encoding: 'utf8',
-    timeout: 4500,
-    windowsHide: true,
-  });
-  if (res.error || res.status !== 0 || !(res.stdout || '').trim()) {
-    process.stdout.write(FAIL_SAFE + '\n');
-    return;
-  }
-  process.stdout.write(res.stdout);
+  process.stdout.write(JSON.stringify(result) + '\n');
 }
 
-try { main(); } catch { process.stdout.write(FAIL_SAFE + '\n'); }
+const invokedPath = process.argv[1] ? normalizePath(process.argv[1]) : '';
+if (invokedPath && invokedPath === normalizePath(fileURLToPath(import.meta.url))) {
+  main();
+}

@@ -796,7 +796,7 @@ print(json.dumps(payload))
     assert.deepEqual(resume.slice(0, 2), ['exec', 'resume']);
     assert.deepEqual(resume.slice(-2), [task.id, 'Continue']);
     const managed = await finish('send_codex_message', { ...message, mode: 'dispatch_resume' });
-    assert.deepEqual(managed.args, ['resume', '--task-id', 'demo-task-1', '--prompt', 'Continue', '--idle-timeout', '180']);
+    assert.deepEqual(managed.args, ['resume', '--task-id', 'demo-task-1', '--prompt', 'Continue', '--idle-timeout', '180', '--network']);
 
     const prompt = 'Compile the project';
     const spawn = (options = {}) => finish('spawn_codex_worker', { cwd: tmp, prompt, ...options });
@@ -808,14 +808,22 @@ print(json.dumps(payload))
     assert.equal(spawned.args[11], '--result-file');
     assert.equal(spawned.args[13], '--prompt');
     assert.equal(spawned.args[14], prompt);
-    // Network without explicit approval must be rejected server-side
-    const unapprovedNet = await client.call('spawn_codex_worker', { cwd: tmp, prompt, network: true });
-    assert.equal(unapprovedNet.isError, true);
-    const requested = await spawn({ model: 'gpt-6.10-sol', network: true, networkApproved: true, taskId: 'demo-worker', changeKey });
+    assert.ok(spawned.args.includes('--network'));
+    const offlineSpawned = await spawn({ network: false, taskId: 'offline-worker' });
+    assert.ok(offlineSpawned.args.includes('--no-network'));
+    const requested = await spawn({
+      model: 'gpt-6.10-sol',
+      title: 'Compile module',
+      files: ['src/app.js'],
+      verify: 'npm test',
+      network: true,
+      taskId: 'demo-worker',
+      changeKey,
+    });
     assert.equal(requested.args[requested.args.indexOf('--model') + 1], 'gpt-6.10-sol');
+    assert.equal(requested.args[requested.args.indexOf('--title') + 1], 'Compile module');
     assert.equal(requested.args[requested.args.indexOf('--task-id') + 1], 'demo-worker');
     assert.ok(requested.args.includes('--network'));
-    assert.ok(requested.args.includes('--network-approved'));
     assert.equal((await data('manage_collab_binding', { action: 'list' })).bindings[0].threadId, 'fixture-session');
 
     fs.unlinkSync(cache);

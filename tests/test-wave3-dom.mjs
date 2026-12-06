@@ -41,7 +41,7 @@ async function until(condition, description) {
   assert.fail('Timed out waiting for ' + description);
 }
 
-async function mount(context, { caps = { message: {}, downloadFile: {} }, overrides = {} } = {}) {
+async function mount(context, { caps = { message: {}, downloadFile: {} }, overrides = {}, hostContext = {} } = {}) {
   const virtualConsole = new VirtualConsole();
   const errors = [];
   virtualConsole.on('jsdomError', error => {
@@ -147,7 +147,7 @@ async function mount(context, { caps = { message: {}, downloadFile: {} }, overri
         protocolVersion: request.params.protocolVersion,
         hostInfo: { name: 'DOM fixture', version: '1' },
         hostCapabilities: caps,
-        hostContext: {},
+        hostContext,
       };
     } else if (request.method === 'tools/call') {
       const { name, arguments: args } = request.params;
@@ -701,4 +701,130 @@ test('detail pane renders child subagent chips, turn error banner, safe markdown
   await until(() => rpc.some(r => r.method === 'ui/open-link' && r.params.url === 'https://example.org'), 'open https link');
   click('.parent-back-btn');
   await until(() => activeThread === THREAD && get('.child-chip'), 'back to parent thread');
+});
+
+test('app connects cleanly when host sends extended CSS variables and non-standard displayMode/platform', async context => {
+  const { document, window } = await mount(context, {
+    hostContext: {
+      theme: 'dark',
+      displayMode: 'aux_pane',
+      platform: 'electron',
+      styles: {
+        variables: {
+          '--color-background-primary': '#111318',
+          '--color-ring-disabled': '#334155',
+          '--ag-custom-accent': '#7c3aed',
+        },
+      },
+    },
+  });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(document.documentElement.style.getPropertyValue('--color-ring-disabled'), '#334155');
+  assert.equal(document.documentElement.style.getPropertyValue('--ag-custom-accent'), '#7c3aed');
+
+  window.dispatchEvent(new window.MessageEvent('message', {
+    source: null,
+    data: {
+      jsonrpc: '2.0',
+      method: 'ui/notifications/host-context-changed',
+      params: {
+        theme: 'light',
+        displayMode: 'global',
+        styles: {
+          variables: {
+            '--color-background-primary': '#ffffff',
+            '--color-ring-disabled': '#cbd5e1',
+          },
+        },
+      },
+    },
+  }));
+  await until(() => document.documentElement.getAttribute('data-theme') === 'light', 'light theme switch');
+  assert.equal(document.documentElement.style.getPropertyValue('--color-ring-disabled'), '#cbd5e1');
+});
+
+test('app renders shell immediately before host handshake and accepts proxy-frame initialize replies without autoResize collapse', async context => {
+  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://example.test' });
+  const { window } = dom;
+  const { document } = window;
+  const proxyParent = {
+    postMessage(msg) {
+      sent.push(msg);
+      if (msg.method === 'tools/call' && msg.params?.name === 'get_codex_task_detail') {
+        window.dispatchEvent(new window.MessageEvent('message', {
+          source: proxySender,
+          data: {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              content: [],
+              structuredContent: {
+                task: { id: 'desktop-thread', shortId: 'desk', title: 'Hydrated instantly', status: { code: 'idle' }, updatedAtMs: now, changeKeys: [] },
+                messages: [],
+                ops: [],
+                git: { isGit: false, files: [] },
+              },
+            },
+          },
+        }));
+      }
+    },
+  };
+  const proxySender = {};
+  const sent = [];
+  Object.defineProperty(window, 'parent', { value: proxyParent, configurable: true });
+  window.matchMedia = (q) => ({ matches: q.includes('dark'), addEventListener() {} });
+  window.ResizeObserver = class { observe() {} disconnect() {} };
+  context.after(() => window.close());
+
+  for (const script of document.querySelectorAll('script')) {
+    window.eval(script.textContent.replaceAll('import.meta.url', JSON.stringify(document.URL)));
+  }
+
+  // Shell renders at 0ms in dark theme even BEFORE ui/initialize is answered (no white screen)
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.ok(document.querySelector('.app-shell'), 'app-shell must render immediately before host handshake');
+  await until(() => sent.some(m => m.method === 'ui/initialize'), 'ui/initialize sent');
+  const initReq = sent.find(m => m.method === 'ui/initialize');
+
+  // Reply arrives from an isolated proxy frame (source !== window.parent) + ontoolresult hydrates in 0 snapshot calls
+  window.dispatchEvent(new window.MessageEvent('message', {
+    source: proxySender,
+    data: {
+      jsonrpc: '2.0',
+      id: initReq.id,
+      result: {
+        protocolVersion: initReq.params.protocolVersion,
+        hostInfo: { name: 'ProxyHost', version: '2.38.0' },
+        hostCapabilities: { message: {} },
+        hostContext: { theme: 'dark' },
+      },
+    },
+  }));
+  window.dispatchEvent(new window.MessageEvent('message', {
+    source: proxySender,
+    data: {
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: {
+        content: [],
+        structuredContent: {
+          initialTab: 'tasks',
+          connected: true,
+          initialSnapshot: {
+            version: 'v-init-1',
+            connected: true,
+            stats: { visibleThreads: 1, runningCount: 0, runningOpsCount: 0, goalBlockedCount: 0, managedCount: 0, collabCount: 0 },
+            tasks: [{ id: 'desktop-thread', shortId: 'desk', title: 'Hydrated instantly', status: { code: 'idle' }, updatedAtMs: now, changeKeys: [] }],
+            managedAgents: [],
+            bindings: [],
+            uiPrefs: {},
+          },
+        },
+      },
+    },
+  }));
+
+  await until(() => document.body.textContent.includes('Hydrated instantly'), 'instant hydration from initialSnapshot');
+  assert.equal(sent.some(m => m.method === 'ui/notifications/size-changed'), false, 'autoResize must stay disabled to prevent height collapse');
 });

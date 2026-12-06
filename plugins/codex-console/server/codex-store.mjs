@@ -1,4 +1,4 @@
-import { consoleError, msg } from '../shared/server-messages.mjs';
+import { consoleError, currentLocale, msg } from '../shared/server-messages.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,9 +9,38 @@ import { stripExtendedPathPrefix } from './path-utils.mjs';
 const REQUIRED_STATE_COLUMNS = ['id', 'updated_at', 'cwd', 'source'];
 export const STALE_IN_PROGRESS_MS = 15 * 60 * 1000;
 const ROLLOUT_TELEMETRY_CACHE = new Map();
+const ROLLOUT_TAIL_CACHE = new Map();
+const DISPATCH_RUN_RESULT_CACHE = new Map();
 const MAX_TELEMETRY_CACHE_SIZE = 320;
+const IS_WIN = process.platform === 'win32';
+const DB_POOL_IDLE_MS = 5000;
 
-export function readRolloutTelemetry(rolloutPath) {
+function fileStamp(filePath) {
+  if (!filePath) return '0';
+  try {
+    const st = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!st) return '0';
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return '0';
+  }
+}
+
+function dbFileStamp(dbPath) {
+  if (!dbPath) return '0|0';
+  return `${fileStamp(dbPath)}|${fileStamp(dbPath + '-wal')}`;
+}
+
+function setLru(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function readRolloutTelemetry(rolloutPath, { fastOnly = false } = {}) {
   const clean = stripExtendedPathPrefix(rolloutPath);
   if (!clean) return null;
   let stat;
@@ -23,7 +52,7 @@ export function readRolloutTelemetry(rolloutPath) {
   if (!stat?.isFile() || !stat.size) return null;
   const cacheKey = clean;
   const cached = ROLLOUT_TELEMETRY_CACHE.get(cacheKey);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && (!cached.fastMiss || fastOnly)) {
     return cached.value;
   }
 
@@ -48,7 +77,13 @@ export function readRolloutTelemetry(rolloutPath) {
       }
       return out;
     };
-    const windows = stat.size > 65536 ? [65536, Math.min(stat.size, 524288)] : [stat.size];
+    const windows = fastOnly
+      ? [Math.min(stat.size, 65536)]
+      : stat.size > 524288
+        ? [65536, 524288, Math.min(stat.size, 2097152)]
+        : stat.size > 65536
+          ? [65536, stat.size]
+          : [stat.size];
     let samples = [];
     for (const readLen of windows) {
       const start = stat.size - readLen;
@@ -107,7 +142,12 @@ export function readRolloutTelemetry(rolloutPath) {
       const oldest = ROLLOUT_TELEMETRY_CACHE.keys().next().value;
       if (oldest !== undefined) ROLLOUT_TELEMETRY_CACHE.delete(oldest);
     }
-    ROLLOUT_TELEMETRY_CACHE.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    ROLLOUT_TELEMETRY_CACHE.set(cacheKey, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      value,
+      fastMiss: Boolean(fastOnly && !value && stat.size > 65536),
+    });
     return value;
   } catch {
     return null;
@@ -193,7 +233,7 @@ function staleInProgressThresholdMs() {
   return Number.isFinite(n) && n > 0 ? n : STALE_IN_PROGRESS_MS;
 }
 
-function readRolloutTailOutcome(rolloutPath) {
+export function readRolloutTailOutcome(rolloutPath) {
   const clean = stripExtendedPathPrefix(rolloutPath);
   if (!clean) return { mtimeMs: 0, outcome: null };
   let stat;
@@ -205,26 +245,74 @@ function readRolloutTailOutcome(rolloutPath) {
   if (!stat?.isFile()) return { mtimeMs: 0, outcome: null };
   const mtimeMs = Number(stat.mtimeMs || 0);
   if (!stat.size) return { mtimeMs, outcome: null };
+  const cached = ROLLOUT_TAIL_CACHE.get(clean);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === stat.size) {
+    return cached.value;
+  }
+
   let fd;
   try {
-    const readLen = Math.min(stat.size, 8192);
-    const start = stat.size - readLen;
-    const buf = Buffer.alloc(readLen);
     fd = fs.openSync(clean, 'r');
-    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
-    const tail = buf.toString('utf8', 0, bytesRead);
-    let outcome = null;
-    for (const rawLine of tail.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line.startsWith('{')) continue;
-      let parsed;
-      try { parsed = JSON.parse(line); } catch { continue; }
-      const eventType = parsed?.type === 'event_msg' ? parsed?.payload?.type : parsed?.type;
-      if (eventType === 'task_complete' || eventType === 'turn.completed') outcome = 'completed';
-      else if (eventType === 'turn_aborted' || eventType === 'turn.failed' || eventType === 'shutdown') outcome = 'interrupted';
-      else if (eventType === 'task_started' || eventType === 'turn.started') outcome = null;
+    const windows = [];
+    for (const candidate of [16384, 65536, 262144, 1048576]) {
+      const len = Math.min(stat.size, candidate);
+      if (!windows.length || windows[windows.length - 1] < len) windows.push(len);
+      if (len >= stat.size) break;
     }
-    return { mtimeMs, outcome };
+
+    let outcome = null;
+    let decided = false;
+    for (const readLen of windows) {
+      const start = stat.size - readLen;
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+      const tail = buf.toString('utf8', 0, bytesRead);
+      const lines = tail.split(/\r?\n/);
+      let sawCompleteJsonLine = false;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line.startsWith('{')) continue;
+        if (!line.endsWith('}')) continue;
+        // Quick keyword check avoids JSON.parse on unrelated payload lines, while still tracking complete JSON lines.
+        if (
+          !line.includes('task_complete') &&
+          !line.includes('turn.completed') &&
+          !line.includes('turn_aborted') &&
+          !line.includes('turn.failed') &&
+          !line.includes('shutdown') &&
+          !line.includes('task_started') &&
+          !line.includes('turn.started')
+        ) {
+          sawCompleteJsonLine = true;
+          continue;
+        }
+        let parsed;
+        try { parsed = JSON.parse(line); } catch { continue; }
+        sawCompleteJsonLine = true;
+        const eventType = parsed?.type === 'event_msg' ? parsed?.payload?.type : parsed?.type;
+        if (eventType === 'task_complete' || eventType === 'turn.completed') {
+          outcome = 'completed';
+          decided = true;
+          break;
+        }
+        if (eventType === 'turn_aborted' || eventType === 'turn.failed' || eventType === 'shutdown') {
+          outcome = 'interrupted';
+          decided = true;
+          break;
+        }
+        if (eventType === 'task_started' || eventType === 'turn.started') {
+          outcome = null;
+          decided = true;
+          break;
+        }
+      }
+      if (decided || start === 0) break;
+      // If a huge trailing JSON line exceeded the current window, expand to capture it completely.
+      if (sawCompleteJsonLine && readLen >= 65536) break;
+    }
+    const value = { mtimeMs, outcome };
+    setLru(ROLLOUT_TAIL_CACHE, clean, { mtimeMs, size: stat.size, value }, MAX_TELEMETRY_CACHE_SIZE);
+    return value;
   } catch {
     return { mtimeMs, outcome: null };
   } finally {
@@ -306,10 +394,29 @@ function readRunResult(dir) {
 }
 
 function readDispatchRunResult(runDir) {
-  for (const dir of dispatchRunDirs(runDir).reverse()) {
-    const result = readRunResult(dir);
-    if (result) return result;
+  if (!runDir) return null;
+  const dirStamp = fileStamp(runDir);
+  if (dirStamp === '0') {
+    DISPATCH_RUN_RESULT_CACHE.delete(runDir);
+    return null;
   }
+  const cached = DISPATCH_RUN_RESULT_CACHE.get(runDir);
+  if (cached && cached.dirStamp === dirStamp) {
+    const resultFileStamp = cached.resultPath ? fileStamp(cached.resultPath) : fileStamp(path.join(runDir, 'result.json'));
+    if (resultFileStamp === cached.resultStamp) return cached.value;
+  }
+  for (const dir of dispatchRunDirs(runDir).reverse()) {
+    const resultPath = path.join(dir, 'result.json');
+    const resultStamp = fileStamp(resultPath);
+    if (resultStamp === '0') continue;
+    const result = readRunResult(dir);
+    if (result) {
+      setLru(DISPATCH_RUN_RESULT_CACHE, runDir, { dirStamp, resultPath, resultStamp, value: result }, MAX_TELEMETRY_CACHE_SIZE);
+      return result;
+    }
+  }
+  const rootResultPath = path.join(runDir, 'result.json');
+  setLru(DISPATCH_RUN_RESULT_CACHE, runDir, { dirStamp, resultPath: rootResultPath, resultStamp: fileStamp(rootResultPath), value: null }, MAX_TELEMETRY_CACHE_SIZE);
   return null;
 }
 
@@ -371,6 +478,7 @@ function parseSubagentMeta(row) {
 
 function cleanDisplayTitle({ customTitle, threadName, dispatchTask, rawTitle, preview, agentNickname, agentPath, id }) {
   if (customTitle && customTitle.trim()) return customTitle.trim();
+  if (dispatchTask?.title && String(dispatchTask.title).trim()) return String(dispatchTask.title).trim();
   if (threadName && threadName.trim()) return threadName.trim();
   if (dispatchTask?.task_id && (!rawTitle || rawTitle.startsWith('Read docs/BLACKBOARD.md'))) {
     const repo = dispatchTask.repo_root ? path.basename(dispatchTask.repo_root) : '';
@@ -559,10 +667,26 @@ function normalizeFsPath(p) {
   if (!clean || typeof clean !== 'string') return '';
   try {
     const resolved = path.resolve(fs.realpathSync(clean));
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    return IS_WIN ? resolved.toLowerCase() : resolved;
   } catch {
+    // Canonicalize the deepest existing ancestor so deleted worktrees under symlinked roots (e.g. /var -> /private/var) still match.
+    let cur = path.resolve(clean);
+    const tail = [];
+    for (let depth = 0; depth < 16; depth++) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.push(path.basename(cur));
+      cur = parent;
+      try {
+        const base = fs.realpathSync(cur);
+        const resolved = path.resolve(base, ...tail.reverse());
+        return IS_WIN ? resolved.toLowerCase() : resolved;
+      } catch {
+        // continue walking up
+      }
+    }
     const resolved = path.resolve(clean);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    return IS_WIN ? resolved.toLowerCase() : resolved;
   }
 }
 
@@ -595,7 +719,17 @@ function tokensFromUsage(usage) {
   return (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
 }
 
-function matchUnlinkedDispatchTask(row, unlinkedDispatchTasks) {
+function prepareUnlinkedDispatchTasks(unlinkedDispatchTasks) {
+  if (!unlinkedDispatchTasks?.length) return [];
+  return unlinkedDispatchTasks.map((task) => ({
+    task,
+    normDir: normalizeFsPath(task.worktree_path || task.workdir),
+    createdMs: Date.parse(task.created_at || '') || 0,
+    ts: Date.parse(task.updated_at || task.created_at || '') || 0,
+  }));
+}
+
+function matchUnlinkedDispatchTask(row, unlinkedDispatchTasks, excludedTaskIds = null) {
   if (!unlinkedDispatchTasks?.length) return null;
   const subMeta = parseSubagentMeta(row);
   if (subMeta.isSubagent) return null;
@@ -607,14 +741,16 @@ function matchUnlinkedDispatchTask(row, unlinkedDispatchTasks) {
   const rowCreatedMs = row.created_at_ms || (row.created_at ? row.created_at * 1000 : 0);
   let best = null;
   let bestTs = -1;
-  for (const task of unlinkedDispatchTasks) {
-    const taskDir = normalizeFsPath(task.worktree_path || task.workdir);
+  for (const entry of unlinkedDispatchTasks) {
+    const task = entry.task || entry;
+    if (excludedTaskIds?.has(task.task_id)) continue;
+    const taskDir = entry.normDir !== undefined ? entry.normDir : normalizeFsPath(task.worktree_path || task.workdir);
     if (!taskDir || taskDir !== rowCwd) continue;
     if (task.branch && rowBranch && task.branch !== rowBranch) continue;
     if (!task.worktree_path && !task.branch) continue;
-    const taskCreatedMs = Date.parse(task.created_at || '') || 0;
+    const taskCreatedMs = entry.createdMs !== undefined ? entry.createdMs : (Date.parse(task.created_at || '') || 0);
     if (rowCreatedMs && taskCreatedMs && rowCreatedMs < taskCreatedMs - 15_000) continue;
-    const ts = Date.parse(task.updated_at || task.created_at || '') || 0;
+    const ts = entry.ts !== undefined ? entry.ts : (Date.parse(task.updated_at || task.created_at || '') || 0);
     if (ts >= bestTs) {
       bestTs = ts;
       best = task;
@@ -721,6 +857,9 @@ export function computeEffectiveStatus({
     }
   }
 
+  if (dispatchTask?.status === 'waiting_brain') {
+    return { code: 'blocked', label: msg("Waiting for Brain"), tone: 'warning' };
+  }
   if (!thread?.archived && !dispatchTerminal && (dispatchRunning || turnInProgressLive)) {
     return { code: 'running', label: msg("Running"), tone: 'info' };
   }
@@ -784,6 +923,20 @@ export function computeEffectiveStatus({
   return { code: 'idle', label: msg("Ready"), tone: 'muted' };
 }
 
+const THREAD_SELECT_COLUMNS = [
+  'id', 'created_at', 'updated_at', 'created_at_ms', 'updated_at_ms',
+  'source', 'originator', 'cwd', 'title', 'name', 'preview',
+  'git_branch', 'model', 'reasoning_effort', 'is_pinned', 'archived',
+  'tokens_used', 'rollout_path', 'project_id', 'thread_source',
+  'agent_nickname', 'agent_path', 'agent_role',
+];
+
+function threadSelectExpr(cols) {
+  if (!cols || !cols.size) return '*';
+  const picked = THREAD_SELECT_COLUMNS.filter(c => cols.has(c));
+  return picked.length ? picked.join(', ') : '*';
+}
+
 export class CodexStore {
   constructor(consoleDb) {
     this.consoleDb = consoleDb;
@@ -793,18 +946,110 @@ export class CodexStore {
     this.goalsDbPath = path.join(this.codexHome, 'goals_1.sqlite');
     this.queueDbPath = path.join(this.codexHome, 'queue_1.sqlite');
     this.historyDbPath = path.join(this.codexHome, 'thread_history_1.sqlite');
+    this._dbPool = new Map();
+    this._schemaCache = null;
+    this._stateDataCache = null;
+    this._goalsCache = null;
+    this._queueCache = null;
+    this._dispatchTasksCache = null;
+    this._threadActivityCache = new Map();
+    this._historyActivityMeta = { dbStamp: '', dataVersion: -1, hasProjectionState: null };
+    this._snapshotCache = null;
+    this._snapshotVersion = 0;
+    this._detailCache = new Map();
+  }
+
+  close() {
+    for (const entry of this._dbPool.values()) {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      try { entry.db.close(); } catch { /* ignore */ }
+    }
+    this._dbPool.clear();
+  }
+
+  _evictDb(dbFile) {
+    const entry = this._dbPool.get(dbFile);
+    if (!entry) return;
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    try { entry.db.close(); } catch { /* ignore */ }
+    this._dbPool.delete(dbFile);
+  }
+
+  _touchDbTimer(dbFile, entry) {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      if (this._dbPool.get(dbFile) === entry) {
+        this._evictDb(dbFile);
+      }
+    }, DB_POOL_IDLE_MS);
+    entry.idleTimer.unref?.();
+  }
+
+  _queryDb(dbFile, fn, fallback) {
+    if (!dbFile) return { ok: true, missing: true, value: fallback, error: null };
+    if (IS_WIN) {
+      return queryReadOnlyDb(dbFile, fn, fallback);
+    }
+    const mainStamp = fileStamp(dbFile);
+    if (mainStamp === '0') {
+      this._evictDb(dbFile);
+      return { ok: true, missing: true, value: fallback, error: null };
+    }
+    let entry = this._dbPool.get(dbFile);
+    // Reopen if inode changed or the file was overwritten in place (e.g. replaced/corrupted without WAL).
+    if (entry && entry.mainStamp !== mainStamp) {
+      this._evictDb(dbFile);
+      entry = null;
+    }
+    if (!entry) {
+      try {
+        const db = new DatabaseSync(dbFile, { readOnly: true });
+        db.exec('PRAGMA busy_timeout = 2000;');
+        entry = { db, mainStamp, idleTimer: null, stmts: new Map() };
+        this._dbPool.set(dbFile, entry);
+      } catch (err) {
+        return { ok: false, missing: false, value: fallback, error: err?.message || String(err) };
+      }
+    }
+    this._touchDbTimer(dbFile, entry);
+    try {
+      return { ok: true, missing: false, value: fn(entry.db, entry.stmts), error: null };
+    } catch (err) {
+      this._evictDb(dbFile);
+      return { ok: false, missing: false, value: fallback, error: err?.message || String(err) };
+    }
+  }
+
+  _withDb(dbFile, fn, fallback, errors) {
+    const result = this._queryDb(dbFile, fn, fallback);
+    if (!result.ok) {
+      const error = consoleError('database_query_failed', 'Query failed in {0}: {1}', path.basename(dbFile), result.error);
+      error.displayMessage = msg('Query failed in {0}: {1}', path.basename(dbFile), msg(result.error));
+      if (!errors) throw error;
+      errors.push(error.displayMessage);
+    }
+    return result.value;
+  }
+
+  _schemaKey() {
+    const locale = currentLocale();
+    return `${locale}|${dbFileStamp(this.stateDbPath)}|${dbFileStamp(this.goalsDbPath)}|${dbFileStamp(this.queueDbPath)}|${dbFileStamp(this.historyDbPath)}`;
   }
 
   _probeSchemas() {
+    const key = this._schemaKey();
+    if (this._schemaCache && this._schemaCache.key === key) {
+      return this._schemaCache.value;
+    }
     const warnings = [];
     const errors = [];
 
-    const stateProbe = queryReadOnlyDb(
+    const stateProbe = this._queryDb(
       this.stateDbPath,
       (db) => {
         const tables = tableNames(db);
         if (!tables.has('threads')) {
-          return { missingTable: 'threads', missingColumns: [], hasUpdatedAtMs: false };
+          return { missingTable: 'threads', missingColumns: [], hasUpdatedAtMs: false, tables };
         }
         const cols = tableColumns(db, 'threads');
         const missingColumns = REQUIRED_STATE_COLUMNS.filter(col => !cols.has(col));
@@ -812,6 +1057,8 @@ export class CodexStore {
           missingTable: null,
           missingColumns,
           hasUpdatedAtMs: cols.has('updated_at_ms'),
+          tables,
+          threadCols: cols,
         };
       },
       null
@@ -834,7 +1081,7 @@ export class CodexStore {
         thread_items: ['thread_id', 'turn_id', 'item_id', 'rollout_ordinal', 'created_at_ms', 'item_type', 'item_json'],
       }],
     ]) {
-      const result = queryReadOnlyDb(file, db => {
+      const result = this._queryDb(file, db => {
         for (const [table, required] of Object.entries(tables)) {
           const columns = tableColumns(db, table);
           const missing = required.filter(column => !columns.has(column));
@@ -844,11 +1091,16 @@ export class CodexStore {
       if (!result.ok) errors.push(msg("Could not read {0}: {1}", path.basename(file), result.error));
     }
 
-    return {
+    const value = {
       schemaWarning: warnings.length ? warnings.join('；') : null,
       dbError: errors.length ? errors.join('；') : null,
       hasUpdatedAtMs: Boolean(stateProbe.value?.hasUpdatedAtMs),
+      stateTables: stateProbe.value?.tables || null,
+      stateThreadSelect: threadSelectExpr(stateProbe.value?.threadCols),
+      stateMissingSchema: Boolean(stateProbe.value?.missingTable || stateProbe.value?.missingColumns?.length),
     };
+    this._schemaCache = { key, value };
+    return value;
   }
 
   getHealth() {
@@ -866,12 +1118,18 @@ export class CodexStore {
   }
 
   _loadDispatchTasks() {
+    const stamp = fileStamp(this.dispatchFile);
+    if (this._dispatchTasksCache && this._dispatchTasksCache.stamp === stamp) {
+      return this._dispatchTasksCache.tasks;
+    }
     const dispatchState = readDispatchState(this.dispatchFile);
-    return Object.entries(dispatchState.tasks || {})
+    const tasks = Object.entries(dispatchState.tasks || {})
       .filter(([, task]) => task && typeof task === 'object' && (
         task.backend ? ['codex', 'auto'].includes(task.backend) : !String(task.session_id || '').startsWith('sess_')
       ))
       .map(([id, task]) => ({ ...task, task_id: task.task_id || id }));
+    this._dispatchTasksCache = { stamp, tasks };
+    return tasks;
   }
 
   _buildTaskCard(row, {
@@ -892,6 +1150,7 @@ export class CodexStore {
     threadOps,
     hasLiveWriterLock = false,
     nowMs = Date.now(),
+    snapshotMode = false,
   }) {
     const subMeta = parseSubagentMeta(row);
     const isSubagent = subMeta.isSubagent || Boolean(spawnEdge);
@@ -999,7 +1258,11 @@ export class CodexStore {
       settledAt: status.code === 'settled' ? (pref?.settledAt || null) : null,
       archived: Boolean(row.archived),
       tokensUsed: Number(goal?.tokens_used || row.tokens_used || 0),
-      telemetry: readRolloutTelemetry(row.rollout_path),
+      telemetry: snapshotMode
+        ? ((!isSubagent && (status.code === 'running' || updatedMs >= nowMs - 8 * 86_400_000))
+            ? readRolloutTelemetry(row.rollout_path, { fastOnly: true })
+            : null)
+        : readRolloutTelemetry(row.rollout_path),
       durationSec,
       createdAtMs: createdMs,
       updatedAtMs: updatedMs,
@@ -1021,6 +1284,9 @@ export class CodexStore {
       dispatchTask: dispatchTask
         ? {
             taskId: dispatchTask.task_id,
+            title: dispatchTask.title || null,
+            brief: dispatchTask.brief || null,
+            pendingInteractions: Array.isArray(dispatchTask.pending_interactions) ? dispatchTask.pending_interactions : [],
             status: dispatchTask.status,
             difficulty: dispatchTask.difficulty,
             branch: dispatchTask.branch,
@@ -1081,7 +1347,9 @@ export class CodexStore {
       createdAtMs, updatedAtMs, status, goal: null, queuedCount: 0, summary, latestReply: cleanReply,
       latestTurnStatus: record.status,
       dispatchTask: {
-        taskId: record.task_id, status: record.status, difficulty: record.difficulty,
+        taskId: record.task_id, title: record.title || null, brief: record.brief || null,
+        pendingInteractions: Array.isArray(record.pending_interactions) ? record.pending_interactions : [],
+        status: record.status, difficulty: record.difficulty,
         branch: record.branch, worktreePath: cleanWorktree || record.worktree_path,
         worktreeExists: cleanWorktree ? fs.existsSync(cleanWorktree) : false,
         repoRoot: stripExtendedPathPrefix(record.repo_root || ''),
@@ -1093,7 +1361,69 @@ export class CodexStore {
     };
   }
 
-  getSnapshot({ limit = 160, threadId = null } = {}) {
+  _snapshotFingerprint(limit, threadId, nowMs) {
+    const dt = new Date(nowMs);
+    const dayKey = `${dt.getFullYear()}-${dt.getMonth()}-${dt.getDate()}`;
+    const lockDir = path.join(this.codexHome, 'thread-writer-locks');
+    const consoleRev = this.consoleDb?.getRevision ? this.consoleDb.getRevision() : '';
+    return [
+      limit,
+      threadId || '',
+      currentLocale(),
+      dayKey,
+      process.env.CODEX_CONSOLE_STALE_TURN_MS || '',
+      dbFileStamp(this.stateDbPath),
+      dbFileStamp(this.goalsDbPath),
+      dbFileStamp(this.queueDbPath),
+      dbFileStamp(this.historyDbPath),
+      fileStamp(this.dispatchFile),
+      fileStamp(lockDir),
+      consoleRev,
+    ].join('\x1f');
+  }
+
+  _isSnapshotCacheStillFresh(cached, baseKey, nowMs) {
+    if (!cached || cached.baseKey !== baseKey) return false;
+    if (cached.minStaleAtMs > 0 && nowMs >= cached.minStaleAtMs) return false;
+    for (const [rolloutPath, prevStamp] of cached.inProgressRollouts) {
+      if (fileStamp(rolloutPath) !== prevStamp) return false;
+    }
+    for (const [pid, wasAlive] of cached.dispatchPids) {
+      if (isPidAlive(pid) !== wasAlive) return false;
+    }
+    if (cached.hasWriterLockFiles) {
+      const locks = readActiveWriterLockIds(this.codexHome, nowMs);
+      if (locks.size !== cached.activeLockIds.size) return false;
+      for (const id of locks) {
+        if (!cached.activeLockIds.has(id)) return false;
+      }
+    }
+    for (const [wtPath, prevExists] of cached.worktreeChecks) {
+      if (fs.existsSync(wtPath) !== prevExists) return false;
+    }
+    for (const [runDir, prevDirStamp, resultPath, prevResStamp] of cached.runDirChecks) {
+      if (fileStamp(runDir) !== prevDirStamp) return false;
+      if (resultPath && fileStamp(resultPath) !== prevResStamp) return false;
+    }
+    return true;
+  }
+
+  getSnapshotVersion({ limit = 100, threadId = null } = {}) {
+    const nowMs = Date.now();
+    const baseKey = this._snapshotFingerprint(limit, threadId, nowMs);
+    if (this._isSnapshotCacheStillFresh(this._snapshotCache, baseKey, nowMs)) {
+      return this._snapshotCache.version;
+    }
+    return null;
+  }
+
+  getSnapshot({ limit = 100, threadId = null } = {}) {
+    const nowMs = Date.now();
+    const baseKey = this._snapshotFingerprint(limit, threadId, nowMs);
+    if (this._isSnapshotCacheStillFresh(this._snapshotCache, baseKey, nowMs)) {
+      return { ...this._snapshotCache.snapshot, fetchedAt: nowMs, version: this._snapshotCache.version };
+    }
+
     const prefsMap = this.consoleDb.getAllPrefs();
     const dispatchTasksList = this._loadDispatchTasks();
     const dispatchBySession = new Map(dispatchTasksList.filter(t => t.session_id).map(t => [t.session_id, t]));
@@ -1104,48 +1434,71 @@ export class CodexStore {
     const stateWarnings = probe.schemaWarning ? [probe.schemaWarning] : [];
     const dbErrors = probe.dbError ? [probe.dbError] : [];
 
-    // 1. Read state_5.sqlite with unified COALESCE(updated_at_ms, updated_at * 1000) ordering
+    // 1. Read state_5.sqlite with index-friendly ordering and per-DB caching
     const orderExpr = probe.hasUpdatedAtMs ? 'COALESCE(updated_at_ms, updated_at * 1000)' : 'updated_at';
-    const stateQuery = queryReadOnlyDb(
-      this.stateDbPath,
-      (db) => {
-        const tables = tableNames(db);
-        if (!tables.has('threads')) {
-          return { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] };
-        }
-        const cols = tableColumns(db, 'threads');
-        if (REQUIRED_STATE_COLUMNS.some(col => !cols.has(col))) {
-          return { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] };
-        }
-        const projects = tables.has('projects') ? db.prepare('SELECT id, name FROM projects').all() : [];
-        const roots = tables.has('project_roots') && tables.has('projects') ? db.prepare(`
-          SELECT pr.project_id, pr.path, p.name AS project_name
-          FROM project_roots pr
-          JOIN projects p ON p.id = pr.project_id
-        `).all() : [];
-        const threads = db.prepare(`
-          SELECT * FROM threads
-          WHERE id IN (SELECT id FROM threads ORDER BY ${orderExpr} DESC LIMIT ?)
-             OR id IN (SELECT value FROM json_each(?))
-          ORDER BY ${orderExpr} DESC
-        `).all(limit, JSON.stringify(includedIds));
-        const totalRow = db.prepare('SELECT COUNT(*) AS c FROM threads').get();
-        let spawnEdges = [];
-        if (tables.has('thread_spawn_edges') && threads.length) {
-          const ids = threads.map(t => t.id);
-          const ph = ids.map(() => '?').join(',');
-          spawnEdges = db.prepare(`
-            SELECT parent_thread_id, child_thread_id, status
-            FROM thread_spawn_edges
-            WHERE parent_thread_id IN (${ph}) OR child_thread_id IN (${ph})
-          `).all(...ids, ...ids);
-        }
-        return { projects, roots, threads, totalThreads: totalRow?.c || threads.length, spawnEdges };
-      },
-      { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] }
-    );
-    if (!stateQuery.ok) dbErrors.push(msg("Query failed in state_5.sqlite: {0}", stateQuery.error));
-    const stateData = stateQuery.value;
+    const stateDbStamp = dbFileStamp(this.stateDbPath);
+    const stateCacheKey = `${stateDbStamp}|${limit}|${includedIds.join(',')}|${probe.stateMissingSchema ? 1 : 0}`;
+    let stateData;
+    if (this._stateDataCache && this._stateDataCache.key === stateCacheKey) {
+      stateData = this._stateDataCache.value;
+    } else {
+      const selectExpr = probe.stateThreadSelect || '*';
+      const stateQuery = probe.stateMissingSchema
+        ? { ok: true, missing: false, value: { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] }, error: null }
+        : this._queryDb(
+            this.stateDbPath,
+            (db) => {
+              const tables = probe.stateTables || tableNames(db);
+              if (!tables.has('threads')) {
+                return { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] };
+              }
+              const projects = tables.has('projects') ? db.prepare('SELECT id, name FROM projects').all() : [];
+              const roots = tables.has('project_roots') && tables.has('projects') ? db.prepare(`
+                SELECT pr.project_id, pr.path, p.name AS project_name
+                FROM project_roots pr
+                JOIN projects p ON p.id = pr.project_id
+              `).all() : [];
+              let threads;
+              const useFastMsIndex = probe.hasUpdatedAtMs && !db.prepare('SELECT 1 FROM threads WHERE updated_at_ms IS NULL LIMIT 1').get();
+              if (useFastMsIndex && includedIds.length === 0) {
+                threads = db.prepare(`SELECT ${selectExpr} FROM threads ORDER BY updated_at_ms DESC LIMIT ?`).all(limit);
+              } else if (useFastMsIndex) {
+                threads = db.prepare(`
+                  SELECT ${selectExpr} FROM threads
+                  WHERE id IN (
+                    SELECT id FROM (SELECT id FROM threads ORDER BY updated_at_ms DESC LIMIT ?)
+                    UNION
+                    SELECT value FROM json_each(?)
+                  )
+                  ORDER BY updated_at_ms DESC
+                `).all(limit, JSON.stringify(includedIds));
+              } else {
+                threads = db.prepare(`
+                  SELECT ${selectExpr} FROM threads
+                  WHERE id IN (SELECT id FROM threads ORDER BY ${orderExpr} DESC LIMIT ?)
+                     OR id IN (SELECT value FROM json_each(?))
+                  ORDER BY ${orderExpr} DESC
+                `).all(limit, JSON.stringify(includedIds));
+              }
+              const totalRow = db.prepare('SELECT COUNT(*) AS c FROM threads').get();
+              let spawnEdges = [];
+              if (tables.has('thread_spawn_edges') && threads.length) {
+                const ids = threads.map(t => t.id);
+                const ph = ids.map(() => '?').join(',');
+                spawnEdges = db.prepare(`
+                  SELECT parent_thread_id, child_thread_id, status
+                  FROM thread_spawn_edges
+                  WHERE parent_thread_id IN (${ph}) OR child_thread_id IN (${ph})
+                `).all(...ids, ...ids);
+              }
+              return { projects, roots, threads, totalThreads: totalRow?.c || threads.length, spawnEdges };
+            },
+            { projects: [], roots: [], threads: [], totalThreads: 0, spawnEdges: [] }
+          );
+      if (!stateQuery.ok) dbErrors.push(msg("Query failed in state_5.sqlite: {0}", stateQuery.error));
+      stateData = stateQuery.value;
+      if (stateQuery.ok) this._stateDataCache = { key: stateCacheKey, value: stateData };
+    }
 
     const projectsById = new Map(stateData.projects.map((p) => [p.id, p.name]));
     const projectRoots = stateData.roots
@@ -1162,33 +1515,53 @@ export class CodexStore {
     }
 
     const threadIds = stateData.threads.map((t) => t.id);
+    const threadIdsKey = threadIds.join(',');
 
-    // 2. Read goals_1.sqlite filtered by loaded threadIds (no full-table scan)
-    const goalsMap = threadIds.length ? withReadOnlyDb(
-      this.goalsDbPath,
-      (db) => {
-        const ph = threadIds.map(() => '?').join(',');
-        const rows = db.prepare(`SELECT * FROM thread_goals WHERE thread_id IN (${ph})`).all(...threadIds);
-        return new Map(rows.map((r) => [r.thread_id, r]));
-      },
-      new Map(), dbErrors
-    ) : new Map();
+    // 2. Read goals_1.sqlite filtered by loaded threadIds (cached per DB stamp)
+    const goalsKey = `${dbFileStamp(this.goalsDbPath)}|${threadIdsKey}`;
+    let goalsMap;
+    if (!threadIds.length) {
+      goalsMap = new Map();
+    } else if (this._goalsCache && this._goalsCache.key === goalsKey) {
+      goalsMap = this._goalsCache.value;
+    } else {
+      const errLenBefore = dbErrors.length;
+      goalsMap = this._withDb(
+        this.goalsDbPath,
+        (db) => {
+          const ph = threadIds.map(() => '?').join(',');
+          const rows = db.prepare(`SELECT * FROM thread_goals WHERE thread_id IN (${ph})`).all(...threadIds);
+          return new Map(rows.map((r) => [r.thread_id, r]));
+        },
+        new Map(), dbErrors
+      );
+      if (dbErrors.length === errLenBefore) this._goalsCache = { key: goalsKey, value: goalsMap };
+    }
 
-    // 3. Read queue_1.sqlite filtered by loaded threadIds
-    const queueCountMap = threadIds.length ? withReadOnlyDb(
-      this.queueDbPath,
-      (db) => {
-        const ph = threadIds.map(() => '?').join(',');
-        const rows = db.prepare(
-          `SELECT thread_id, COUNT(*) AS cnt FROM queued_items WHERE thread_id IN (${ph}) GROUP BY thread_id`
-        ).all(...threadIds);
-        return new Map(rows.map((r) => [r.thread_id, r.cnt]));
-      },
-      new Map(), dbErrors
-    ) : new Map();
+    // 3. Read queue_1.sqlite filtered by loaded threadIds (cached per DB stamp)
+    const queueKey = `${dbFileStamp(this.queueDbPath)}|${threadIdsKey}`;
+    let queueCountMap;
+    if (!threadIds.length) {
+      queueCountMap = new Map();
+    } else if (this._queueCache && this._queueCache.key === queueKey) {
+      queueCountMap = this._queueCache.value;
+    } else {
+      const errLenBefore = dbErrors.length;
+      queueCountMap = this._withDb(
+        this.queueDbPath,
+        (db) => {
+          const ph = threadIds.map(() => '?').join(',');
+          const rows = db.prepare(
+            `SELECT thread_id, COUNT(*) AS cnt FROM queued_items WHERE thread_id IN (${ph}) GROUP BY thread_id`
+          ).all(...threadIds);
+          return new Map(rows.map((r) => [r.thread_id, r.cnt]));
+        },
+        new Map(), dbErrors
+      );
+      if (dbErrors.length === errLenBefore) this._queueCache = { key: queueKey, value: queueCountMap };
+    }
 
-    // 4. Read latest turn + latest agent reply in thread_history_1.sqlite for loaded threads
-    const nowMs = Date.now();
+    // 4. Read latest turn + latest agent reply in thread_history_1.sqlite incrementally
     const { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap } = this._fetchThreadActivityBatch(threadIds, dbErrors);
     const activeWriterLocks = readActiveWriterLockIds(this.codexHome, nowMs);
 
@@ -1213,26 +1586,34 @@ export class CodexStore {
 
     // 6. Assemble Codex task cards
     const threadIdSet = new Set(stateData.threads.map(t => t.id));
-    const unlinkedDispatchTasks = dispatchTasksList.filter(t => !t.session_id || !threadIdSet.has(t.session_id));
+    const preparedUnlinked = prepareUnlinkedDispatchTasks(
+      dispatchTasksList.filter(t => !t.session_id || !threadIdSet.has(t.session_id))
+    );
     const linkedDispatchTaskIds = new Set();
     const threadByDispatchTaskId = new Map();
+    const inProgressRollouts = [];
+    let minStaleAtMs = 0;
+    const staleThreshold = staleInProgressThresholdMs();
 
     const tasks = stateData.threads.map((row) => {
       let dispatchTask = dispatchBySession.get(row.id) || null;
-      if (!dispatchTask && unlinkedDispatchTasks.length) {
-        dispatchTask = matchUnlinkedDispatchTask(
-          row,
-          unlinkedDispatchTasks.filter(t => !linkedDispatchTaskIds.has(t.task_id))
-        );
+      if (!dispatchTask && preparedUnlinked.length) {
+        dispatchTask = matchUnlinkedDispatchTask(row, preparedUnlinked, linkedDispatchTaskIds);
       }
       if (dispatchTask) linkedDispatchTaskIds.add(dispatchTask.task_id);
+      const latestTurn = latestTurnMap.get(row.id) || null;
+      const latestItemAtMs = latestItemMsMap.get(row.id) || 0;
+      if (latestTurn?.status === 'inProgress') {
+        const cleanRollout = stripExtendedPathPrefix(row.rollout_path);
+        if (cleanRollout) inProgressRollouts.push([cleanRollout, fileStamp(cleanRollout)]);
+      }
       const card = this._buildTaskCard(row, {
         pref: prefsMap.get(row.id) || null,
         goal: goalsMap.get(row.id) || null,
         dispatchTask,
-        latestTurn: latestTurnMap.get(row.id) || null,
+        latestTurn,
         latestReplyMeta: latestReplyMetaMap.get(row.id) || null,
-        latestItemAtMs: latestItemMsMap.get(row.id) || 0,
+        latestItemAtMs,
         durationMs: durationMap.get(row.id) || 0,
         latestReplyText: latestReplyMap.get(row.id) || '',
         spawnEdge: spawnByChild.get(row.id) || null,
@@ -1244,16 +1625,52 @@ export class CodexStore {
         threadOps: opsByThread.get(row.id) || [],
         hasLiveWriterLock: activeWriterLocks.has(row.id),
         nowMs,
+        snapshotMode: true,
       });
+      if (latestTurn?.status === 'inProgress' && card.latestTurnStatus === 'inProgress') {
+        const lastActivityMs = Math.max(
+          Number(row?.updated_at_ms || 0),
+          Number(row?.updated_at ? row.updated_at * 1000 : 0),
+          Number(latestTurn?.started_at ? latestTurn.started_at * 1000 : 0),
+          Number(latestItemAtMs || 0),
+        );
+        if (lastActivityMs > 0) {
+          const staleAt = lastActivityMs + staleThreshold;
+          if (!minStaleAtMs || staleAt < minStaleAtMs) minStaleAtMs = staleAt;
+        }
+      }
       if (dispatchTask) threadByDispatchTaskId.set(dispatchTask.task_id, card);
       return card;
     });
 
     const byId = new Map(tasks.map(task => [task.id, task]));
     const results = new Map();
+    const runDirChecks = [];
+    const dispatchPids = [];
+    const worktreeChecks = [];
+    const seenWorktrees = new Set();
     for (const record of dispatchTasksList) {
       const result = readDispatchRunResult(record.run_dir);
       results.set(record.task_id, result);
+      if (record.run_dir) {
+        const cachedRes = DISPATCH_RUN_RESULT_CACHE.get(record.run_dir);
+        runDirChecks.push([
+          record.run_dir,
+          cachedRes ? cachedRes.dirStamp : fileStamp(record.run_dir),
+          cachedRes?.resultPath || null,
+          cachedRes ? cachedRes.resultStamp : '0',
+        ]);
+      }
+      if (record.status === 'running' && record.pid != null) {
+        dispatchPids.push([record.pid, isPidAlive(record.pid)]);
+      }
+      if (record.worktree_path) {
+        const cleanWt = stripExtendedPathPrefix(record.worktree_path);
+        if (cleanWt && !seenWorktrees.has(cleanWt)) {
+          seenWorktrees.add(cleanWt);
+          worktreeChecks.push([cleanWt, fs.existsSync(cleanWt)]);
+        }
+      }
       const id = record.session_id || record.task_id;
       if (byId.has(id) || linkedDispatchTaskIds.has(record.task_id)) continue;
       const card = this._buildSyntheticDispatchCard(record, {
@@ -1359,7 +1776,8 @@ export class CodexStore {
     const projects = [...new Set(tasks.map((t) => t.projectName).filter(Boolean))].sort();
     const worktrees = [...new Set(tasks.map((t) => t.worktreeLabel).filter(Boolean))].sort();
 
-    return {
+    const version = ++this._snapshotVersion;
+    const snapshot = {
       connected: health.stateDbExists && !dbError && !schemaWarning,
       schemaWarning,
       dbError,
@@ -1372,7 +1790,22 @@ export class CodexStore {
       bindings,
       recentOps: recentOps.slice(0, 25),
       fetchedAt: Date.now(),
+      version,
     };
+
+    this._snapshotCache = {
+      baseKey,
+      version,
+      snapshot,
+      minStaleAtMs,
+      inProgressRollouts,
+      dispatchPids,
+      worktreeChecks,
+      runDirChecks,
+      hasWriterLockFiles: activeWriterLocks.size > 0,
+      activeLockIds: activeWriterLocks,
+    };
+    return snapshot;
   }
 
   _fetchThreadActivityBatch(threadIds, dbErrors) {
@@ -1383,7 +1816,36 @@ export class CodexStore {
     const latestReplyMetaMap = new Map();
     if (!threadIds.length) return { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap };
 
-    withReadOnlyDb(
+    const historyStamp = dbFileStamp(this.historyDbPath);
+    if (historyStamp === '0|0') {
+      this._threadActivityCache.clear();
+      this._historyActivityMeta = { dbStamp: '0|0', dataVersion: -1, hasProjectionState: null };
+      return { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap };
+    }
+
+    // Fast path: if the history DB + WAL files are unchanged and all requested threads are cached, skip SQL entirely.
+    if (this._historyActivityMeta.dbStamp === historyStamp && this._threadActivityCache.size > 0) {
+      let allCached = true;
+      for (const id of threadIds) {
+        if (!this._threadActivityCache.has(id)) {
+          allCached = false;
+          break;
+        }
+      }
+      if (allCached) {
+        for (const id of threadIds) {
+          const c = this._threadActivityCache.get(id);
+          if (c.latestTurn) latestTurnMap.set(id, c.latestTurn);
+          if (c.latestItemAtMs) latestItemMsMap.set(id, c.latestItemAtMs);
+          if (c.durationMs) durationMap.set(id, c.durationMs);
+          if (c.latestReply) latestReplyMap.set(id, c.latestReply);
+          if (c.latestReplyMeta) latestReplyMetaMap.set(id, c.latestReplyMeta);
+        }
+        return { latestTurnMap, latestItemMsMap, durationMap, latestReplyMap, latestReplyMetaMap };
+      }
+    }
+
+    this._withDb(
       this.historyDbPath,
       (db) => {
         const placeholders = threadIds.map(() => '?').join(',');
@@ -1419,28 +1881,83 @@ export class CodexStore {
           }
         }
 
-        const replyRows = db.prepare(`
-          SELECT ti.thread_id, ti.turn_id, ti.item_json
-          FROM thread_items ti
-          INNER JOIN (
-            SELECT thread_id, MAX(rollout_ordinal) AS max_ord
-            FROM thread_items
-            WHERE thread_id IN (${placeholders}) AND item_type = 'agentMessage'
-            GROUP BY thread_id
-          ) latest
-            ON ti.thread_id = latest.thread_id AND ti.rollout_ordinal = latest.max_ord
-          WHERE ti.item_type = 'agentMessage'
-        `).all(...threadIds);
-
-        for (const r of replyRows) {
-          const text = extractTextFromItem('agentMessage', r.item_json);
-          if (text) latestReplyMap.set(r.thread_id, text);
-          const parsed = parseItemJson(r.item_json);
-          latestReplyMetaMap.set(r.thread_id, {
-            turnId: r.turn_id || null,
-            isFinal: parsed?.phase !== 'commentary',
-          });
+        // Determine per-thread item version keys cheaply so only dirty/uncached threads scan thread_items.
+        const historyDbChanged = this._historyActivityMeta.dbStamp !== historyStamp;
+        if (historyDbChanged || this._historyActivityMeta.hasProjectionState === null) {
+          const tables = tableNames(db);
+          this._historyActivityMeta.hasProjectionState = tables.has('thread_history_projection_state');
         }
+        const versionByThread = new Map();
+        if (this._historyActivityMeta.hasProjectionState) {
+          const projRows = db.prepare(`
+            SELECT thread_id, next_rollout_byte_offset, next_rollout_ordinal
+            FROM thread_history_projection_state
+            WHERE thread_id IN (${placeholders})
+          `).all(...threadIds);
+          for (const p of projRows) {
+            versionByThread.set(p.thread_id, `p:${p.next_rollout_ordinal}:${p.next_rollout_byte_offset}`);
+          }
+        }
+        const missingProjIds = threadIds.filter(id => !versionByThread.has(id));
+        if (missingProjIds.length) {
+          const mPh = missingProjIds.map(() => '?').join(',');
+          const ordRows = db.prepare(`
+            SELECT thread_id, MAX(rollout_ordinal) AS max_ord, COUNT(*) AS cnt
+            FROM thread_items
+            WHERE thread_id IN (${mPh})
+            GROUP BY thread_id
+          `).all(...missingProjIds);
+          for (const o of ordRows) {
+            versionByThread.set(o.thread_id, `o:${o.max_ord}:${o.cnt}`);
+          }
+        }
+
+        const dirtyReplyIds = [];
+        for (const id of threadIds) {
+          const itemVer = versionByThread.get(id) || 'empty';
+          const cached = this._threadActivityCache.get(id);
+          if (cached && cached.itemVer === itemVer) {
+            if (cached.latestReply) latestReplyMap.set(id, cached.latestReply);
+            if (cached.latestReplyMeta) latestReplyMetaMap.set(id, cached.latestReplyMeta);
+          } else {
+            dirtyReplyIds.push(id);
+          }
+        }
+
+        if (dirtyReplyIds.length) {
+          const latestAgentStmt = db.prepare(`
+            SELECT turn_id, item_json
+            FROM thread_items
+            WHERE thread_id = ? AND item_type = 'agentMessage'
+            ORDER BY rollout_ordinal DESC
+            LIMIT 1
+          `);
+          for (const id of dirtyReplyIds) {
+            const r = latestAgentStmt.get(id);
+            if (r) {
+              const parsed = parseItemJson(r.item_json);
+              const text = extractTextFromItem('agentMessage', parsed);
+              if (text) latestReplyMap.set(id, text);
+              latestReplyMetaMap.set(id, {
+                turnId: r.turn_id || null,
+                isFinal: parsed?.phase !== 'commentary',
+              });
+            }
+          }
+        }
+
+        for (const id of threadIds) {
+          const itemVer = versionByThread.get(id) || 'empty';
+          setLru(this._threadActivityCache, id, {
+            itemVer,
+            latestTurn: latestTurnMap.get(id) || null,
+            latestItemAtMs: latestItemMsMap.get(id) || 0,
+            durationMs: durationMap.get(id) || 0,
+            latestReply: latestReplyMap.get(id) || '',
+            latestReplyMeta: latestReplyMetaMap.get(id) || null,
+          }, 600);
+        }
+        this._historyActivityMeta.dbStamp = historyStamp;
       },
       null, dbErrors
     );
@@ -1454,7 +1971,7 @@ export class CodexStore {
    */
   resolveThread(threadIdOrPrefix) {
     const dispatchTasksList = this._loadDispatchTasks();
-    const stateMatch = withReadOnlyDb(
+    const stateMatch = this._withDb(
       this.stateDbPath,
       (db) => {
         const tables = tableNames(db);
@@ -1497,12 +2014,12 @@ export class CodexStore {
         dispatchTasksList.find(t => t.session_id === row.id || t.task_id === row.id) ||
         matchUnlinkedDispatchTask(row, dispatchTasksList.filter(t => !t.session_id)) ||
         null;
-      const goal = withReadOnlyDb(
+      const goal = this._withDb(
         this.goalsDbPath,
         db => db.prepare('SELECT * FROM thread_goals WHERE thread_id = ? LIMIT 1').get(row.id) || null,
         null
       );
-      const queuedCount = withReadOnlyDb(
+      const queuedCount = this._withDb(
         this.queueDbPath,
         db => db.prepare('SELECT COUNT(*) AS cnt FROM queued_items WHERE thread_id = ?').get(row.id)?.cnt || 0,
         0
@@ -1549,7 +2066,7 @@ export class CodexStore {
         if (redirected.task) return redirected;
       }
       if (!record.session_id && (record.worktree_path || record.workdir)) {
-        const liveMatchId = withReadOnlyDb(
+        const liveMatchId = this._withDb(
           this.stateDbPath,
           (db) => {
             const tables = tableNames(db);
@@ -1584,8 +2101,8 @@ export class CodexStore {
     return { ambiguous: false, task: null, dispatchRecord: null };
   }
 
-  getThreadDetail(threadId) {
-    const resolved = this.resolveThread(threadId);
+  getThreadDetail(threadId, { resolved: preResolved = null } = {}) {
+    const resolved = preResolved || this.resolveThread(threadId);
     const task = resolved.task;
     if (!task) return { task: null, turns: [], messages: [], latestError: null, queuedItems: [], childThreads: [], ops: [], bindings: [] };
     threadId = task.id;
@@ -1593,7 +2110,7 @@ export class CodexStore {
     if (task.source === 'dispatch') {
       const record = resolved.dispatchRecord;
       const messages = dispatchMessages(record, task);
-      const subAgentItems = task.sessionId ? withReadOnlyDb(this.historyDbPath, db => readSubAgentItems(db, threadId), []) : [];
+      const subAgentItems = task.sessionId ? this._withDb(this.historyDbPath, db => readSubAgentItems(db, threadId), []) : [];
       const failedOrLimited = task.status.code === 'failed' || task.status.code === 'limited';
       const errMsg = failedOrLimited ? (record?.error || task.summary || '') : '';
       const latestError = errMsg
@@ -1612,7 +2129,18 @@ export class CodexStore {
       };
     }
 
-    const history = withReadOnlyDb(
+    const detailStamp = `${threadId}|${currentLocale()}|${dbFileStamp(this.historyDbPath)}|${dbFileStamp(this.queueDbPath)}|${dbFileStamp(this.stateDbPath)}|${task.status?.code || ''}|${task.updatedAtMs || 0}|${task.latestTurnStatus || ''}|${resolved.ops?.length || 0}`;
+    const cachedDetail = this._detailCache.get(threadId);
+    if (cachedDetail && cachedDetail.stamp === detailStamp && task.status?.code !== 'running') {
+      return {
+        ...cachedDetail.value,
+        task,
+        ops: resolved.ops,
+        bindings: resolved.bindings,
+      };
+    }
+
+    const history = this._withDb(
       this.historyDbPath,
       (db) => {
         const turns = db.prepare(`
@@ -1661,7 +2189,7 @@ export class CodexStore {
       { turns: [], messages: [], progressItems: [], subAgentItems: [] }
     );
 
-    const queuedItems = withReadOnlyDb(
+    const queuedItems = this._withDb(
       this.queueDbPath,
       (db) => db.prepare(`
         SELECT id, payload_json, queue_order, created_at_ms
@@ -1706,7 +2234,7 @@ export class CodexStore {
     const childNowMs = Date.now();
     const childActivity = childIds.length ? this._fetchThreadActivityBatch(childIds) : null;
     const childWriterLocks = childIds.length ? readActiveWriterLockIds(this.codexHome, childNowMs) : new Set();
-    const childThreads = childIds.length ? withReadOnlyDb(
+    const childThreads = childIds.length ? this._withDb(
       this.stateDbPath,
       (db) => {
         const ph = childIds.map(() => '?').join(',');
@@ -1754,7 +2282,7 @@ export class CodexStore {
       []
     ) : [];
 
-    return {
+    const detail = {
       task,
       turns: history.turns,
       messages: history.messages.map(m => m.text.length > 4000 ? { ...m, text: m.text.slice(0, 4000) + msg("\n…(truncated)") } : m),
@@ -1771,5 +2299,9 @@ export class CodexStore {
       ops: resolved.ops,
       bindings: resolved.bindings,
     };
+    if (task.status?.code !== 'running') {
+      setLru(this._detailCache, threadId, { stamp: detailStamp, value: detail }, 32);
+    }
+    return detail;
   }
 }

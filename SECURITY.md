@@ -24,6 +24,6 @@ We aim to acknowledge reports within 72 hours and coordinate a fix before public
 ## Security Model & Boundaries
 
 - **Read-Only Access to Codex SQLite DBs**: `codex-console` opens `~/.codex/*.sqlite` strictly read-only (`{ readOnly: true }`) and writes its own metadata exclusively to `${PLUGIN_DATA}/console.sqlite`.
-- **Sandboxed Execution**: `multi-agent-dispatch` defaults to offline `workspace-write` inside isolated Git worktrees (`agy-worker/*`) and never drops to `danger-full-access`. Outbound network access (`--network`) is opt-in only.
+- **Sandboxed Execution & Stripped Secrets**: `multi-agent-dispatch` executes inside isolated Git worktrees (`agy-worker/*`), strips host credentials via `build_exec_env()` allowlists, never drops to `danger-full-access`, supports `--no-network` lockdown (enforced on `read-only` and `cu-recover`), and enforces explicit human confirmation (`force_ask`) before `git push`.
 - **No Secrets in Repository**: CI runs `scripts/privacy-check.sh` on every push and pull request to block hardcoded personal paths and common API keys/tokens (`sk-`, `ghp_`, `AIza`, `AKIA`, PEM private keys).
 - **Zero External UI Assets**: The bundled side-pane UI (`plugins/codex-console/dist/app.html`) contains no external CDN scripts, stylesheets, or tracking beacons.

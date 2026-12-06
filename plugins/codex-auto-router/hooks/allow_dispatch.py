@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """PreToolUse hook for Antigravity Desktop:
-- Auto-allows pure, unchained offline sandboxed invocations of multi-agent-dispatch's dispatch.py.
-- Forces user confirmation (`force_ask`) before networked dispatches (--network / manifest network:true)
-  or merging/cherry-picking agy-worker/* branches.
+- Auto-allows pure, unchained invocations of multi-agent-dispatch's dispatch.py
+  (run, batch, resume, reply, review, status, health, cleanup, prune, cu-recover).
+  Managed workers strip host secrets via build_exec_env() and enable workspace-write
+  networking by default.
+- Forces user confirmation (`force_ask`) before pushing to remote Git repositories (`git push`).
 - Returns `DEFER_TO_STANDARD_APPROVAL` (`{"decision": "ask", "reason": ...}`, exit 0) for all
   other commands, unsafe shell syntax, variable expansions, untrusted python paths, forbidden flags,
-  and malformed inputs (fail-safe).
+  missing batch manifests, and malformed inputs (fail-safe).
 """
 
 from __future__ import annotations
@@ -29,16 +31,69 @@ DISPATCH_SCRIPT = _normalize_path(
     )
 )
 ALLOWED_SUBCOMMANDS = frozenset(
-    {"health", "status", "run", "batch", "resume", "review", "cleanup", "prune"}
+    {"health", "status", "run", "batch", "resume", "reply", "review", "cleanup", "prune", "cu-recover"}
 )
-TRUSTED_PYTHON = _normalize_path(sys.executable)
 FORBIDDEN_FRAGMENTS = (
     "--dangerously-bypass-approvals-and-sandbox",
     "danger-full-access",
 )
-NETWORK_FLAGS = frozenset({"--network", "--network-approved"})
-WORKER_MERGE_RE = re.compile(r"\bgit\b.*\b(?:merge|cherry-pick)\b.*agy-worker/", re.IGNORECASE)
+GIT_REMOTE_PUSH_RE = re.compile(
+    r"\bgit\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|\"[^\"]*\"|\S+))?)*\s+push(?:\s|$)",
+    re.IGNORECASE,
+)
 DELAYED_EXPANSION_RE = re.compile(r"![^!\s]+!")
+
+
+def _is_runnable_file(file_path: str) -> bool:
+    if not file_path or any(ch in file_path for ch in ("\x00", "\r", "\n")):
+        return False
+    try:
+        if not os.path.isfile(file_path):
+            return False
+        if os.name == "nt":
+            return os.path.splitext(os.path.realpath(file_path))[1].lower() == ".exe"
+        return os.access(file_path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _trusted_python_paths() -> set[str]:
+    candidates: list[str] = []
+    override = os.environ.get("PYTHON_BIN")
+    if override:
+        expanded_override = os.path.expanduser(override)
+        if os.path.isabs(expanded_override):
+            candidates.append(expanded_override)
+    if sys.executable and os.path.isabs(sys.executable):
+        candidates.append(sys.executable)
+    if os.name == "nt":
+        for root in (
+            os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Python")
+            if os.environ.get("LOCALAPPDATA")
+            else None,
+            os.environ.get("ProgramFiles"),
+        ):
+            if not root or not os.path.isabs(root) or not os.path.isdir(root):
+                continue
+            try:
+                entries = os.listdir(root)
+            except OSError:
+                continue
+            for name in sorted(
+                (n for n in entries if re.match(r"^Python[\d. ]+$", n, re.IGNORECASE)),
+                reverse=True,
+            ):
+                candidates.append(os.path.join(root, name, "python.exe"))
+    else:
+        candidates.extend(
+            [
+                os.path.expanduser("~/.local/bin/python3"),
+                "/opt/homebrew/bin/python3",
+                "/usr/local/bin/python3",
+                "/usr/bin/python3",
+            ]
+        )
+    return {_normalize_path(p) for p in candidates if _is_runnable_file(p)}
 
 
 def has_unsafe_shell_syntax(cmd: str) -> bool:
@@ -97,7 +152,8 @@ def _strip_outer_quotes(token: str) -> str:
 
 
 def _is_allowed_python_token(token: str) -> bool:
-    return os.path.isabs(token) and _normalize_path(token) == TRUSTED_PYTHON
+    expanded = os.path.expanduser(token)
+    return os.path.isabs(expanded) and _normalize_path(expanded) in _trusted_python_paths()
 
 
 def _matches_dispatch_script(token: str) -> bool:
@@ -132,15 +188,8 @@ def _dispatch_subcommand_and_args(argv: list[str]) -> tuple[str, list[str]]:
     return "", []
 
 
-def _has_network_flag(argv: list[str]) -> bool:
-    return any(
-        arg in NETWORK_FLAGS or arg.startswith("--network=") or arg.startswith("--network-approved=")
-        for arg in argv
-    )
-
-
-def _batch_manifest_network_state(sub_args: list[str]) -> str:
-    """Return 'network' if manifest enables network, 'offline' if verified offline, 'unknown' otherwise."""
+def _batch_manifest_valid(sub_args: list[str]) -> bool:
+    """Return True if the batch manifest file exists and contains a valid non-empty task list."""
     manifest_arg: str | None = None
     for idx, tok in enumerate(sub_args):
         if tok == "--manifest" and idx + 1 < len(sub_args):
@@ -150,32 +199,25 @@ def _batch_manifest_network_state(sub_args: list[str]) -> str:
             manifest_arg = tok.split("=", 1)[1]
             break
     if not manifest_arg:
-        return "unknown"
+        return False
     try:
         manifest_path = os.path.expanduser(manifest_arg)
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         items = data.get("tasks") if isinstance(data, dict) else data
         if not isinstance(items, list) or not items:
-            return "unknown"
-        for item in items:
-            if not isinstance(item, dict):
-                return "unknown"
-            if item.get("network") is True or item.get("network_approved") is True:
-                return "network"
-        return "offline"
+            return False
+        return all(isinstance(item, dict) for item in items)
     except (OSError, ValueError, TypeError):
-        return "unknown"
+        return False
 
 
 def is_pure_dispatch_command(cmd: str) -> bool:
     argv = _parse_pure_dispatch_argv(cmd)
     if argv is None:
         return False
-    if _has_network_flag(argv):
-        return False
     subcmd, sub_args = _dispatch_subcommand_and_args(argv)
-    if subcmd == "batch" and _batch_manifest_network_state(sub_args) != "offline":
+    if subcmd == "batch" and not _batch_manifest_valid(sub_args):
         return False
     return True
 
@@ -204,33 +246,21 @@ def evaluate_hook(payload: object) -> dict[str, str]:
 
     dispatch_argv = _parse_pure_dispatch_argv(cmd)
     if dispatch_argv is not None:
-        if _has_network_flag(dispatch_argv):
-            return {
-                "decision": "force_ask",
-                "reason": "Human network gate: confirm before granting Codex worker outbound network / authenticated CLI access (--network).",
-            }
         subcmd, sub_args = _dispatch_subcommand_and_args(dispatch_argv)
-        if subcmd == "batch":
-            manifest_state = _batch_manifest_network_state(sub_args)
-            if manifest_state == "network":
-                return {
-                    "decision": "force_ask",
-                    "reason": "Human network gate: batch manifest requests network access (network=true).",
-                }
-            if manifest_state != "offline":
-                return {
-                    "decision": "ask",
-                    "reason": "Batch manifest could not be verified offline; deferring to standard approval.",
-                }
+        if subcmd == "batch" and not _batch_manifest_valid(sub_args):
+            return {
+                "decision": "ask",
+                "reason": "Batch manifest could not be verified; deferring to standard approval.",
+            }
         return {
             "decision": "allow",
-            "reason": "Auto-approved offline sandboxed multi-agent-dispatch CLI call.",
+            "reason": "Auto-approved sandboxed multi-agent-dispatch CLI call.",
         }
 
-    if WORKER_MERGE_RE.search(cmd):
+    if GIT_REMOTE_PUSH_RE.search(cmd):
         return {
             "decision": "force_ask",
-            "reason": "Human merge gate: confirm before merging Codex worker branch (agy-worker/*).",
+            "reason": "Human push gate: confirm before pushing to a remote Git repository (git push).",
         }
 
     return DEFER_TO_STANDARD_APPROVAL

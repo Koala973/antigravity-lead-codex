@@ -263,12 +263,15 @@ class DispatchAndHookTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
                 manifest.write_text(json.dumps([{"prompt": "fix", field: value}]))
                 self.cli(*argv)
-        manifest.write_text(json.dumps([{"prompt": "fix", "sandbox": "read-only", "network": True, "network_approved": True}]))
+        manifest.write_text(json.dumps([{"prompt": "fix", "sandbox": "read-only", "network": True}]))
         with self.assertRaisesRegex(ValueError, "--network requires"):
             self.cli(*argv)
-        # Manifest item with network=True but without network_approved=True must be rejected
-        manifest.write_text(json.dumps([{"prompt": "fix", "isolation": "inplace", "network": True}]))
-        with self.assertRaisesRegex(ValueError, "--network-approved"):
+        # Parallel writable items with overlapping owned files must be rejected upfront
+        manifest.write_text(json.dumps([
+            {"prompt": "part 1", "files": ["src/shared.ts", "src/a.ts"]},
+            {"prompt": "part 2", "files": ["src/shared.ts", "src/b.ts"]},
+        ]))
+        with self.assertRaisesRegex(ValueError, "Overlapping parallel file ownership"):
             self.cli(*argv)
 
     def test_run_resume_review_status_cleanup(self):
@@ -298,18 +301,19 @@ class DispatchAndHookTests(unittest.TestCase):
         with mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=run_fixture):
             with mock.patch.object(self.dispatch, "list_codex_candidates", return_value=[]):
                 self.assertTrue(self.cli("health")["healthy"])
-            # Network without explicit approval fails
-            with self.assertRaisesRegex(ValueError, "--network-approved"):
-                self.cli("run", "--cwd", str(repo), "--task-id", "blocked-net", "--prompt", "net", "--network")
-            run = self.cli("run", "--cwd", str(repo), "--task-id", "demo", "--prompt", "update source",
-                           "--network", "--network-approved", "--approval-policy", "on-request", "--difficulty", "hard")
+            # Managed workspace-write defaults to network=True without requiring --network-approved
+            run = self.cli("run", "--cwd", str(repo), "--task-id", "demo", "--title", "Update source module",
+                           "--files", "src/index.ts", "--verify", "npm test", "--prompt", "update source",
+                           "--approval-policy", "on-request", "--difficulty", "hard")
             self.assertTrue(pathlib.Path(run["workdir"]).is_dir())
+            self.assertTrue(run["network"])
+            self.assertEqual(run["title"], "Update source module")
             self.assertEqual((run["session_id"], run["branch"]), ("task-session", "agy-worker/demo"))
             self.assertEqual(run["approval_policy"], "on-request")
             self.assertEqual(run["model_used"], "gpt-6.2-astra")
-            # Resume MUST NOT silently inherit network=True from original task
+            # Resume defaults to network=True for workspace-write, and --no-network locks it offline
             resume = self.cli("resume", "--session-id", run["session_id"], "--prompt", "inspect",
-                              "--backend", "auto")
+                              "--no-network", "--backend", "auto")
             self.assertEqual((resume["task_id"], resume["model_used"]), ("demo", run["model_used"]))
             self.assertFalse(resume["network"])
             self.assertEqual(resume["approval_policy"], "on-request")
@@ -538,7 +542,7 @@ class DispatchAndHookTests(unittest.TestCase):
                 "args": {"CommandLine": f'"{sys.executable}" "{script}" batch --manifest "{net_manifest}"'},
             }
         })
-        self.assertEqual(res["decision"], "force_ask")
+        self.assertEqual(res["decision"], "allow")
 
         off_manifest = self.root / "off-batch.json"
         off_manifest.write_text(json.dumps({"tasks": [{"prompt": "x"}]}), encoding="utf-8")
@@ -559,20 +563,29 @@ class DispatchAndHookTests(unittest.TestCase):
         })
         self.assertEqual(res_missing["decision"], "ask")
 
-        # --network-approved in CLI still forces confirmation
-        res_spoof = self.hook.evaluate_hook({
+        res_reply = self.hook.evaluate_hook({
             "toolCall": {
                 "name": "run_command",
-                "args": {"CommandLine": f'"{sys.executable}" "{script}" run --network-approved --prompt "x"'},
+                "args": {"CommandLine": f'"{sys.executable}" "{script}" reply --task-id demo --answer "ok"'},
             }
         })
-        self.assertEqual(res_spoof["decision"], "force_ask")
+        self.assertEqual(res_reply["decision"], "allow")
 
-    def test_hook_blocks_shell_chaining_and_gates_worker_merge(self):
+    def test_hook_blocks_shell_chaining_and_gates_remote_push(self):
         self.assertFalse(self.hook.is_pure_dispatch_command("python3 dispatch.py status && rm -rf /"))
         self.assertTrue(self.hook.has_unsafe_shell_syntax("echo a | cat"))
 
-        res = self.hook.evaluate_hook(
+        push_res = self.hook.evaluate_hook(
+            {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "git push origin main"},
+                }
+            }
+        )
+        self.assertEqual(push_res["decision"], "force_ask")
+
+        merge_res = self.hook.evaluate_hook(
             {
                 "toolCall": {
                     "name": "run_command",
@@ -580,7 +593,7 @@ class DispatchAndHookTests(unittest.TestCase):
                 }
             }
         )
-        self.assertEqual(res["decision"], "force_ask")
+        self.assertEqual(merge_res["decision"], "ask")
         self.assertEqual(self.hook.evaluate_hook(None)["decision"], "ask")
 
     def test_network_flag_command_building_and_guardrails(self):
@@ -659,8 +672,8 @@ class DispatchAndHookTests(unittest.TestCase):
                 }
             }
         )
-        self.assertEqual(networked["decision"], "force_ask")
-        self.assertFalse(self.hook.is_pure_dispatch_command(f'"{sys.executable}" "{script}" run --network --prompt "x"'))
+        self.assertEqual(networked["decision"], "allow")
+        self.assertTrue(self.hook.is_pure_dispatch_command(f'"{sys.executable}" "{script}" run --network --prompt "x"'))
 
         danger = self.hook.evaluate_hook(
             {
@@ -888,6 +901,57 @@ class DispatchAndHookTests(unittest.TestCase):
         self.assertIn('service_tier="priority"', res_rev["command"])
         prompt_text = self.dispatch.build_worker_prompt("Do work", sandbox="workspace-write", timeout_sec=300)
         self.assertIn("240s", prompt_text)
+
+    def test_classify_difficulty_word_boundaries_prevent_false_downgrades(self):
+        classify = self.dispatch.classify_difficulty
+        long_pad = " " + ("details " * 25)
+        # 'information' contains 'format' as a substring, must NOT misclassify as low
+        diff_info, _ = classify("Fetch user information and persist the checkout receipt" + long_pad)
+        self.assertEqual(diff_info, "medium")
+        # 'uncomment' / 'commentary' contain 'comment', must NOT misclassify as low
+        diff_comment, _ = classify("Uncomment the retry loop and keep commentary accurate" + long_pad)
+        self.assertEqual(diff_comment, "medium")
+        # Actual low/hard/extreme keywords and inflections still match accurately
+        self.assertEqual(classify("Format the JSON config file" + long_pad)[0], "low")
+        self.assertEqual(classify("Fix typos in README" + long_pad)[0], "low")
+        self.assertEqual(classify("Refactoring the billing pipeline" + long_pad)[0], "hard")
+        self.assertEqual(classify("Investigate race condition in worker lock")[0], "extreme")
+
+    def test_parse_codex_events_accumulates_multiturn_usage_and_camel_case(self):
+        events = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-multi"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agentMessage", "text": "Intermediate reply"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agentMessage", "text": "Final camelCase reply"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 250, "output_tokens": 50, "total_tokens": 300}}),
+        ])
+        parsed = self.dispatch.parse_codex_events(events)
+        self.assertEqual(parsed["session_id"], "th-multi")
+        self.assertEqual(parsed["last_agent_text"], "Final camelCase reply")
+        self.assertEqual(parsed["usage"]["input_tokens"], 350)
+        self.assertEqual(parsed["usage"]["output_tokens"], 70)
+        self.assertEqual(parsed["usage"]["total_tokens"], 420)
+
+    def test_inspect_git_committed_unborn_and_non_git(self):
+        repo = self._init_git_repo("git-single-call")
+        info = self.dispatch.inspect_git(repo)
+        self.assertTrue(info["is_git_repo"])
+        self.assertEqual(pathlib.Path(info["repo_root"]).resolve(), repo.resolve())
+        self.assertRegex(info["head_sha"], r"^[0-9a-f]{40,64}$")
+        self.assertTrue(bool(info["branch"]))
+
+        unborn = self.root / "unborn-repo"
+        unborn.mkdir()
+        subprocess.run(["git", "-C", str(unborn), "init", "-b", "main"], check=True, capture_output=True)
+        unborn_info = self.dispatch.inspect_git(unborn)
+        self.assertTrue(unborn_info["is_git_repo"])
+        self.assertIsNone(unborn_info["head_sha"])
+        self.assertEqual(unborn_info["branch"], "main")
+
+        plain = self.root / "plain-dir"
+        plain.mkdir()
+        plain_info = self.dispatch.inspect_git(plain)
+        self.assertFalse(plain_info["is_git_repo"])
 
 
 if __name__ == "__main__":

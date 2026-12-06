@@ -83,6 +83,68 @@ function runNpm(args, cwd) {
   if (res.status !== 0) throw new Error(`npm ${args.join(' ')} exited with code ${res.status}`);
 }
 
+function resolveRealNodeBin(nodeBin) {
+  try {
+    return fs.realpathSync(nodeBin);
+  } catch {
+    return nodeBin;
+  }
+}
+
+function buildAugmentedPath(nodeBin) {
+  const sep = path.delimiter;
+  const home = os.homedir();
+  const realNodeBin = resolveRealNodeBin(nodeBin);
+  const preferred = IS_WIN
+    ? [path.dirname(realNodeBin), path.dirname(nodeBin)]
+    : [
+        path.dirname(realNodeBin),
+        path.dirname(nodeBin),
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.npm-global', 'bin'),
+        path.join(home, '.volta', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin',
+      ];
+  const existing = (process.env.PATH || '').split(sep).filter(Boolean);
+  const seen = new Set();
+  const merged = [];
+  for (const dir of [...preferred, ...existing]) {
+    const key = IS_WIN ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(dir);
+  }
+  return merged.join(sep);
+}
+
+function pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin }) {
+  const realNode = resolveRealNodeBin(nodeBin);
+  const mcpPath = path.join(consoleDest, 'mcp_config.json');
+  if (fs.existsSync(mcpPath)) {
+    const mcpCfg = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+    const entry = mcpCfg?.mcpServers?.codex_console;
+    if (entry && typeof entry === 'object') {
+      entry.command = realNode;
+      entry.env = { ...(entry.env || {}), PATH: buildAugmentedPath(realNode) };
+      fs.writeFileSync(mcpPath, JSON.stringify(mcpCfg, null, 2) + '\n');
+    }
+  }
+  if (routerDest) {
+    const hooksPath = path.join(routerDest, 'hooks.json');
+    if (fs.existsSync(hooksPath)) {
+      const hooksCfg = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+      const hookList = hooksCfg?.['allow-multi-agent-dispatch']?.PreToolUse?.[0]?.hooks;
+      if (Array.isArray(hookList) && hookList[0]) {
+        hookList[0].command = `"${realNode}" "\${PLUGIN_ROOT}/hooks/run_hook.mjs"`;
+        fs.writeFileSync(hooksPath, JSON.stringify(hooksCfg, null, 2) + '\n');
+      }
+    }
+  }
+}
+
 function copyDirClean(src, dest, { excludeNames = new Set() } = {}) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
@@ -169,6 +231,7 @@ async function main() {
     runNpm(['ci', '--no-audit', '--no-fund'], consoleDest);
     runNpm(['run', 'build:ui'], consoleDest);
   }
+  pinInstalledPluginRuntime({ consoleDest, routerDest: null, nodeBin: process.execPath });
   ok('codex-console installed.');
 
   // 2. Install codex-auto-router & multi-agent-dispatch
@@ -183,6 +246,7 @@ async function main() {
         if (fs.existsSync(p)) { try { fs.chmodSync(p, 0o755); } catch { /* ignore */ } }
       }
     }
+    pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin: process.execPath });
     ok('codex-auto-router installed.');
 
     const skillDest = path.join(skillsDir, 'multi-agent-dispatch');

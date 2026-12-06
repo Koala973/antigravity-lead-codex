@@ -61,6 +61,7 @@ const zh = {
   'Stopping a port process requires explicit confirmation (confirmStop: true).': '关闭端口占用进程需要显式确认（confirmStop: true）。',
   'Process {0} does not belong to the registered workspace.': '进程 {0} 不属于当前登记的工作区，已拒绝关闭。',
   'Stopped port process {0}.': '已关闭端口占用进程 {0}。',
+  'Waiting for Brain': '待答复',
 };
 
 const requestLocale = new AsyncLocalStorage();

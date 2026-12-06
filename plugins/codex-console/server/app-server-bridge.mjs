@@ -7,6 +7,81 @@ import { consoleError } from '../shared/server-messages.mjs';
 const IS_WIN = process.platform === 'win32';
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const MAX_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_AGENT_MESSAGE_BYTES = 512 * 1024;
+const MAX_SESSION_EVENTS = 500;
+
+export const ASK_BRAIN_DYNAMIC_TOOL = {
+  type: 'function',
+  name: 'ask_brain',
+  description:
+    'Ask the orchestrating Antigravity Brain agent a question when task requirements, cross-module contracts, or architectural choices are ambiguous, or when you hit a blocker requiring orchestrator guidance. Pause and ask instead of guessing.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['question'],
+    properties: {
+      question: {
+        type: 'string',
+        description: 'Clear, specific question for the Antigravity Brain orchestrator.',
+      },
+      context: {
+        type: 'string',
+        description: 'Relevant file paths, error output, or code context.',
+      },
+      options: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional candidate choices if applicable.',
+      },
+    },
+  },
+};
+
+const REDLINE_COMMAND_PATTERNS = [
+  /\bgit\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|"[^"]*"|\S+))?)*\s+push(?:\s|$)/i,
+  /\bgh\s+(?:pr\s+create|pr\s+merge|release\s+create|repo\s+delete)\b/i,
+  /\b(?:npm|pnpm|yarn|cargo|poetry|twine)\s+(?:publish|upload)\b/i,
+  /(?:^|\s|;|&&|\|\|)sudo\s+/i,
+  /\b(?:launchctl|systemctl|shutdown|reboot)\b/i,
+  /\b(?:DROP\s+DATABASE|TRUNCATE\s+TABLE)\b/i,
+  /(?:~|\$HOME|\/Users\/[^/\s]+|\/home\/[^/\s]+)\/\.(?:ssh|aws|gnupg|gemini\/config)(?:\/|\b)/i,
+];
+
+function isPathInsideRoot(candidate, root) {
+  if (!candidate || !root) return true;
+  const resolveNorm = p => {
+    const abs = os.platform() === 'win32' ? p.replace(/\//g, '\\').toLowerCase() : p;
+    return abs.endsWith('/') || abs.endsWith('\\') ? abs.slice(0, -1) : abs;
+  };
+  const c = resolveNorm(String(candidate));
+  const r = resolveNorm(String(root));
+  const sep = os.platform() === 'win32' ? '\\' : '/';
+  return c === r || c.startsWith(r + sep);
+}
+
+export function isRedlineApproval(item, sessionCwd = null) {
+  if (!item || typeof item !== 'object') return true;
+  if (item.kind === 'askBrain' || item.kind === 'userInput') return true;
+  if (item.kind === 'command') {
+    const cmd = String(item.command || '');
+    if (REDLINE_COMMAND_PATTERNS.some(re => re.test(cmd))) return true;
+    return false;
+  }
+  if (item.kind === 'fileChange') {
+    if (item.grantRoot && sessionCwd && !isPathInsideRoot(item.grantRoot, sessionCwd)) {
+      return true;
+    }
+    return false;
+  }
+  if (item.kind === 'permissions') {
+    const writes = item.rawPermissions?.fileSystem?.write;
+    if (Array.isArray(writes) && sessionCwd && writes.some(p => !isPathInsideRoot(p, sessionCwd))) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
 
 function normalizeServiceTierForAppServer(raw, fastMode = false) {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -25,10 +100,10 @@ function normalizeApprovalForAppServer(raw) {
   return null;
 }
 
-function toSandboxPolicy(raw) {
+function toSandboxPolicy(raw, networkAccess = true) {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (value === 'read-only') return { type: 'readOnly', networkAccess: false };
-  if (value === 'workspace-write') return { type: 'workspaceWrite', networkAccess: false };
+  if (value === 'workspace-write') return { type: 'workspaceWrite', networkAccess: Boolean(networkAccess) };
   return null;
 }
 
@@ -67,15 +142,29 @@ function normalizeTokenUsage(tokenUsage) {
 }
 
 function sanitizeApprovalItem(rpcId, method, params = {}) {
+  const threadId = params.threadId || params.conversationId || null;
   const base = {
     requestId: String(rpcId),
     rpcId,
     method,
-    threadId: params.threadId || null,
+    threadId,
     turnId: params.turnId || null,
-    itemId: params.itemId || null,
+    itemId: params.itemId || params.callId || null,
     startedAtMs: Number(params.startedAtMs) || Date.now(),
   };
+  if (method === 'item/tool/call' && params.tool === 'ask_brain') {
+    const rawArgs = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+    return {
+      ...base,
+      kind: 'askBrain',
+      callId: params.callId ? String(params.callId) : null,
+      question: redactSensitiveText(String(rawArgs.question || '')),
+      context: rawArgs.context ? redactSensitiveText(String(rawArgs.context)) : '',
+      options: Array.isArray(rawArgs.options)
+        ? rawArgs.options.map(opt => redactSensitiveText(String(opt || ''))).filter(Boolean).slice(0, 8)
+        : [],
+    };
+  }
   if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
     return {
       ...base,
@@ -145,7 +234,21 @@ function serializeApprovalForClient(item) {
     ...(item.grantRoot !== undefined ? { grantRoot: item.grantRoot } : {}),
     ...(item.permissionsSummary !== undefined ? { permissionsSummary: item.permissionsSummary } : {}),
     ...(item.questions !== undefined ? { questions: item.questions, isBlocking: item.isBlocking } : {}),
+    ...(item.question !== undefined ? { question: item.question } : {}),
+    ...(item.context ? { context: item.context } : {}),
+    ...(item.options?.length ? { options: item.options } : {}),
   };
+}
+
+function buildAutoAcceptResult(approval) {
+  if (approval.kind === 'permissions') {
+    return {
+      permissions: approval.rawPermissions || {},
+      scope: 'turn',
+    };
+  }
+  const isLegacy = approval.method === 'execCommandApproval' || approval.method === 'applyPatchApproval';
+  return { decision: isLegacy ? 'approved' : 'accept' };
 }
 
 export class CodexAppServerBridge {
@@ -169,27 +272,93 @@ export class CodexAppServerBridge {
     this.pendingRpc = new Map();
     this.sessions = new Map();
     this._buffer = '';
+    this._revision = 0;
+  }
+
+  isConnected() {
+    return Boolean(this.initialized && this.child && this.child.exitCode === null);
+  }
+
+  getPid() {
+    return this.isConnected() ? (this.child.pid || null) : null;
+  }
+
+  getRevision() {
+    return this._revision;
+  }
+
+  async queryRateLimits(timeoutMs = 5500) {
+    if (!this.isConnected()) return null;
+    try {
+      return await this._sendRpc('account/rateLimits/read', {}, timeoutMs);
+    } catch {
+      return null;
+    }
   }
 
   _ensureSession(threadId, cwd = null) {
     let session = this.sessions.get(threadId);
     if (!session) {
+      const now = Date.now();
       session = {
         threadId,
         cwd: cwd || null,
         activeTurnId: null,
+        lastCompletedTurnId: null,
         turnStatus: 'idle',
+        turnError: null,
         plan: null,
         tokenUsage: null,
         pendingApprovals: [],
         lastDeltaText: '',
-        updatedAtMs: Date.now(),
+        currentMessageText: '',
+        lastAgentMessage: '',
+        autoApproveRoutine: false,
+        events: [],
+        nextSeq: 1,
+        waiters: new Set(),
+        lastActivityAtMs: now,
+        updatedAtMs: now,
       };
       this.sessions.set(threadId, session);
     } else if (cwd) {
       session.cwd = cwd;
     }
     return session;
+  }
+
+  _appendEvent(session, payload) {
+    const entry = {
+      seq: session.nextSeq++,
+      ts: new Date().toISOString(),
+      thread_id: session.threadId,
+      ...payload,
+    };
+    session.events.push(entry);
+    if (session.events.length > MAX_SESSION_EVENTS) {
+      session.events.splice(0, session.events.length - MAX_SESSION_EVENTS);
+    }
+  }
+
+  _notifyWaiters(session) {
+    if (!session?.waiters?.size) return;
+    const listeners = [...session.waiters];
+    session.waiters.clear();
+    for (const notify of listeners) {
+      try { notify(); } catch { /* ignore */ }
+    }
+  }
+
+  getThreadEvents(threadId, afterSeq = 0) {
+    const session = this.sessions.get(threadId);
+    if (!session) return { events: [], nextSeq: 1, pid: this.getPid() };
+    const minSeq = Number(afterSeq) || 0;
+    const events = session.events.filter(ev => ev.seq > minSeq);
+    return {
+      events,
+      nextSeq: session.nextSeq - 1,
+      pid: this.getPid(),
+    };
   }
 
   _writeJson(payload) {
@@ -225,11 +394,16 @@ export class CodexAppServerBridge {
       reject(err);
     }
     this.pendingRpc.clear();
+    const oldSessions = [...this.sessions.values()];
     this.child = null;
     this.readyPromise = null;
     this.initialized = false;
     this._buffer = '';
     this.sessions.clear();
+    this._revision += 1;
+    for (const session of oldSessions) {
+      this._notifyWaiters(session);
+    }
   }
 
   _handleIncomingMessage(message) {
@@ -252,15 +426,46 @@ export class CodexAppServerBridge {
       return;
     }
 
-    // 2. Server-initiated request (approvals / user input)
+    // 2. Server-initiated request (approvals / user input / ask_brain dynamic tool)
     if (message.id !== undefined && typeof message.method === 'string') {
       const approval = sanitizeApprovalItem(message.id, message.method, message.params || {});
       if (approval && approval.threadId) {
         const session = this._ensureSession(approval.threadId);
+        const now = Date.now();
+        session.lastActivityAtMs = now;
+        session.updatedAtMs = now;
+
+        if (session.autoApproveRoutine && !isRedlineApproval(approval, session.cwd)) {
+          try {
+            this._writeJson({
+              jsonrpc: '2.0',
+              id: approval.rpcId,
+              result: buildAutoAcceptResult(approval),
+            });
+            this._appendEvent(session, {
+              type: 'approval.auto_accepted',
+              kind: approval.kind,
+              command: approval.command || undefined,
+            });
+            this._revision += 1;
+            return;
+          } catch {
+            // Fall through to queued pending approval if write fails
+          }
+        }
+
         session.pendingApprovals = session.pendingApprovals.filter(item => item.requestId !== approval.requestId);
         session.pendingApprovals.push(approval);
         if (approval.turnId && !session.activeTurnId) session.activeTurnId = approval.turnId;
-        session.updatedAtMs = Date.now();
+        this._appendEvent(session, {
+          type: 'interaction.requested',
+          request_id: approval.requestId,
+          kind: approval.kind,
+          question: approval.question || approval.questions?.[0]?.question || undefined,
+          command: approval.command || undefined,
+        });
+        this._revision += 1;
+        this._notifyWaiters(session);
         return;
       }
       // Reject unsupported server requests immediately so app-server never stalls
@@ -277,24 +482,90 @@ export class CodexAppServerBridge {
     // 3. Server notification
     if (typeof message.method === 'string') {
       const params = message.params || {};
-      const threadId = params.threadId;
+      const threadId = params.threadId || params.thread?.id;
       if (!threadId) return;
       const session = this._ensureSession(threadId);
-      session.updatedAtMs = Date.now();
+      const now = Date.now();
+      session.lastActivityAtMs = now;
+      session.updatedAtMs = now;
+      this._revision += 1;
 
-      if (message.method === 'turn/started') {
+      if (message.method === 'thread/started') {
+        this._appendEvent(session, { type: 'thread.started', thread_id: threadId });
+      } else if (message.method === 'turn/started') {
         const turnId = params.turn?.id || params.turnId || null;
         if (turnId) session.activeTurnId = turnId;
         session.turnStatus = 'inProgress';
+        session.turnError = null;
         session.lastDeltaText = '';
+        session.currentMessageText = '';
+        session.lastAgentMessage = '';
+        this._appendEvent(session, { type: 'turn.started', turn_id: turnId });
+      } else if (message.method === 'item/completed') {
+        const item = params.item;
+        if (item && typeof item === 'object') {
+          if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+            session.lastAgentMessage = item.text.slice(0, MAX_AGENT_MESSAGE_BYTES);
+            this._appendEvent(session, {
+              type: 'item.completed',
+              item: { id: item.id || null, type: 'agent_message', text: session.lastAgentMessage },
+            });
+          } else if (item.type === 'commandExecution') {
+            this._appendEvent(session, {
+              type: 'item.completed',
+              item: {
+                id: item.id || null,
+                type: 'command_execution',
+                command: item.command ? redactSensitiveText(String(item.command)) : '',
+                exit_code: item.exitCode ?? null,
+              },
+            });
+          } else if (item.type === 'fileChange') {
+            this._appendEvent(session, {
+              type: 'item.completed',
+              item: { id: item.id || null, type: 'file_change' },
+            });
+          }
+        }
       } else if (message.method === 'turn/completed') {
         const turnId = params.turn?.id || params.turnId || null;
+        if (turnId) session.lastCompletedTurnId = turnId;
         if (!turnId || !session.activeTurnId || session.activeTurnId === turnId) {
           session.activeTurnId = null;
         }
         session.turnStatus = params.turn?.status || 'completed';
+        if (params.turn?.error) {
+          const errObj = params.turn.error;
+          session.turnError = redactSensitiveText(
+            typeof errObj === 'string' ? errObj : (errObj.message || JSON.stringify(errObj))
+          );
+        }
+        if (!session.lastAgentMessage && session.currentMessageText.trim()) {
+          session.lastAgentMessage = session.currentMessageText;
+        }
         if (turnId) {
           session.pendingApprovals = session.pendingApprovals.filter(item => item.turnId !== turnId);
+        }
+        this._appendEvent(session, {
+          type: session.turnStatus === 'failed' ? 'turn.failed' : 'turn.completed',
+          turn_id: turnId,
+          status: session.turnStatus,
+          ...(session.turnError ? { error: { message: session.turnError } } : {}),
+          ...(session.tokenUsage ? {
+            usage: {
+              input_tokens: session.tokenUsage.inputTokens,
+              cached_input_tokens: session.tokenUsage.cachedInputTokens,
+              output_tokens: session.tokenUsage.outputTokens,
+              reasoning_output_tokens: session.tokenUsage.reasoningTokens,
+            },
+          } : {}),
+        });
+        this._notifyWaiters(session);
+      } else if (message.method === 'error') {
+        const errText = params.error?.message || params.message || '';
+        if (errText) {
+          session.turnError = redactSensitiveText(String(errText));
+          this._appendEvent(session, { type: 'error', message: session.turnError });
         }
       } else if (message.method === 'turn/plan/updated') {
         session.plan = {
@@ -306,15 +577,20 @@ export class CodexAppServerBridge {
                 status: String(entry?.status || 'pending'),
               }))
             : [],
-          updatedAtMs: Date.now(),
+          updatedAtMs: now,
         };
       } else if (message.method === 'thread/tokenUsage/updated') {
         const normalized = normalizeTokenUsage(params.tokenUsage);
         if (normalized) session.tokenUsage = normalized;
       } else if (message.method === 'item/agentMessage/delta' || message.method === 'agentMessage/delta') {
         const delta = typeof params.delta === 'string' ? params.delta : '';
-        if (delta && session.lastDeltaText.length < 4000) {
-          session.lastDeltaText += delta.slice(0, 4000 - session.lastDeltaText.length);
+        if (delta) {
+          if (session.lastDeltaText.length < 4000) {
+            session.lastDeltaText += delta.slice(0, 4000 - session.lastDeltaText.length);
+          }
+          if (session.currentMessageText.length < MAX_AGENT_MESSAGE_BYTES) {
+            session.currentMessageText += delta.slice(0, MAX_AGENT_MESSAGE_BYTES - session.currentMessageText.length);
+          }
         }
       }
     }
@@ -387,7 +663,7 @@ export class CodexAppServerBridge {
 
       await this._sendRpc('initialize', {
         clientInfo: { name: 'codex-console', version: this.clientVersion },
-        capabilities: {},
+        capabilities: { experimentalApi: true },
       });
       this._writeJson({ jsonrpc: '2.0', method: 'initialized' });
       this.initialized = true;
@@ -408,6 +684,11 @@ export class CodexAppServerBridge {
     serviceTier = '',
     approvalPolicy = 'on-request',
     sandbox = 'workspace-write',
+    networkAccess = true,
+    developerInstructions = null,
+    enableAskBrain = true,
+    autoApproveRoutine = false,
+    outputSchema = null,
   }) {
     const text = String(prompt || '').trim();
     if (!text) throw consoleError('message_empty', 'Message cannot be empty.');
@@ -421,7 +702,7 @@ export class CodexAppServerBridge {
       : (rawEffort || (prefs.defaultEffort && prefs.defaultEffort !== 'auto' ? prefs.defaultEffort : null));
     const effTier = normalizeServiceTierForAppServer(serviceTier, Boolean(prefs.fastMode));
     const effApproval = normalizeApprovalForAppServer(approvalPolicy);
-    const effSandboxPolicy = toSandboxPolicy(sandbox);
+    const effSandboxPolicy = toSandboxPolicy(sandbox, networkAccess);
 
     let resolvedThreadId = threadId ? String(threadId).trim() : '';
     if (resolvedThreadId) {
@@ -443,12 +724,22 @@ export class CodexAppServerBridge {
         ...(sandbox ? { sandbox } : {}),
         ...(effApproval ? { approvalPolicy: effApproval } : {}),
         ...(effTier ? { serviceTier: effTier } : {}),
+        ...(developerInstructions ? { developerInstructions: String(developerInstructions) } : {}),
+        ...(enableAskBrain ? { dynamicTools: [ASK_BRAIN_DYNAMIC_TOOL] } : {}),
       };
       const started = await this._sendRpc('thread/start', startParams);
       resolvedThreadId = started?.thread?.id || started?.threadId || '';
     }
 
     const session = this._ensureSession(resolvedThreadId, cwd);
+    session.autoApproveRoutine = Boolean(autoApproveRoutine);
+    session.turnError = null;
+    session.lastAgentMessage = '';
+    session.currentMessageText = '';
+    session.lastDeltaText = '';
+    session.lastActivityAtMs = Date.now();
+    this._appendEvent(session, { type: 'thread.started', thread_id: resolvedThreadId });
+
     const turnParams = {
       threadId: resolvedThreadId,
       input: [{ type: 'text', text }],
@@ -458,16 +749,25 @@ export class CodexAppServerBridge {
       ...(effTier ? { serviceTierForTurn: effTier } : {}),
       ...(effApproval ? { approvalPolicy: effApproval } : {}),
       ...(effSandboxPolicy ? { sandboxPolicy: effSandboxPolicy } : {}),
+      ...(outputSchema && typeof outputSchema === 'object' ? { outputSchema } : {}),
     };
     const turnRes = await this._sendRpc('turn/start', turnParams);
     const turnId = turnRes?.turn?.id || turnRes?.turnId || session.activeTurnId || null;
-    session.activeTurnId = turnId;
-    session.turnStatus = 'inProgress';
+    // Only mark inProgress if turn/completed has not already arrived synchronously on stdout
+    if (session.turnStatus !== 'completed' && session.turnStatus !== 'failed' && session.turnStatus !== 'interrupted') {
+      session.activeTurnId = turnId;
+      session.turnStatus = 'inProgress';
+    } else if (session.lastCompletedTurnId !== turnId && turnId) {
+      session.activeTurnId = turnId;
+      session.turnStatus = 'inProgress';
+    }
     session.updatedAtMs = Date.now();
+    this._revision += 1;
 
     return {
       threadId: resolvedThreadId,
       turnId,
+      pid: this.getPid(),
       liveBridge: this.getThreadBridgeState(resolvedThreadId),
     };
   }
@@ -488,7 +788,10 @@ export class CodexAppServerBridge {
       input: [{ type: 'text', text }],
     });
     if (res?.turnId) session.activeTurnId = res.turnId;
-    session.updatedAtMs = Date.now();
+    const now = Date.now();
+    session.lastActivityAtMs = now;
+    session.updatedAtMs = now;
+    this._revision += 1;
     return {
       steered: true,
       threadId,
@@ -497,18 +800,44 @@ export class CodexAppServerBridge {
     };
   }
 
-  async respondApproval({ threadId, requestId, decision = 'decline', answers = null, scope = 'turn' }) {
+  async respondApproval({ threadId, requestId, decision = 'decline', answers = null, answer = null, scope = 'turn' }) {
     const session = this.sessions.get(threadId);
     if (!session || !this.initialized || !this.child || this.child.exitCode !== null) {
       throw consoleError('no_live_bridge', 'No active bidirectional app-server session for {0}.', threadId);
     }
-    const idx = session.pendingApprovals.findIndex(item => item.requestId === String(requestId));
+    let idx = -1;
+    if ((!requestId || requestId === 'latest' || requestId === '*') && session.pendingApprovals.length > 0) {
+      idx = 0;
+    } else {
+      idx = session.pendingApprovals.findIndex(item => item.requestId === String(requestId));
+    }
     if (idx < 0) {
-      throw consoleError('approval_not_found', 'No pending approval request matches ID {0}.', String(requestId));
+      throw consoleError('approval_not_found', 'No pending approval request matches ID {0}.', String(requestId || ''));
     }
     const pending = session.pendingApprovals[idx];
     let result;
-    if (pending.kind === 'userInput') {
+    if (pending.kind === 'askBrain') {
+      let answerText = '';
+      if (typeof answer === 'string' && answer.trim()) {
+        answerText = answer.trim();
+      } else if (answers && typeof answers === 'object') {
+        const firstVal = answers.answer ?? Object.values(answers)[0];
+        if (firstVal && typeof firstVal === 'object' && Array.isArray(firstVal.answers)) {
+          answerText = firstVal.answers.map(String).join('\n');
+        } else if (Array.isArray(firstVal)) {
+          answerText = firstVal.map(String).join('\n');
+        } else if (firstVal !== undefined) {
+          answerText = String(firstVal);
+        }
+      }
+      if (!answerText && (decision === 'decline' || decision === 'cancel')) {
+        answerText = 'Orchestrator declined this request; stay within existing boundaries or report status="blocked" if unable to proceed.';
+      }
+      result = {
+        success: decision !== 'cancel',
+        contentItems: [{ type: 'inputText', text: answerText || 'Proceed with recommended safe default.' }],
+      };
+    } else if (pending.kind === 'userInput') {
       const formatted = {};
       if (answers && typeof answers === 'object') {
         for (const [qid, rawVal] of Object.entries(answers)) {
@@ -519,6 +848,11 @@ export class CodexAppServerBridge {
           } else {
             formatted[qid] = { answers: [String(rawVal ?? '')] };
           }
+        }
+      } else if (typeof answer === 'string' && answer.trim()) {
+        const qs = Array.isArray(pending.questions) && pending.questions.length ? pending.questions : [{ id: 'default' }];
+        for (const q of qs) {
+          formatted[q.id || 'default'] = { answers: [answer.trim()] };
         }
       }
       result = { answers: formatted };
@@ -543,15 +877,125 @@ export class CodexAppServerBridge {
 
     this._writeJson({ jsonrpc: '2.0', id: pending.rpcId, result });
     session.pendingApprovals.splice(idx, 1);
-    session.updatedAtMs = Date.now();
+    const now = Date.now();
+    session.lastActivityAtMs = now;
+    session.updatedAtMs = now;
+    this._appendEvent(session, {
+      type: 'interaction.responded',
+      request_id: pending.requestId,
+      kind: pending.kind,
+    });
+    this._revision += 1;
+    this._notifyWaiters(session);
     return {
       responded: true,
       threadId,
       requestId: pending.requestId,
       kind: pending.kind,
-      decision: pending.kind === 'userInput' ? 'submitted' : decision,
+      decision: (pending.kind === 'userInput' || pending.kind === 'askBrain') ? 'submitted' : decision,
       liveBridge: this.getThreadBridgeState(threadId),
     };
+  }
+
+  async waitForTurnSettlement({ threadId, timeoutMs = 600_000, idleTimeoutMs = 0 }) {
+    const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 600_000);
+    const effIdle = Math.max(0, Number(idleTimeoutMs) || 0);
+
+    while (true) {
+      if (!this.isConnected()) {
+        return {
+          state: 'disconnected',
+          threadId,
+          turnId: null,
+          pendingApprovals: [],
+          lastAgentMessage: '',
+          turnError: 'Codex app-server disconnected.',
+          plan: null,
+          tokenUsage: null,
+        };
+      }
+      const session = this.sessions.get(threadId);
+      if (!session) {
+        return {
+          state: 'not_found',
+          threadId,
+          turnId: null,
+          pendingApprovals: [],
+          lastAgentMessage: '',
+          turnError: `Session ${threadId} was not found.`,
+          plan: null,
+          tokenUsage: null,
+        };
+      }
+      if (session.pendingApprovals.length > 0) {
+        return {
+          state: 'waiting_brain',
+          threadId,
+          turnId: session.activeTurnId,
+          pendingApprovals: session.pendingApprovals.map(serializeApprovalForClient),
+          lastAgentMessage: session.lastAgentMessage || session.lastDeltaText || '',
+          turnError: session.turnError,
+          plan: session.plan,
+          tokenUsage: session.tokenUsage,
+        };
+      }
+      if (!session.activeTurnId && session.turnStatus !== 'inProgress') {
+        return {
+          state: session.turnStatus || 'completed',
+          threadId,
+          turnId: session.lastCompletedTurnId || null,
+          pendingApprovals: [],
+          lastAgentMessage: session.lastAgentMessage || session.currentMessageText || session.lastDeltaText || '',
+          turnError: session.turnError,
+          plan: session.plan,
+          tokenUsage: session.tokenUsage,
+        };
+      }
+
+      const now = Date.now();
+      if (effIdle > 0 && now - session.lastActivityAtMs >= effIdle) {
+        await this.interruptTurn({ threadId });
+        return {
+          state: 'idle_timeout',
+          threadId,
+          turnId: session.lastCompletedTurnId || null,
+          pendingApprovals: [],
+          lastAgentMessage: session.lastAgentMessage || session.currentMessageText || '',
+          turnError: `Idle timeout after ${Math.round(effIdle / 1000)}s without output.`,
+          plan: session.plan,
+          tokenUsage: session.tokenUsage,
+        };
+      }
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        await this.interruptTurn({ threadId });
+        return {
+          state: 'timed_out',
+          threadId,
+          turnId: session.lastCompletedTurnId || null,
+          pendingApprovals: [],
+          lastAgentMessage: session.lastAgentMessage || session.currentMessageText || '',
+          turnError: `Timed out after ${Math.round(timeoutMs / 1000)}s.`,
+          plan: session.plan,
+          tokenUsage: session.tokenUsage,
+        };
+      }
+
+      const sliceMs = Math.min(remaining, effIdle > 0 ? Math.min(250, effIdle) : 500);
+      await new Promise(resolve => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          session.waiters.delete(finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, sliceMs);
+        timer.unref?.();
+        session.waiters.add(finish);
+      });
+    }
   }
 
   async interruptTurn({ threadId }) {
@@ -566,9 +1010,12 @@ export class CodexAppServerBridge {
       // Best-effort interrupt
     }
     session.activeTurnId = null;
+    session.lastCompletedTurnId = turnId;
     session.turnStatus = 'interrupted';
     session.pendingApprovals = session.pendingApprovals.filter(item => item.turnId !== turnId);
     session.updatedAtMs = Date.now();
+    this._revision += 1;
+    this._notifyWaiters(session);
     return {
       interrupted: true,
       threadId,
@@ -586,10 +1033,12 @@ export class CodexAppServerBridge {
       threadId: session.threadId,
       activeTurnId: online ? session.activeTurnId : null,
       turnStatus: online ? session.turnStatus : 'disconnected',
+      turnError: session.turnError || null,
       plan: session.plan,
       tokenUsage: session.tokenUsage,
       pendingApprovals: online ? session.pendingApprovals.map(serializeApprovalForClient) : [],
       lastDeltaText: session.lastDeltaText || '',
+      lastAgentMessage: session.lastAgentMessage || '',
       updatedAtMs: session.updatedAtMs,
     };
   }

@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { CodexAppServerBridge } from '../plugins/codex-console/server/app-server-bridge.mjs';
+import { SharedLiveAppBridge } from '../plugins/codex-console/server/live-client.mjs';
 import { ConsoleDB } from '../plugins/codex-console/server/console-db.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DISPATCH_PY = path.join(ROOT, 'skills/multi-agent-dispatch/scripts/dispatch.py');
 
 function writeMockAppServer(dir) {
   const logFile = path.join(dir, 'rpc-log.jsonl');
@@ -234,5 +240,200 @@ test('CodexAppServerBridge replays turn/start, turn/plan/updated, tokenUsage, tu
     bridge.shutdownAll();
     db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('dispatch.py run + live-daemon + SharedLiveAppBridge + dispatch.py reply complete full ask_brain wakeup loop', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-e2e-live-')));
+  const repoDir = path.join(tmp, 'repo');
+  const dispDir = path.join(tmp, 'disp');
+  const daemonDir = path.join(dispDir, 'live-daemon');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(dispDir, { recursive: true });
+
+  execFileSync('git', ['-C', repoDir, 'init', '-q', '-b', 'main'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.invalid'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'commit.gpgsign', 'false'], { windowsHide: true });
+  fs.writeFileSync(path.join(repoDir, 'pool.js'), 'export const maxPool = 10;\n');
+  execFileSync('git', ['-C', repoDir, 'add', '.'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init'], { windowsHide: true });
+
+  const mockCodexJs = path.join(tmp, 'mock-live-codex.mjs');
+  fs.writeFileSync(mockCodexJs, `
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+if (process.argv.includes('--version')) {
+  console.log('codex-cli 0.171.0');
+  process.exit(0);
+}
+if (process.argv[2] !== 'app-server') {
+  process.exit(2);
+}
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activeThread = null;
+let activeTurn = null;
+let activeCwd = null;
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'mock/0.171.0' } });
+    return;
+  }
+  if (msg.method === 'initialized') return;
+  if (msg.method === 'thread/start') {
+    activeThread = '019-e2e-live-thread';
+    activeCwd = msg.params.cwd;
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: activeThread } } });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    activeTurn = 'turn-e2e-1';
+    activeCwd = msg.params.cwd || activeCwd;
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: activeTurn, status: 'inProgress' } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: activeThread, turn: { id: activeTurn, status: 'inProgress' } } });
+    // 1. Routine workspace command approval (should be auto-accepted by autoApproveRoutine!)
+    send({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: activeThread, turnId: activeTurn, itemId: 'cmd-1', command: 'npm test', cwd: activeCwd },
+    });
+    return;
+  }
+  if (msg.id === 901 && msg.result) {
+    // Routine command was auto-accepted! Now call ask_brain dynamic tool to pause & wake Brain
+    send({
+      jsonrpc: '2.0',
+      id: 902,
+      method: 'item/tool/call',
+      params: {
+        threadId: activeThread,
+        turnId: activeTurn,
+        callId: 'call-ask-1',
+        tool: 'ask_brain',
+        arguments: {
+          question: 'Should maxPool target 32 or 64?',
+          context: 'pool.js currently sets maxPool = 10',
+          options: ['32', '64'],
+        },
+      },
+    });
+    return;
+  }
+  if (msg.id === 902 && msg.result) {
+    const answerText = msg.result.contentItems?.[0]?.text || '32';
+    fs.writeFileSync(path.join(activeCwd, 'pool.js'), 'export const maxPool = ' + answerText.trim() + ';\\n');
+    const reportJson = JSON.stringify({
+      status: 'completed',
+      summary: 'Updated maxPool to ' + answerText.trim() + ' after Brain confirmation.',
+      files_modified: ['pool.js'],
+      commands_run: ['npm test'],
+      verification_passed: true,
+      risks_or_followups: [],
+      notes_for_orchestrator: 'Ready to merge.',
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { threadId: activeThread, turnId: activeTurn, item: { id: 'msg-1', type: 'agentMessage', text: reportJson } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: activeThread, turn: { id: activeTurn, status: 'completed' } },
+    });
+  }
+});
+`);
+
+  let codexBin = mockCodexJs;
+  if (process.platform !== 'win32') {
+    const sh = path.join(tmp, 'mock-live-codex.sh');
+    fs.writeFileSync(sh, `#!/usr/bin/env bash\nexec "${process.execPath}" "${mockCodexJs}" "$@"\n`, { mode: 0o755 });
+    codexBin = sh;
+  }
+
+  const pyProbe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', windowsHide: true });
+  const pyBin = pyProbe.status === 0
+    ? pyProbe.stdout.trim()
+    : spawnSync('python', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', windowsHide: true }).stdout.trim();
+
+  const env = {
+    ...process.env,
+    AGY_DISPATCH_STATE_DIR: dispDir,
+    CODEX_LIVE_DAEMON_DIR: daemonDir,
+    CODEX_HOME: path.join(tmp, 'codex-home'),
+    CODEX_BIN: codexBin,
+    NODE_BIN: process.execPath,
+  };
+
+  const prevDaemonEnv = process.env.CODEX_LIVE_DAEMON_DIR;
+  process.env.CODEX_LIVE_DAEMON_DIR = daemonDir;
+  const sharedBridge = new SharedLiveAppBridge({
+    dataDir: daemonDir,
+    getCodexBin: () => codexBin,
+  });
+
+  try {
+    // Step 1: Brain launches dispatch.py run -> pauses on ask_brain and returns waiting_brain
+    const runRes = spawnSync(pyBin, [
+      DISPATCH_PY, 'run',
+      '--cwd', repoDir,
+      '--task-id', 'pool-tune',
+      '--title', 'Tune connection pool limit',
+      '--context', 'Align pool limit with staging database cap.',
+      '--files', 'pool.js',
+      '--verify', 'npm test',
+      '--prompt', 'Update maxPool in pool.js.',
+    ], { encoding: 'utf8', env, timeout: 15_000, windowsHide: true });
+
+    assert.equal(runRes.status, 0, runRes.stderr);
+    const paused = JSON.parse(runRes.stdout);
+    assert.equal(paused.status, 'waiting_brain');
+    assert.equal(paused.session_id, '019-e2e-live-thread');
+    assert.equal(paused.pending_interactions.length, 1);
+    assert.equal(paused.pending_interactions[0].kind, 'askBrain');
+    assert.match(paused.pending_interactions[0].question, /32 or 64/);
+
+    // Step 2: Side-pane SharedLiveAppBridge sees the exact paused askBrain interaction live
+    await sharedBridge.syncRemote({ force: true });
+    const liveState = sharedBridge.getThreadBridgeState('019-e2e-live-thread');
+    assert.ok(liveState?.connected);
+    assert.equal(liveState.pendingApprovals.length, 1);
+    assert.equal(liveState.pendingApprovals[0].kind, 'askBrain');
+
+    // Step 3: Brain answers via dispatch.py reply -> resumes live turn and completes with diff excerpt
+    const replyRes = spawnSync(pyBin, [
+      DISPATCH_PY, 'reply',
+      '--task-id', 'pool-tune',
+      '--answer', '32',
+    ], { encoding: 'utf8', env, timeout: 15_000, windowsHide: true });
+
+    assert.equal(replyRes.status, 0, replyRes.stderr);
+    const completed = JSON.parse(replyRes.stdout);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.report.verification_passed, true);
+    assert.match(completed.report.summary, /Updated maxPool to 32/);
+    assert.match(completed.git_truth.key_diff_excerpt, /\+export const maxPool = 32;/);
+  } finally {
+    if (prevDaemonEnv === undefined) delete process.env.CODEX_LIVE_DAEMON_DIR;
+    else process.env.CODEX_LIVE_DAEMON_DIR = prevDaemonEnv;
+    try {
+      const infoFile = path.join(daemonDir, 'live-daemon.json');
+      if (fs.existsSync(infoFile)) {
+        const info = JSON.parse(fs.readFileSync(infoFile, 'utf8'));
+        try { process.kill(info.pid, 'SIGTERM'); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    await delay(150);
+    sharedBridge.shutdownAll();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

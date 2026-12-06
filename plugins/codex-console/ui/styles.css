@@ -6,8 +6,8 @@
   --fs-xs: clamp(10.5px, 0.55vw + 7.5px, 11.5px);
 
   /* Crisp white canvas + ambient violet glow frame */
-  --bg-ambient: linear-gradient(155deg, #f8f6ff 0%, #ffffff 48%, #f5f2ff 100%);
-  --bg-page: #ffffff;
+  --bg-ambient: var(--color-background-primary, linear-gradient(155deg, #f8f6ff 0%, #ffffff 48%, #f5f2ff 100%));
+  --bg-page: var(--color-background-primary, #ffffff);
   --bg-rail: #faf9fe;
   --bg-surface: #ffffff;
   --bg-subtle: #f3f1fa;
@@ -46,8 +46,8 @@
 }
 
 [data-theme="dark"] {
-  --bg-ambient: linear-gradient(155deg, #0b0c14 0%, #0e1018 50%, #120f1e 100%);
-  --bg-page: #0f1118;
+  --bg-ambient: var(--color-background-primary, linear-gradient(155deg, #0b0c14 0%, #0e1018 50%, #120f1e 100%));
+  --bg-page: var(--color-background-primary, #0f1118);
   --bg-rail: #12141e;
   --bg-surface: #151824;
   --bg-subtle: #1c2030;
@@ -99,9 +99,14 @@ html, body, #root {
 
 .boot-loading {
   display: flex;
+  flex-direction: column;
+  gap: 10px;
   align-items: center;
   justify-content: center;
   height: 100%;
+  min-height: 220px;
+  padding: 20px;
+  text-align: center;
   color: var(--text-2);
 }
 

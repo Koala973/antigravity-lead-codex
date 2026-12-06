@@ -5,6 +5,9 @@ import path from 'node:path';
 
 const IS_WIN = process.platform === 'win32';
 const catalogCache = new Map();
+const binCache = new Map();
+const BIN_CACHE_TTL_MS = 10_000;
+let envSnapshotCache = null;
 
 function expandPath(value) {
   if (!value) return value;
@@ -55,7 +58,19 @@ function extraBinDirs() {
     }
     return dirs;
   }
-  return ['~/.local/bin', '~/.npm-global/bin', '~/.volta/bin', '/opt/homebrew/bin', '/usr/local/bin'];
+  const base = ['~/.local/bin', '~/.npm-global/bin', '~/.volta/bin', '/opt/homebrew/bin', '/usr/local/bin'];
+  const dirs = [path.dirname(process.execPath)];
+  for (const raw of base) {
+    const expanded = expandPath(raw);
+    dirs.push(expanded);
+    try {
+      const nodeSibling = path.join(expanded, 'node');
+      if (fs.existsSync(nodeSibling)) {
+        dirs.push(path.dirname(fs.realpathSync(nodeSibling)));
+      }
+    } catch { /* ignore */ }
+  }
+  return [...new Set(dirs)];
 }
 
 export function validateBinaryOverride(override, envName) {
@@ -99,27 +114,43 @@ function findExecutable(name) {
   return null;
 }
 
-export function resolveCodexBin() {
-  if (process.env.CODEX_BIN) {
-    try {
-      return validateBinaryOverride(process.env.CODEX_BIN, 'CODEX_BIN');
-    } catch {
-      return null;
-    }
+function cachedBinLookup(cacheKey, envKey, resolver) {
+  const sig = `${process.env[envKey] || ''}\0${process.env.PATH || ''}\0${process.env.PATHEXT || ''}`;
+  const now = Date.now();
+  const cached = binCache.get(cacheKey);
+  if (cached && cached.sig === sig && now - cached.checkedAtMs < BIN_CACHE_TTL_MS) {
+    if (!cached.value || isFile(cached.value, true)) return cached.value;
   }
-  return findExecutable('codex')
-    || (!IS_WIN ? findExecutable('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex') : null);
+  const value = resolver();
+  binCache.set(cacheKey, { sig, checkedAtMs: now, value });
+  return value;
+}
+
+export function resolveCodexBin() {
+  return cachedBinLookup('codex', 'CODEX_BIN', () => {
+    if (process.env.CODEX_BIN) {
+      try {
+        return validateBinaryOverride(process.env.CODEX_BIN, 'CODEX_BIN');
+      } catch {
+        return null;
+      }
+    }
+    return findExecutable('codex')
+      || (!IS_WIN ? findExecutable('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex') : null);
+  });
 }
 
 export function resolveNodeBin() {
-  if (process.env.NODE_BIN) {
-    try {
-      return validateBinaryOverride(process.env.NODE_BIN, 'NODE_BIN');
-    } catch {
-      return null;
+  return cachedBinLookup('node', 'NODE_BIN', () => {
+    if (process.env.NODE_BIN) {
+      try {
+        return validateBinaryOverride(process.env.NODE_BIN, 'NODE_BIN');
+      } catch {
+        return null;
+      }
     }
-  }
-  return findExecutable('node') || findExecutable(process.execPath);
+    return findExecutable('node') || findExecutable(process.execPath);
+  });
 }
 
 function parseCatalogFile(cachePath) {
@@ -197,6 +228,8 @@ export function discoverCodexModels(file) {
 
 export function clearCatalogCache() {
   catalogCache.clear();
+  binCache.clear();
+  envSnapshotCache = null;
 }
 
 function flagshipRank(model) {
@@ -211,16 +244,28 @@ function fastRank(model) {
 export function getCodexEnvironmentSnapshot() {
   const { cachePath, models } = loadCatalog();
   const binPath = resolveCodexBin();
+  const cacheExists = models.length > 0 || isFile(cachePath);
+  if (
+    envSnapshotCache &&
+    envSnapshotCache.cachePath === cachePath &&
+    envSnapshotCache.modelsRef === models &&
+    envSnapshotCache.binPath === binPath &&
+    envSnapshotCache.cacheExists === cacheExists
+  ) {
+    return envSnapshotCache.value;
+  }
   const newest = models.filter(model => compareGeneration(model, models[0]) === 0);
   const candidates = newest.length && modelGeneration(newest[0].id)[0] < 0 ? newest.slice(0, 3) : newest;
   const flagship = [...candidates].sort((a, b) =>
     flagshipRank(a) - flagshipRank(b) || a.priority - b.priority || b.contextWindow - a.contextWindow)[0];
   const wideFast = candidates.filter(model => model !== flagship).sort((a, b) =>
     b.contextWindow - a.contextWindow || fastRank(a) - fastRank(b) || a.priority - b.priority)[0];
-  return {
-    available: Boolean(binPath), binPath, cacheExists: isFile(cachePath), cachePath,
+  const value = {
+    available: Boolean(binPath), binPath, cacheExists, cachePath,
     flagshipModel: flagship?.id || 'gpt-6.2-astra',
     wideFastModel: wideFast?.id || flagship?.id || 'gpt-6.2-sol',
     models,
   };
+  envSnapshotCache = { cachePath, modelsRef: models, binPath, cacheExists, value };
+  return value;
 }

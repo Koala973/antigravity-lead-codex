@@ -2,24 +2,20 @@
 name: codex-console
 description: >-
   Use the Antigravity Lead Codex MCP server and side-pane UI to visualize,
-  inspect, diagnose, queue/resume, and track cross-session Change-to-Thread
-  bindings across local OpenAI Codex CLI/Desktop threads and
-  multi-agent-dispatch Worktrees.
+  steer, answer mid-turn questions, and inspect live OpenAI Codex sessions and
+  isolated Git worktrees.
 ---
 
-# Antigravity Lead Codex（侧栏可视化控制台）
+# Antigravity Lead Codex（侧栏实时驾驶舱与双向控制桥）
 
-`codex-console`（显示名称 **Antigravity Lead Codex**）专注 **Antigravity（Gemini 大脑）⇄ OpenAI Codex（执行之手）** 开箱即用互通，提供：
-1. **Antigravity 侧栏 / 左侧全局页面 UI**（MCP App `open_codex_console`），实时只读聚合：
-   - Codex 本地库：`~/.codex/{state_5,goals_1,queue_1,thread_history_1}.sqlite`
-   - 调度台账：`~/.local/state/multi-agent-dispatch/state.json`
-   控制台置顶展示反重力派发的任务；展开「GPT」分组可查看 Codex 桌面端的会话。「动态」页在本地提炼进展和实际步骤，可折叠思考与工具记录。界面默认英文，可在设置中切换简体中文、外观和像素小猫。
-2. **主控编排与 SQLite 跨会话协作工具**（Antigravity Brain 可直接调用）：
-   - `open_codex_console`: 打开或刷新侧栏 `Antigravity Lead Codex` 面板（可传 `tab`、`threadId`、`query`）。
-   - `list_codex_tasks`: 按项目、状态（`running`/`blocked`/`exec_done`）、`onlyExec` 检索本地 Codex 任务。
-   - `get_codex_task_detail`: 按当前语言读取进展概览与真实步骤，以及最近对话、Goal 状态、Git Worktree 变更和历史诊断。
-   - `ask_codex_readonly`: 走 `codex exec fork --ephemeral -c sandbox_mode="read-only"` 执行非侵入式只读提问或一键诊断卡点。
-   - `send_codex_message`: 向目标 Codex 会话投递指令，支持排队唤醒、同步续跑、`dispatch.py resume` 与 60 秒防重投保护。
-   - `spawn_codex_worker`: 调用 `multi-agent-dispatch` 在隔离 Git Worktree（或非 Git 目录 `inplace`）中新建 Codex 受管子代理。
-   - `manage_collab_binding`: 读写 `${PLUGIN_DATA}/console.sqlite` 中的 `Change / BLACKBOARD 任务 ↔ Codex 会话 ID` 绑定表（`ownerRole` 支持 `codex` / `antigravity` / `shared`）。
-   - `console_ui_prefs`: 读取、保存或重置本地偏好（`locale`、`uiStyle`、`catEnabled`、`catLinkTaskStatus`、`progressCardEnabled`、`traceDisplayMode`、`autoCheckUpdates`）。
+`codex-console`（显示名称 **Antigravity Lead Codex**）与共享双向守护进程 `live-daemon.mjs` 协同，打通 **Antigravity（主控大脑）⇄ OpenAI Codex（执行端）** 的实时可视与自动唤醒闭环：
+1. **侧栏 / 全局实时驾驶舱**（`open_codex_console`）：
+   - 实时聚合 Codex 本地会话库、调度台账与常驻 `codex app-server` 在线会话（上下文占比、缓存命中、实时步骤、结构化交接范围、监听端口与行内差异审查）。
+   - 支持在侧栏直接点击或输入回复 `ask_brain` 待答问题、审批红线命令、一键 `Steer` 实时纠偏（人工手动操作随时覆盖自动流转）。
+2. **主控可调用的核心工具**：
+   - **长耗时派发与自动唤醒（推荐）**：通过 `run_command`（设 `WaitMsBeforeAsync: 500`）调用 `dispatch.py run / batch / reply / resume`，子任务完成或发起 `waiting_brain` 提问时自动唤醒主对话，侧栏同步展示实时流。
+   - `open_codex_console` / `list_codex_tasks` / `get_codex_task_detail`：打开面板或按状态检索会话详情、结构化交接信息与实时桥接状态。
+   - `console_get_op`：查询后台操作状态与输出（支持 `waitMs` 最长等待 25 秒）。
+   - `console_respond_approval`：直接回复挂起的 `ask_brain` 提问、`userInput` 或命令审批。
+   - `ask_codex_readonly` / `send_codex_message` / `spawn_codex_worker`：支持 `waitMs` 快速同步等待、实时 `steer` 纠偏以及传入结构化交接字段（`title`、`context`、`files`、`contract`、`verify`）。
+   - `manage_collab_binding` / `console_ui_prefs`：管理跨会话目标绑定表与插件级本地隔离偏好设置。

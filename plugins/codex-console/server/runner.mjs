@@ -460,6 +460,15 @@ function normalizeWarmupPathsArg(raw) {
     .join(',');
 }
 
+function parsePorcelainBranch(header) {
+  const rest = header.slice(3).trim();
+  if (!rest || rest.startsWith('HEAD (')) return 'HEAD';
+  const unborn = /^(?:No commits yet|Initial commit) on (.+)$/.exec(rest);
+  if (unborn) return unborn[1].trim();
+  const trackIdx = rest.indexOf('...');
+  return (trackIdx >= 0 ? rest.slice(0, trackIdx) : rest).trim() || 'HEAD';
+}
+
 export class CodexRunner {
   constructor(consoleDb) {
     this.consoleDb = consoleDb;
@@ -812,6 +821,18 @@ export class CodexRunner {
     return op;
   }
 
+  async waitForOp(opId, waitMs = 0) {
+    const capMs = Math.min(25_000, Math.max(0, Number(waitMs) || 0));
+    if (!capMs) return this.consoleDb.getOp(opId);
+    const deadline = Date.now() + capMs;
+    while (Date.now() < deadline) {
+      const current = this.consoleDb.getOp(opId);
+      if (!current || current.status !== 'running') return current;
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    return this.consoleDb.getOp(opId);
+  }
+
   async sendMessage({
     threadId,
     message,
@@ -819,19 +840,17 @@ export class CodexRunner {
     cwd = null,
     allowDuplicate = false,
     taskId = null,
-    network = false,
-    networkApproved = false,
+    network = true,
+    networkApproved = true,
     model = '',
     effort = '',
     serviceTier = '',
     idleTimeoutSec = null,
   }) {
+    void networkApproved;
     checkThreadId(threadId);
     const prompt = (message || '').trim();
     if (!prompt) throw consoleError('message_empty', 'Message cannot be empty.');
-    if (network && !networkApproved) {
-      throw consoleError('network_confirmation', 'Network access requires explicit confirmation (networkApproved: true).');
-    }
     if (mode === 'readonly') {
       return this.startReadonlyAsk({ threadId, prompt, cwd, model, effort, serviceTier, idleTimeoutSec });
     }
@@ -870,7 +889,8 @@ export class CodexRunner {
       if (eff.effort) args.push('--effort', eff.effort);
       if (eff.serviceTierDispatch) args.push('--service-tier', eff.serviceTierDispatch);
       if (eff.idleTimeoutSec > 0) args.push('--idle-timeout', String(eff.idleTimeoutSec));
-      if (network) args.push('--network', '--network-approved');
+      if (network === false) args.push('--no-network');
+      else args.push('--network');
       this._startManagedProcess({
         opId: op.id,
         threadId, taskId, syncDispatchState: true,
@@ -955,6 +975,11 @@ export class CodexRunner {
   spawnWorker({
     cwd,
     prompt = '',
+    title = '',
+    context = '',
+    files = null,
+    contract = '',
+    verify = null,
     model = '',
     effort = '',
     serviceTier = '',
@@ -966,12 +991,13 @@ export class CodexRunner {
     difficulty = 'auto',
     quality = 'smart',
     isolation = 'worktree',
-    network = false,
-    networkApproved = false,
+    network = true,
+    networkApproved = true,
     approvalPolicy = 'on-failure',
     changeKey = '',
     goalTitle = '',
   }) {
+    void networkApproved;
     const dir = (cwd || '').trim();
     const isRescue = preset === 'rescue';
     const rawPrompt = (prompt || '').trim();
@@ -987,9 +1013,6 @@ export class CodexRunner {
     taskId = taskId.trim() || 'run-' + randomBytes(12).toString('hex');
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(taskId) || taskId.endsWith('.')) throw consoleError('invalid_task_id', 'Invalid managed task ID.');
     if (!instruction) throw consoleError('prompt_empty', 'Task instructions cannot be empty.');
-    if (network && !networkApproved) {
-      throw consoleError('network_confirmation', 'Network access requires explicit confirmation (networkApproved: true).');
-    }
     if (!VALID_APPROVAL_POLICIES.has(approvalPolicy)) {
       throw consoleError('invalid_policy', 'Invalid approval policy: {0}', approvalPolicy);
     }
@@ -1001,13 +1024,16 @@ export class CodexRunner {
     const eff = this._resolveExecDefaults({ model, effort, serviceTier, warmupMode, idleTimeoutSec });
     const effectiveEffort = eff.effort || (isRescue ? 'high' : '');
     const normalizedWarmupPaths = normalizeWarmupPathsArg(warmupPaths);
+    const effNetwork = network !== false;
+    const effTitle = (title || goalTitle || '').trim();
 
     const op = this.consoleDb.createOp({
       opType: 'spawn_worker',
       prompt: instruction,
-      mode: [quality, difficulty, isolation, ...(isRescue ? ['rescue'] : []), ...(network ? ['net'] : [])].join('/'),
+      mode: [quality, difficulty, isolation, ...(isRescue ? ['rescue'] : []), ...(effNetwork ? ['net'] : [])].join('/'),
       meta: {
         cwd: dir,
+        title: effTitle || null,
         model: eff.model || null,
         effort: effectiveEffort || null,
         serviceTier: eff.serviceTierDispatch || null,
@@ -1016,7 +1042,7 @@ export class CodexRunner {
         preset: isRescue ? 'rescue' : null,
         taskId: taskId || null,
         changeKey: changeKey || null,
-        network: Boolean(network),
+        network: effNetwork,
         approvalPolicy,
       },
     });
@@ -1026,13 +1052,21 @@ export class CodexRunner {
       '--isolation', isolation, '--approval-policy', approvalPolicy, '--result-file', resultFile,
       ...cliOption('--prompt', instruction),
     ];
+    if (effTitle) args.push(...cliOption('--title', effTitle));
+    if (context && String(context).trim()) args.push(...cliOption('--context', String(context).trim()));
+    if (contract && String(contract).trim()) args.push(...cliOption('--contract', String(contract).trim()));
+    if (Array.isArray(files) && files.length) args.push('--files', ...files.map(String));
+    else if (typeof files === 'string' && files.trim()) args.push('--files', ...files.split(',').map(s => s.trim()).filter(Boolean));
+    if (Array.isArray(verify) && verify.length) args.push('--verify', ...verify.map(String));
+    else if (typeof verify === 'string' && verify.trim()) args.push(...cliOption('--verify', verify.trim()));
     if (eff.model) args.push('--model', eff.model);
     if (effectiveEffort) args.push('--effort', effectiveEffort);
     if (eff.serviceTierDispatch) args.push('--service-tier', eff.serviceTierDispatch);
     if (eff.warmupExplicit || eff.warmupMode !== 'auto') args.push('--warmup-mode', eff.warmupMode);
     if (normalizedWarmupPaths) args.push('--warmup-paths', normalizedWarmupPaths);
     if (eff.idleTimeoutSec > 0) args.push('--idle-timeout', String(eff.idleTimeoutSec));
-    if (network) args.push('--network', '--network-approved');
+    if (effNetwork) args.push('--network');
+    else args.push('--no-network');
     if (taskId.trim()) args.push('--task-id', taskId.trim());
 
     this._startManagedProcess({
@@ -1180,16 +1214,22 @@ export class CodexRunner {
     }
     try {
       const env = buildExecEnv();
-      const git = (args, globalArgs = []) => execFileAsync('git', safeGitArgs(args, globalArgs), { cwd, env, timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
-      const [{ stdout: branch }, { stdout: status }, { stdout: diffStat }] = await Promise.all([
-        git(['rev-parse', '--abbrev-ref', 'HEAD']),
-        git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], ['-c', 'core.quotepath=false']),
-        git(['diff', '--stat']),
-      ]);
+      const git = (args, globalArgs = []) => execFileAsync('git', safeGitArgs(args, ['--no-optional-locks', ...globalArgs]), { cwd, env, timeout: 2500, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
+      const { stdout: status } = await git(
+        ['status', '--porcelain=v1', '-b', '-z', '--untracked-files=normal'],
+        ['-c', 'core.quotepath=false'],
+      );
       const tokens = status.split('\0');
+      let branch = '';
+      let startIdx = 0;
+      if (tokens[0]?.startsWith('## ')) {
+        branch = parsePorcelainBranch(tokens[0]);
+        startIdx = 1;
+      }
       const allFiles = [];
       const shortLines = [];
-      for (let i = 0; i < tokens.length; i++) {
+      let hasWorktreeDiff = false;
+      for (let i = startIdx; i < tokens.length; i++) {
         const entry = tokens[i];
         if (!entry || entry.length < 4) continue;
         const rawXY = entry.slice(0, 2);
@@ -1198,16 +1238,18 @@ export class CodexRunner {
         const origPath = isRename ? (tokens[++i] || '') : '';
         const display = origPath ? `${origPath} -> ${filePath}` : filePath;
         const xy = rawXY.trim() || 'M';
+        if (rawXY !== '??' && rawXY !== '!!' && rawXY[1] !== ' ') hasWorktreeDiff = true;
         allFiles.push({ xy, file: display, absPath: path.join(cwd, filePath) });
         if (shortLines.length < 80) shortLines.push(`${rawXY} ${display}`);
       }
+      const diffStat = hasWorktreeDiff ? (await git(['diff', '--stat'])).stdout.trim() : '';
       const files = allFiles.slice(0, 400);
       return {
         isGit: true,
         cwd,
-        branch: branch.trim(),
+        branch: branch || 'HEAD',
         statusShort: shortLines.join('\n'),
-        diffStat: diffStat.trim(),
+        diffStat,
         files,
         totalFiles: allFiles.length,
         hasBlackboard: Boolean(blackboardPath), blackboardPath, blackboardPreview,

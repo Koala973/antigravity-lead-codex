@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { ConsoleDB, redactSensitiveText } from './console-db.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { CodexRunner, buildExecEnv } from './runner.mjs';
-import { CodexAppServerBridge } from './app-server-bridge.mjs';
+import { SharedLiveAppBridge } from './live-client.mjs';
 import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
 import { QuotaTracker, localizeQuota } from './quota.mjs';
 import { PluginUpdater } from './updater.mjs';
@@ -52,7 +52,8 @@ const { dataDir } = parseArgs(process.argv.slice(2));
 const consoleDb = new ConsoleDB(dataDir);
 const store = new CodexStore(consoleDb);
 const runner = new CodexRunner(consoleDb);
-const appBridge = new CodexAppServerBridge({
+const appBridge = new SharedLiveAppBridge({
+  dataDir,
   getCodexBin: () => runner.codexBin,
   consoleDb,
   clientVersion: PLUGIN_VERSION,
@@ -61,6 +62,7 @@ const quotaTracker = new QuotaTracker({
   codexBin: runner.codexBin,
   env: buildExecEnv(),
   clientVersion: PLUGIN_VERSION,
+  appBridge,
 });
 const updater = new PluginUpdater({
   pluginRoot: PLUGIN_ROOT,
@@ -129,11 +131,123 @@ function guarded(handler) {
   };
 }
 
-function resolveTask(threadId) {
+function resolveThreadEntry(threadId) {
   const res = store.resolveThread(threadId);
   if (res.ambiguous) throw consoleError('ambiguous_session', "Multiple Codex sessions match this prefix. Provide the full session ID.");
   if (!res.task) throw consoleError('session_not_found', "Codex session {0} was not found.", threadId);
-  return res.task;
+  return res;
+}
+
+function resolveTask(threadId) {
+  return resolveThreadEntry(threadId).task;
+}
+
+function applyLiveBridgeToTask(task, liveBridge) {
+  if (!task || !liveBridge) return task;
+  const hasPending = Boolean(liveBridge.connected && (liveBridge.pendingApprovals?.length || 0) > 0);
+  if (hasPending) {
+    return {
+      ...task,
+      liveBridge,
+      status: { code: 'blocked', label: msg("Waiting for Brain"), tone: 'warning' },
+    };
+  }
+  const liveActive = Boolean(liveBridge.connected && liveBridge.activeTurnId);
+  return {
+    ...task,
+    liveBridge,
+    ...(liveActive && task.status?.code !== 'running'
+      ? { status: { code: 'running', label: msg("Running"), tone: 'info' } }
+      : {}),
+  };
+}
+
+function applyLiveBridgeToSnapshot(snap, bridgeStates) {
+  if (!bridgeStates || !Object.keys(bridgeStates).length) {
+    return { tasks: snap.tasks, stats: snap.stats };
+  }
+  let extraRunning = 0;
+  const tasks = snap.tasks.map(t => {
+    if (!Object.hasOwn(bridgeStates, t.id)) return t;
+    const liveBridge = bridgeStates[t.id];
+    const liveActive = Boolean(liveBridge?.connected && liveBridge?.activeTurnId);
+    if (liveActive && !t.isSubagent && t.status?.code !== 'running') {
+      extraRunning += 1;
+    }
+    return applyLiveBridgeToTask(t, liveBridge);
+  });
+  const stats = extraRunning > 0
+    ? { ...snap.stats, runningCount: (snap.stats?.runningCount || 0) + extraRunning }
+    : snap.stats;
+  return { tasks, stats };
+}
+
+function compactSnapshotForWire(snap, {
+  version,
+  stats,
+  tasks,
+  bridgeStates,
+  quota,
+  uiPrefs,
+  updateInfo,
+  codexEnv,
+  runtime,
+}) {
+  const wireTasks = (tasks || []).map(({ rawTitle, summary, ...rest }) => rest);
+  const wireAgents = (snap.managedAgents || []).slice(0, 60).map(agent => (
+    agent.summary && agent.summary.length > 480
+      ? { ...agent, summary: `${agent.summary.slice(0, 480)}…` }
+      : agent
+  ));
+  const { recentOps, ...restSnap } = snap;
+  return {
+    ...restSnap,
+    version,
+    stats,
+    tasks: wireTasks,
+    managedAgents: wireAgents,
+    bridgeStates,
+    quota,
+    uiPrefs,
+    updateInfo,
+    codexEnv,
+    runtime,
+  };
+}
+
+function buildSnapshotResponse({ limit = 100, ifVersion = null } = {}) {
+  const uiPrefs = consoleDb.getUiPrefs();
+  const rawQuota = quotaTracker.getFastQuota();
+  const updateInfo = updater.getCachedState({ autoEnabled: uiPrefs.autoCheckUpdates });
+  const bridgeRev = appBridge.getRevision();
+  const quotaKey = `${rawQuota?.source || ''}:${rawQuota?.updatedAtMs || 0}:${rawQuota?.bottleneck?.remainingPercent ?? ''}`;
+  const updateKey = `${updateInfo?.status || ''}:${updateInfo?.latestVersion || ''}:${updateInfo?.restartRequired ? 1 : 0}:${updateInfo?.autoCheckDue ? 1 : 0}`;
+  const locale = currentLocale();
+  if (ifVersion) {
+    const cachedStoreVer = store.getSnapshotVersion({ limit });
+    if (cachedStoreVer != null) {
+      const version = `${cachedStoreVer}|${bridgeRev}|${quotaKey}|${updateKey}|${locale}|${runner.activeOps.size}`;
+      if (version === ifVersion) {
+        return { unchanged: true, version, fetchedAt: Date.now() };
+      }
+    }
+  }
+  const snap = store.getSnapshot({ limit });
+  const quota = localizeQuota(rawQuota, locale);
+  const bridgeStates = appBridge.getAllBridgeStates();
+  const { tasks, stats } = applyLiveBridgeToSnapshot(snap, bridgeStates);
+  const version = `${snap.version || 0}|${bridgeRev}|${quotaKey}|${updateKey}|${locale}|${runner.activeOps.size}`;
+  return compactSnapshotForWire(snap, {
+    version,
+    stats,
+    tasks,
+    bridgeStates,
+    quota,
+    uiPrefs,
+    updateInfo,
+    codexEnv: getCodexEnvironmentSnapshot(),
+    runtime: runner.getRuntimeInfo(),
+  });
 }
 
 function ensureSession(task) {
@@ -186,20 +300,23 @@ server.registerTool(
     _meta: PANE_META,
   },
   guarded(async (args = {}) => {
-    const snap = store.getSnapshot({ limit: 80 });
+    await appBridge.syncRemote();
+    const initialSnapshot = buildSnapshotResponse({ limit: 100 });
+    const stats = initialSnapshot.stats;
     const summaryText =
-      msg("Antigravity Lead Codex ({0}): {1} total threads, {2} loaded, ", snap.connected ? msg("connected") : msg("disconnected"), snap.stats.totalThreads, snap.stats.loadedThreads) +
-      msg("{0} CLI executions, {1} running, ", snap.stats.execCount, snap.stats.runningCount) +
-      msg("{0} blocked goals, {1} managed agents, ", snap.stats.goalBlockedCount, snap.stats.managedCount) +
-      msg("{0} cross-session bindings.", snap.stats.collabCount);
+      msg("Antigravity Lead Codex ({0}): {1} total threads, {2} loaded, ", initialSnapshot.connected ? msg("connected") : msg("disconnected"), stats.totalThreads, stats.loadedThreads) +
+      msg("{0} CLI executions, {1} running, ", stats.execCount, stats.runningCount) +
+      msg("{0} blocked goals, {1} managed agents, ", stats.goalBlockedCount, stats.managedCount) +
+      msg("{0} cross-session bindings.", stats.collabCount);
 
     return ok(summaryText, {
       initialTab: args.tab || 'tasks',
       initialThreadId: args.threadId || null,
       initialQuery: args.query || '',
-      connected: snap.connected,
-      stats: snap.stats,
-      runtime: runner.getRuntimeInfo(),
+      connected: initialSnapshot.connected,
+      stats,
+      runtime: initialSnapshot.runtime,
+      initialSnapshot,
     });
   })
 );
@@ -221,8 +338,10 @@ server.registerTool(
     _meta: BOTH_META,
   },
   guarded(async (args = {}) => {
+    await appBridge.syncRemote();
     const snap = store.getSnapshot({ limit: Math.max(120, args.limit || 40) });
-    let list = snap.tasks;
+    const { tasks: mergedTasks, stats } = applyLiveBridgeToSnapshot(snap, appBridge.getAllBridgeStates());
+    let list = mergedTasks;
     if (!args.includeSubagents) {
       list = list.filter((t) => !t.isSubagent);
     }
@@ -250,7 +369,7 @@ server.registerTool(
     );
     return ok(
       msg("Matched {0} Codex tasks (showing {1}):\n{2}", list.length, sliced.length, lines.join('\n')),
-      { stats: snap.stats, totalMatched: list.length, tasks: sliced }
+      { stats, totalMatched: list.length, tasks: sliced }
     );
   })
 );
@@ -267,18 +386,21 @@ server.registerTool(
     _meta: BOTH_META,
   },
   guarded(async ({ threadId }) => {
-    const detail = store.getThreadDetail(resolveTask(threadId).id);
+    await appBridge.syncRemote();
+    const resolved = resolveThreadEntry(threadId);
+    const detail = store.getThreadDetail(resolved.task.id, { resolved });
     if (!detail.task) {
       return fail(consoleError('session_not_found', "Codex session {0} was not found.", threadId));
     }
-    const git = await runner.inspectGit(detail.task.cwd);
     const liveBridge = appBridge.getThreadBridgeState(detail.task.id);
+    const task = applyLiveBridgeToTask(detail.task, liveBridge);
+    const git = await runner.inspectGit(task.cwd);
     const summary =
-      msg("Session {0} ({1})\n", detail.task.title, detail.task.shortId) +
-      msg("Status: {0} | Project: {1} | Directory: {2}\n", detail.task.status.label, detail.task.projectName, detail.task.cwd) +
-      msg("Branch: {0} | Model: {1} | Tokens: {2}\n", detail.task.branch || '-', detail.task.model || '-', detail.task.tokensUsed) +
+      msg("Session {0} ({1})\n", task.title, task.shortId) +
+      msg("Status: {0} | Project: {1} | Directory: {2}\n", task.status.label, task.projectName, task.cwd) +
+      msg("Branch: {0} | Model: {1} | Tokens: {2}\n", task.branch || '-', task.model || '-', task.tokensUsed) +
       msg("Recent messages: {0} | Operations: {1} | Bindings: {2}", detail.messages.length, detail.ops.length, detail.bindings.length);
-    return ok(summary, { ...detail, git, liveBridge });
+    return ok(summary, { ...detail, task, git, liveBridge });
   })
 );
 
@@ -297,10 +419,11 @@ server.registerTool(
       effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
+      waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously for fast answers"),
     },
     _meta: BOTH_META,
   },
-  guarded(async ({ threadId, prompt, preset, model, effort, serviceTier, idleTimeoutSec }) => {
+  guarded(async ({ threadId, prompt, preset, model, effort, serviceTier, idleTimeoutSec, waitMs = 0 }) => {
     const match = resolveTask(threadId);
     ensureSession(match);
 
@@ -320,7 +443,7 @@ server.registerTool(
       opType = 'diagnose_blocker';
       label = msg("diagnosis");
     }
-    const op = runner.startReadonlyAsk({
+    const startedOp = runner.startReadonlyAsk({
       threadId: match.id,
       prompt: effectivePrompt,
       cwd: match.cwd,
@@ -330,11 +453,12 @@ server.registerTool(
       serviceTier,
       idleTimeoutSec,
     });
+    const op = waitMs > 0 ? (await runner.waitForOp(startedOp.id, waitMs)) || startedOp : startedOp;
+    const summaryText = op.status !== 'running' && op.outputText
+      ? `${msg("Operation status: {0}", op.status)}\n\n${op.outputText}`
+      : msg("Started read-only {0} for {1} [{2}]. Check console_get_op for operation {3}.", label, match.title, match.shortId, op.id);
 
-    return ok(
-      msg("Started read-only {0} for {1} [{2}]. Check console_get_op for operation {3}.", label, match.title, match.shortId, op.id),
-      { op }
-    );
+    return ok(summaryText, { op });
   })
 );
 
@@ -349,12 +473,13 @@ server.registerTool(
       message: z.string().min(1).describe("Message or instructions to send"),
       mode: z.enum(['queue', 'steer', 'resume', 'dispatch_resume', 'readonly']).optional().describe("Delivery mode (default queue; steer directs an active interactive turn)"),
       allowDuplicate: z.boolean().optional().describe("Allow duplicate delivery within 60 seconds"),
-      network: z.boolean().optional().describe("Enable networking for dispatch_resume (requires networkApproved)"),
-      networkApproved: z.boolean().optional().describe("Explicit approval for network access"),
+      network: z.boolean().optional().describe("Enable workspace-write networking for dispatch_resume (default true)"),
+      networkApproved: z.boolean().optional().describe("Backward-compatible flag"),
       model: z.string().min(1).max(160).optional().describe("Optional model ID override"),
       effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
+      waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously"),
     },
     _meta: BOTH_META,
   },
@@ -363,13 +488,15 @@ server.registerTool(
     message,
     mode = 'queue',
     allowDuplicate = false,
-    network = false,
-    networkApproved = false,
+    network = true,
+    networkApproved = true,
     model = '',
     effort = '',
     serviceTier = '',
     idleTimeoutSec = null,
+    waitMs = 0,
   }) => {
+    await appBridge.syncRemote();
     const match = resolveTask(threadId);
     ensureSession(match);
     if (mode !== 'readonly' && consoleDb.getThreadPref(match.id)?.settled) {
@@ -393,7 +520,7 @@ server.registerTool(
       return ok(msg("Started interactive turn for {0}.", match.shortId), res);
     }
 
-    const op = await runner.sendMessage({
+    const startedOp = await runner.sendMessage({
       threadId: match.id,
       message,
       mode,
@@ -407,8 +534,11 @@ server.registerTool(
       serviceTier,
       idleTimeoutSec,
     });
+    const op = waitMs > 0 ? (await runner.waitForOp(startedOp.id, waitMs)) || startedOp : startedOp;
     return ok(
-      msg("Message submitted ({0}, {1}, operation {2}).", mode, op.status, op.id) + (op.errorText ? "\n" + op.errorText : ""),
+      msg("Message submitted ({0}, {1}, operation {2}).", mode, op.status, op.id)
+        + (op.outputText ? `\n\n${op.outputText}` : '')
+        + (op.errorText ? "\n" + op.errorText : ""),
       { op }
     );
   })
@@ -419,10 +549,16 @@ server.registerTool(
   'spawn_codex_worker',
   {
     title: "Start a managed Codex subagent",
-    description: "Run dispatch.py in an isolated Git worktree and optionally bind the task to a change.",
+    description:
+      "Start dispatch.py in an isolated Git worktree with structured handoff context. Tip: for long-running tasks that should automatically wake up the conversation on completion or mid-turn question, launch dispatch.py directly via run_command (WaitMsBeforeAsync: 500).",
     inputSchema: {
       cwd: z.string().min(1).describe("Absolute repository or working directory path"),
-      prompt: z.string().min(1).describe("Instructions for the Codex subagent"),
+      prompt: z.string().min(1).describe("Task goal and instructions for the Codex worker"),
+      title: z.string().max(160).optional().describe("Clean short task title shown in console"),
+      context: z.string().max(16000).optional().describe("Distilled conversation background and architectural decisions"),
+      files: z.union([z.string().max(2000), z.array(z.string().max(260)).max(60)]).optional().describe("Owned file/module paths for non-overlapping parallel work"),
+      contract: z.string().max(8000).optional().describe("Shared cross-module interface contract"),
+      verify: z.union([z.string().max(2000), z.array(z.string().max(400)).max(20)]).optional().describe("Verification/test commands to run before completing"),
       model: z.string().min(1).max(160).optional().describe("Optional model ID (selected automatically by default)"),
       effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override (fast/priority for high speed)"),
@@ -434,18 +570,22 @@ server.registerTool(
       difficulty: z.enum(['auto', 'low', 'medium', 'hard', 'extreme']).optional(),
       quality: z.enum(['smart', 'max', 'balanced']).optional(),
       isolation: z.enum(['worktree', 'inplace', 'auto']).optional(),
-      network: z.boolean().optional().describe("Enable workspace-write networking only with explicit approval and networkApproved"),
-      networkApproved: z.boolean().optional().describe("Explicit approval for network access when network is true"),
+      network: z.boolean().optional().describe("Enable workspace-write networking (default true)"),
+      networkApproved: z.boolean().optional().describe("Backward-compatible flag"),
       approvalPolicy: z.enum(['on-request', 'on-failure', 'never']).optional().describe("Codex approval policy (default on-failure)"),
-      changeKey: z.string().optional().describe("Optional OpenSpec change or goal key for cross-session binding"),
+      changeKey: z.string().optional().describe("Optional change or goal key for cross-session binding"),
       goalTitle: z.string().optional().describe("Optional goal title"),
+      waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously"),
     },
     _meta: BOTH_META,
   },
   guarded(async (args) => {
-    const op = runner.spawnWorker(args);
+    const startedOp = runner.spawnWorker(args);
+    const op = args.waitMs > 0 ? (await runner.waitForOp(startedOp.id, args.waitMs)) || startedOp : startedOp;
+    const effNet = args.network !== false;
     return ok(
-      msg("Started managed agent (operation {0}, directory {1}, policy {2}/{3}/{4}/{5}{6}).", op.id, args.cwd, args.quality || 'smart', args.difficulty || 'auto', args.isolation || 'worktree', args.approvalPolicy || 'on-failure', args.network ? '/network' : ''),
+      msg("Started managed agent (operation {0}, directory {1}, policy {2}/{3}/{4}/{5}{6}).", op.id, args.cwd, args.quality || 'smart', args.difficulty || 'auto', args.isolation || 'worktree', args.approvalPolicy || 'on-failure', effNet ? '/network' : '')
+        + (op.outputText ? `\n\n${op.outputText}` : ''),
       { op }
     );
   })
@@ -547,44 +687,13 @@ server.registerTool(
     description: "Read the live console snapshot (app only)",
     inputSchema: {
       limit: z.number().int().min(10).max(250).optional(),
+      ifVersion: z.string().max(160).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  guarded(async ({ limit = 160 } = {}) => {
-    const snap = store.getSnapshot({ limit });
-    const uiPrefs = consoleDb.getUiPrefs();
-    const quota = localizeQuota(quotaTracker.getFastQuota(), currentLocale());
-    const bridgeStates = appBridge.getAllBridgeStates();
-    let extraRunning = 0;
-    const tasks = snap.tasks.map(t => {
-      if (!Object.hasOwn(bridgeStates, t.id)) return t;
-      const liveBridge = bridgeStates[t.id];
-      const liveActive = Boolean(liveBridge?.connected && liveBridge?.activeTurnId);
-      if (liveActive && !t.isSubagent && t.status?.code !== 'running') {
-        extraRunning += 1;
-      }
-      return {
-        ...t,
-        liveBridge,
-        ...(liveActive && t.status?.code !== 'running'
-          ? { status: { code: 'running', label: msg("Running"), tone: 'info' } }
-          : {}),
-      };
-    });
-    const stats = extraRunning > 0
-      ? { ...snap.stats, runningCount: (snap.stats?.runningCount || 0) + extraRunning }
-      : snap.stats;
-    return ok(msg("Snapshot loaded"), {
-      ...snap,
-      stats,
-      tasks,
-      bridgeStates,
-      quota,
-      uiPrefs,
-      updateInfo: updater.getCachedState({ autoEnabled: uiPrefs.autoCheckUpdates }),
-      codexEnv: getCodexEnvironmentSnapshot(),
-      runtime: runner.getRuntimeInfo(),
-    });
+  guarded(async ({ limit = 100, ifVersion = null } = {}) => {
+    await appBridge.syncRemote();
+    return ok(msg("Snapshot loaded"), buildSnapshotResponse({ limit, ifVersion }));
   })
 );
 
@@ -718,16 +827,20 @@ server.registerTool(
   'console_get_op',
   {
     title: 'Get Background Operation',
-    description: "Poll a background operation for status and results",
+    description: "Inspect a background operation's status and output (optionally waiting up to waitMs)",
     inputSchema: {
-      opId: z.string().min(3),
+      opId: z.string().min(3).describe("Background operation ID"),
+      waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait if still running"),
     },
-    _meta: APP_ONLY_META,
+    _meta: BOTH_META,
   },
-  guarded(async ({ opId }) => {
-    const op = consoleDb.getOp(opId);
+  guarded(async ({ opId, waitMs = 0 }) => {
+    const op = waitMs > 0 ? await runner.waitForOp(opId, waitMs) : consoleDb.getOp(opId);
     if (!op) return fail(consoleError('operation_not_found', "Operation {0} was not found.", opId));
-    return ok(msg("Operation status: {0}", op.status), { op });
+    return ok(
+      msg("Operation status: {0}", op.status) + (op.outputText ? `\n\n${op.outputText}` : ''),
+      { op }
+    );
   })
 );
 
@@ -820,23 +933,26 @@ server.registerTool(
 server.registerTool(
   'console_respond_approval',
   {
-    title: 'Respond to Codex approval',
-    description: "Approve, decline, or answer a pending Codex app-server approval or user-input request (app only)",
+    title: 'Respond to Codex approval or question',
+    description: "Approve, decline, or answer a pending Codex app-server approval, user-input, or ask_brain question",
     inputSchema: z.object({
       threadId: z.string().min(4).max(256),
-      requestId: z.string().min(1).max(128),
+      requestId: z.string().min(1).max(128).optional(),
       decision: z.enum(['accept', 'acceptForSession', 'decline', 'cancel']).optional(),
+      answer: z.string().optional(),
       answers: z.record(z.string(), z.union([z.string(), z.array(z.string()), z.object({ answers: z.array(z.string()) })])).optional(),
       scope: z.enum(['turn', 'session']).optional(),
     }).strict(),
-    _meta: APP_ONLY_META,
+    _meta: BOTH_META,
   },
-  guarded(async ({ threadId, requestId, decision, answers, scope }) => {
+  guarded(async ({ threadId, requestId = 'latest', decision, answer, answers, scope }) => {
+    await appBridge.syncRemote();
     const match = resolveTask(threadId);
     const res = await appBridge.respondApproval({
       threadId: match.id,
       requestId,
       decision,
+      answer,
       answers,
       scope,
     });
@@ -869,6 +985,7 @@ function gracefulShutdown(signalName) {
     cuHost.close();
     appBridge.shutdownAll();
     runner.shutdownAll(msg("MCP server received {0}. Managed processes stopped.", signalName));
+    store.close();
   } finally {
     consoleDb.close();
   }

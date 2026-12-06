@@ -155,7 +155,9 @@ test('managed actions over MCP stdio', async t => {
         assert.ok(commands.some(args => args.includes('status')));
         assert.ok(commands.some(args => args.includes('--stat')));
         assert.ok(commands.some(args => args.includes('--name-only')));
-        assert.ok(commands.some(args => args.includes('--no-index')));
+        assert.ok(commands.some(args => args.includes('ls-tree')));
+        assert.ok(commands.some(args => args.includes('cat-file')));
+        assert.ok(!commands.some(args => args.includes('--no-index')));
         for (const args of commands) {
           assert.ok(args.includes('core.fsmonitor=false'), JSON.stringify(args));
           if (args.includes('diff')) {

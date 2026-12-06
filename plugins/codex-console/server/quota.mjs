@@ -96,34 +96,66 @@ function normalizeRateLimitsPayload(rl, extra = {}) {
   };
 }
 
+function isDateDirName(name, depth) {
+  if (depth === 0) return /^\d{4}$/.test(name);
+  if (depth === 1 || depth === 2) return /^\d{2}$/.test(name);
+  return false;
+}
+
+function statMtime(p) {
+  try {
+    return fs.statSync(p).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
 function collectRecentRollouts(dir, limit = 10) {
-  if (!fs.existsSync(dir)) return [];
+  if (!fs.existsSync(dir)) return { files: [], watchedDirs: [[dir, -1]] };
   const files = [];
+  const watchedDirs = [];
+  const seenDirs = new Set();
+  const trackDir = (d) => {
+    if (seenDirs.has(d)) return;
+    seenDirs.add(d);
+    watchedDirs.push([d, statMtime(d)]);
+  };
+
   const walk = (d, depth = 0) => {
     if (depth > 4) return;
+    trackDir(d);
     let entries;
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
       return;
     }
+    const subdirs = [];
+    const jsonls = [];
     for (const e of entries) {
+      if (e.isDirectory()) subdirs.push(e);
+      else if (e.isFile() && e.name.endsWith('.jsonl')) jsonls.push(e);
+    }
+    for (const e of jsonls) {
       const full = path.join(d, e.name);
-      if (e.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (e.isFile() && e.name.endsWith('.jsonl')) {
-        try {
-          const st = fs.statSync(full);
-          files.push({ path: full, mtimeMs: st.mtimeMs });
-        } catch {
-          // ignore
-        }
+      try {
+        const st = fs.statSync(full);
+        files.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        // ignore
       }
+    }
+    // Descend newest date directories first so large session histories stop early
+    subdirs.sort((a, b) => b.name.localeCompare(a.name));
+    const allDateDirs = subdirs.length > 0 && subdirs.every(e => isDateDirName(e.name, depth));
+    for (const e of subdirs) {
+      walk(path.join(d, e.name), depth + 1);
+      if (allDateDirs && files.length >= limit) break;
     }
   };
   walk(dir, 0);
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return files.slice(0, limit);
+  return { files: files.slice(0, limit), watchedDirs };
 }
 
 function readTailLines(filePath, maxBytes = 128 * 1024) {
@@ -154,19 +186,21 @@ export function clearRolloutQuotaCache() {
   rolloutCache.clear();
 }
 
+function watchedDirsUnchanged(watchedDirs) {
+  if (!Array.isArray(watchedDirs) || !watchedDirs.length) return false;
+  for (const [dirPath, prevMtime] of watchedDirs) {
+    if (statMtime(dirPath) !== prevMtime) return false;
+  }
+  return true;
+}
+
 export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = false } = {}) {
   const sessionsDir = path.join(codexHome, 'sessions');
   const now = Date.now();
-  let dirMtimeMs = 0;
-  try {
-    dirMtimeMs = fs.statSync(sessionsDir).mtimeMs;
-  } catch {
-    dirMtimeMs = 0;
-  }
 
   const cached = rolloutCache.get(sessionsDir);
-  if (!bypassCache && cached && now - cached.cachedAtMs < ROLLOUT_CACHE_TTL_MS && cached.dirMtimeMs === dirMtimeMs) {
-    // Also verify the source rollout file itself has not changed
+  if (!bypassCache && cached && now - cached.cachedAtMs < ROLLOUT_CACHE_TTL_MS && watchedDirsUnchanged(cached.watchedDirs)) {
+    // Verify the source rollout file itself has not changed
     if (!cached.sourceFile) return cached.value;
     try {
       const st = fs.statSync(cached.sourceFile);
@@ -178,7 +212,7 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = fa
     }
   }
 
-  const rollouts = collectRecentRollouts(sessionsDir, 10);
+  const { files: rollouts, watchedDirs } = collectRecentRollouts(sessionsDir, 10);
   for (const file of rollouts) {
     const lines = readTailLines(file.path);
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -194,14 +228,12 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = fa
           updatedAtMs: Number.isNaN(tsMs) ? file.mtimeMs : tsMs,
         });
         if (normalized) {
-          let sourceSize = 0;
-          try { sourceSize = fs.statSync(file.path).size; } catch { /* ignore */ }
           rolloutCache.set(sessionsDir, {
             cachedAtMs: now,
-            dirMtimeMs,
+            watchedDirs,
             sourceFile: file.path,
             sourceMtimeMs: file.mtimeMs,
-            sourceSize,
+            sourceSize: file.size ?? 0,
             value: normalized,
           });
           return normalized;
@@ -223,7 +255,7 @@ export function readQuotaFromRollouts(codexHome = CODEX_HOME, { bypassCache = fa
   };
   rolloutCache.set(sessionsDir, {
     cachedAtMs: now,
-    dirMtimeMs,
+    watchedDirs,
     sourceFile: null,
     sourceMtimeMs: 0,
     sourceSize: 0,
@@ -333,11 +365,12 @@ export function fetchQuotaFromAppServer(codexBin, env, timeoutMs = 5500, clientV
 }
 
 export class QuotaTracker {
-  constructor({ codexBin, env, codexHome = CODEX_HOME, clientVersion = DEFAULT_CLIENT_VERSION } = {}) {
+  constructor({ codexBin, env, codexHome = CODEX_HOME, clientVersion = DEFAULT_CLIENT_VERSION, appBridge = null } = {}) {
     this.codexBin = codexBin;
     this.env = env;
     this.codexHome = codexHome;
     this.clientVersion = clientVersion;
+    this.appBridge = appBridge;
     this.cachedLive = null;
     this.lastLiveAttemptMs = 0;
     this.inFlight = null;
@@ -348,17 +381,40 @@ export class QuotaTracker {
     if (this.cachedLive && now - this.cachedLive.updatedAtMs < CACHE_TTL_MS) {
       return this.cachedLive;
     }
+    const rolloutQuota = this.cachedLive || readQuotaFromRollouts(this.codexHome);
     if (now - this.lastLiveAttemptMs > CACHE_TTL_MS && !this.inFlight) {
-      this._triggerBackgroundRefresh();
+      if (rolloutQuota?.available) {
+        this.lastLiveAttemptMs = now;
+        const timer = setTimeout(() => { this._triggerBackgroundRefresh(); }, 1500);
+        timer.unref?.();
+      } else {
+        this._triggerBackgroundRefresh();
+      }
     }
-    if (this.cachedLive) return this.cachedLive;
-    return readQuotaFromRollouts(this.codexHome);
+    return rolloutQuota;
+  }
+
+  async _fetchLiveRateLimits() {
+    if (this.appBridge?.isConnected?.()) {
+      const result = await this.appBridge.queryRateLimits(5500);
+      if (result && typeof result === 'object') {
+        const rl = result.rateLimits || result.rateLimitsByLimitId?.codex;
+        const resetCreditsAvailable = result.rateLimitResetCredits?.availableCount || 0;
+        const normalized = normalizeRateLimitsPayload(rl, {
+          source: 'live',
+          resetCreditsAvailable,
+          updatedAtMs: Date.now(),
+        });
+        if (normalized?.available) return normalized;
+      }
+    }
+    return fetchQuotaFromAppServer(this.codexBin, this.env, 5500, this.clientVersion);
   }
 
   async refreshLive() {
     if (this.inFlight) return this.inFlight;
     this.lastLiveAttemptMs = Date.now();
-    this.inFlight = fetchQuotaFromAppServer(this.codexBin, this.env, 5500, this.clientVersion)
+    this.inFlight = this._fetchLiveRateLimits()
       .then((res) => {
         if (res && res.available) {
           this.cachedLive = res;

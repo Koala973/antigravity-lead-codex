@@ -165,6 +165,23 @@ else
   log "Installing Node.js dependencies and building codex-console UI..."
   (cd "$PLUGINS_DIR/codex-console" && PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" ci --no-audit --no-fund && "$NPM_BIN" run build:ui)
 fi
+"$NODE_BIN" -e '
+const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+const [mcpPath, nodeBin] = process.argv.slice(1);
+if (fs.existsSync(mcpPath)) {
+  const cfg = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+  const entry = cfg?.mcpServers?.codex_console;
+  if (entry) {
+    const home = os.homedir();
+    let realNode = nodeBin;
+    try { realNode = fs.realpathSync(nodeBin); } catch {}
+    const dirs = [path.dirname(realNode), path.dirname(nodeBin), path.join(home, ".local/bin"), path.join(home, ".npm-global/bin"), path.join(home, ".volta/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", ...(process.env.PATH || "").split(":").filter(Boolean)];
+    entry.command = realNode;
+    entry.env = { ...(entry.env || {}), PATH: [...new Set(dirs)].join(":") };
+    fs.writeFileSync(mcpPath, JSON.stringify(cfg, null, 2) + "\n");
+  }
+}
+' "$PLUGINS_DIR/codex-console/mcp_config.json" "$NODE_BIN"
 ok "codex-console installed."
 
 # 2. Install codex-auto-router & multi-agent-dispatch (full mode)
@@ -174,6 +191,20 @@ if [[ "$MODE" == "all" ]]; then
   cp -R "$SOURCE_DIR/plugins/codex-auto-router" "$PLUGINS_DIR/codex-auto-router"
   chmod +x "$PLUGINS_DIR/codex-auto-router/hooks/allow_dispatch.py"
   [[ -f "$PLUGINS_DIR/codex-auto-router/hooks/run_hook.mjs" ]] && chmod +x "$PLUGINS_DIR/codex-auto-router/hooks/run_hook.mjs"
+  "$NODE_BIN" -e '
+const fs = require("node:fs");
+const [hooksPath, nodeBin] = process.argv.slice(1);
+if (fs.existsSync(hooksPath)) {
+  const cfg = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+  const list = cfg?.["allow-multi-agent-dispatch"]?.PreToolUse?.[0]?.hooks;
+  if (Array.isArray(list) && list[0]) {
+    let realNode = nodeBin;
+    try { realNode = fs.realpathSync(nodeBin); } catch {}
+    list[0].command = `"${realNode}" "\${PLUGIN_ROOT}/hooks/run_hook.mjs"`;
+    fs.writeFileSync(hooksPath, JSON.stringify(cfg, null, 2) + "\n");
+  }
+}
+' "$PLUGINS_DIR/codex-auto-router/hooks.json" "$NODE_BIN"
   ok "codex-auto-router installed."
 
   log "Installing skill: multi-agent-dispatch -> $SKILLS_DIR/multi-agent-dispatch"

@@ -35,9 +35,11 @@ Visibility below reflects the registered `_meta.ui.visibility` values. **Model +
 | `open_codex_console` | UI entry point; no explicit visibility override | Open `aux_pane`/`global` UI and return a snapshot summary. Optional `tab` (`tasks`, `overview`, `subagents`, `collab`, `settings`), `threadId`, `query`. |
 | `list_codex_tasks` | Model + App | Search/filter tasks with `query`, `project`, `status`, `onlyExec`, `includeSubagents`, and `limit` (1–200). |
 | `get_codex_task_detail` | Model + App | Read one thread's goal, history, queue, operations, bindings, progress, live `app-server` bridge state, and Git inspection using `threadId`. |
-| `ask_codex_readonly` | Model + App | Start an ephemeral read-only question, blocker diagnosis, adversarial review, or rescue plan using `threadId`, optional `prompt`, `preset` (`diagnose_blocker`, `adversarial_review`, `rescue_plan`, `custom`), `model`, `effort`, `serviceTier`, and `idleTimeoutSec`. |
-| `send_codex_message` | Model + App | Send `message` to `threadId` in `queue`, `steer`, `resume`, `dispatch_resume`, or `readonly` mode. Supports `allowDuplicate`, `model`, `effort`, `serviceTier`, `idleTimeoutSec`; network on dispatch resume requires `network` plus `networkApproved`. |
-| `spawn_codex_worker` | Model + App | Start `dispatch.py run` with `cwd`, `prompt`, optional `model`, `effort`, `serviceTier`, `warmupMode`, `warmupPaths`, `idleTimeoutSec`, `preset` (`default` or `rescue`), `taskId`, `difficulty`, `quality`, `isolation`, `changeKey`, and `goalTitle`. `network` requires `networkApproved`; `approvalPolicy` accepts `on-request`, `on-failure`, or `never`. |
+| `ask_codex_readonly` | Model + App | Start an ephemeral read-only question, blocker diagnosis, adversarial review, or rescue plan using `threadId`, optional `prompt`, `preset` (`diagnose_blocker`, `adversarial_review`, `rescue_plan`, `custom`), `model`, `effort`, `serviceTier`, `idleTimeoutSec`, and `waitMs` (up to `25000`). |
+| `send_codex_message` | Model + App | Send `message` to `threadId` in `queue`, `steer`, `resume`, `dispatch_resume`, or `readonly` mode. Supports `allowDuplicate`, `model`, `effort`, `serviceTier`, `idleTimeoutSec`, `network` (default `true`), and `waitMs`. |
+| `spawn_codex_worker` | Model + App | Start `dispatch.py run` with `cwd`, `prompt`, structured handoff fields (`title`, `context`, `files`, `contract`, `verify`), optional `model`, `effort`, `serviceTier`, `warmupMode`, `warmupPaths`, `idleTimeoutSec`, `preset` (`default` or `rescue`), `taskId`, `difficulty`, `quality`, `isolation`, `network` (default `true`), `changeKey`, `goalTitle`, and `waitMs`. |
+| `console_get_op` | Model + App | Inspect one background operation's status and output by `opId` (with optional `waitMs` up to `25000`). |
+| `console_respond_approval` | Model + App | Submit `decision` (`accept`, `acceptForSession`, `decline`, `cancel`), `answer` (`ask_brain`), or `answers` (`userInput`) for a pending interaction on `threadId`. |
 | `console_stop_op` | Model + App | Stop the process group owned by background `opId`, with optional `reason`. |
 | `manage_collab_binding` | Model + App | `list`, `upsert`, `delete`, or `log_message` for Change/Goal-to-thread/task bindings. Inputs include `id`, `changeKey`, `goalTitle`, `threadId`, `taskId`, `ownerRole`, `status`, `repoPath`, `branch`, `notes`, `messageContent`, and `author` as required by the action. |
 | `console_ui_prefs` | Model + App | `get`, `save`, or `reset` plugin-local preferences: `locale`, `uiStyle`, `catEnabled`, `catLinkTaskStatus`, `progressCardEnabled`, `traceDisplayMode`, `autoCheckUpdates`, `defaultModel`, `defaultEffort`, `fastMode`, `warmupMode`, `idleTimeoutSec`, `notifySound`, and `autoSortNeedsAttention`. |
@@ -51,11 +53,9 @@ Visibility below reflects the registered `_meta.ui.visibility` values. **Model +
 | `console_check_update` | App | Check GitHub Releases for a newer version (cached for 6 hours unless `force: true`; honors `autoCheckUpdates` for silent checks). |
 | `console_apply_update` | App | Download the latest GitHub Release archive, verify `SHA256SUMS.txt` and archive paths/symlinks, update installed components (`codex-console` and installed companion router/skill) with rollback, and trigger live MCP hot-reload (deferred when active managed tasks or live turns are running). |
 | `console_toggle_pin` | App | Update `threadId` with optional `pinned`, `hidden`, `settled` (stops owned active runs and clears blocked alerts without modifying Codex databases), and `customTitle`. |
-| `console_get_op` | App | Poll one background operation by `opId`. |
 | `console_git_inspect` | App | Inspect a registered workspace by full `threadId` or matching `cwd`; include redacted inline patches. Optional `maxFiles` is 1–200 and `maxPatchBytes` is 1–131072. |
 | `console_start_interactive` | App | Start or resume a live bidirectional `codex app-server --stdio` turn with optional `threadId`, `cwd`, `prompt`, `model`, `effort`, `serviceTier`, `approvalPolicy`, and `sandbox`. |
 | `console_steer_turn` | App | Inject a mid-turn steering instruction (`input`) into an active `app-server` turn for `threadId` using `expectedTurnId`. |
-| `console_respond_approval` | App | Submit `decision` (`accept`, `acceptForSession`, `decline`, `cancel`) or `answers` for a pending command, file-change, permission, or user-input request (`requestId`) on `threadId`. |
 | `console_interrupt_turn` | App | Interrupt an active bidirectional `app-server` turn for `threadId`. |
 
 ### Console MCP server: managed action tools
@@ -93,28 +93,27 @@ All managed action tools below are **App-only** and operate on a full registered
 
 Workers cannot claim requests, submit evidence, mint credentials, or confirm manual handoffs. Host tools cannot be reached through the Worker proxy.
 
-## 3. Approval and execution policy
+## 3. Orchestration, reactive wakeup, and safety boundaries
 
-The normative collaboration rules are `plugins/codex-auto-router/rules/AGENTS.md`; `plugins/codex-auto-router/hooks.json` enables the hook through `node "${PLUGIN_ROOT}/hooks/run_hook.mjs"`. `skills/multi-agent-dispatch/scripts/dispatch.py` and the Console runner enforce the critical checks again at execution time.
+The normative collaboration rules are `plugins/codex-auto-router/rules/AGENTS.md`; `plugins/codex-auto-router/hooks.json` enables the hook through `node "${PLUGIN_ROOT}/hooks/run_hook.mjs"`. `skills/multi-agent-dispatch/scripts/dispatch.py` and the Console runner enforce workspace and secret boundaries at execution time.
 
-| Gate | Required behavior |
+| Rule | Required behavior |
 | --- | --- |
-| **1. Dispatch plan** | Before delegation, state `cwd`, isolation, network, difficulty, quality, and acceptance criteria in 3–6 lines. Wait unless the user explicitly requests direct execution of an offline Tier 1 task. |
-| **2. Network and external writes** | Explicit approval is required for network access, package installation, and writes to remote Git, documents, messages, databases, or production services. “Run directly” does not waive this gate. Use `--network --network-approved`, or `network: true` with `networkApproved: true`, only after approval. |
+| **1. Direct dispatch & reactive wakeup** | Once user requirements are aligned, launch `dispatch.py` (`run`, `batch`, `resume`, `reply`, `review`) via `run_command` (`WaitMsBeforeAsync: 500`) without pausing for pre-dispatch approval; partition parallel tasks along non-overlapping `--files` boundaries and pass structured handoff fields (`--title`, `--context`, `--files`, `--contract`, `--verify`). |
+| **2. Mid-turn `waiting_brain` escalation** | Answer technical/context questions (`ask_brain`, `userInput`) and routine workspace approvals directly via `dispatch.py reply`; escalate to the user ONLY on redlines or genuine product-direction ambiguity. |
 | **3. Explicit delegation** | When asked to delegate to Codex, perform at most three lightweight read-only checks. Report an unavailable route and offer host takeover or Codex integration repair; do not silently substitute another executor. |
-| **4. Merge and push** | Obtain explicit approval before merging/cherry-picking an `agy-worker/*` branch or pushing remotely. |
+| **4. Remote push** | Local branch merges may proceed automatically once tests pass and a heterogeneous `dispatch.py review` cross-review succeeds with zero blocking issues; obtain explicit approval before pushing to a remote repository (`git push`, enforced via `force_ask`) or deploying to production. |
 
 Additional invariants:
 
-- `dispatch.py run`, every `batch` manifest item, and `resume` enforce network approval. Resume defaults to offline even if the original task used the network.
-- Network requires `workspace-write`; filesystem isolation is not relaxed to `danger-full-access` by the dispatcher.
+- Managed `workspace-write` tasks enable networking by default (`--no-network` disables it, e.g. for `read-only` and `cu-recover` repairs). Filesystem isolation is never relaxed to `danger-full-access`.
 - Writable `--isolation auto` fails outside a Git repository with a `HEAD`. It never silently changes to inplace modification; the user must explicitly select `--isolation inplace`.
 - The approval policy is controlled and recorded: `on-request`, `on-failure` (default), or an explicit `never`.
-- Child environments are built from minimal allowlists. Unrelated host credentials are not inherited; additional environment names require `AGY_ALLOWED_ENV_VARS`.
+- Child environments are built from minimal allowlists (`build_exec_env()`). Unrelated host credentials are stripped; additional environment names require `AGY_ALLOWED_ENV_VARS`.
 - Console and dispatcher Git invocations disable `core.fsmonitor`; diff paths also disable external diff and textconv handlers. Workspace readers enforce physical path boundaries and redact sensitive content.
 - Operations have finite default timeouts and process-group/tree cleanup. The Console defaults to four concurrent managed operations; `console_stop_op` and `console_stop` expose explicit cancellation.
 
-The hook auto-allows only an unchained offline dispatcher invocation through the current Python interpreter and configured script. Network flags/manifests and worker-branch merges force confirmation; unsafe syntax, unknown commands, forbidden sandbox flags, and malformed input defer to standard approval.
+The hook auto-allows pure, unchained dispatcher invocations (`run`, `batch`, `resume`, `reply`, `review`, `status`, `health`, `cleanup`, `prune`, `cu-recover`) through a trusted absolute Python interpreter path and configured script, and forces confirmation (`force_ask`) on remote Git pushes (`git push`); unsafe syntax, unknown commands, forbidden sandbox flags, missing batch manifests, and malformed input defer to standard approval.
 
 ## 4. Localization, review, observability, and diagnostics
 
@@ -130,9 +129,10 @@ The hook auto-allows only an unchained offline dispatcher invocation through the
 
 | Command | Options relevant to safe use |
 | --- | --- |
-| `run` | `--cwd`, required `--prompt`, `--difficulty`, `--quality`, `--model`, `--effort`, `--service-tier` (`auto`, `standard`, `fast`, `priority`, `flex`), `--sandbox`, `--network`, `--network-approved`, `--approval-policy`, `--isolation`, `--warmup-mode` (`auto`, `copy`, `symlink`, `off`), `--warmup-paths`, `--timeout`, `--idle-timeout`, `--task-id`, `--result-file`, `--cu`, `--dry-run`. |
-| `batch` | `--manifest`, `--cwd`, `--quality`, `--network`, `--network-approved`, `--approval-policy`, `--max-concurrency`, `--timeout`, `--dry-run`. Each manifest item is validated independently. |
-| `resume` | `--task-id`/`--session-id`, `--cwd`, required `--prompt`, routing/sandbox options, `--service-tier`, `--network` or `--no-network`, `--network-approved`, `--approval-policy`, `--timeout`, `--idle-timeout`, `--result-file`, `--cu-repair`, `--dry-run`. |
+| `run` | `--cwd`, `--prompt` (or `--brief-file`), structured handoff options (`--title`, `--context`, `--files`, `--contract`, `--verify`), `--difficulty`, `--quality`, `--model`, `--effort`, `--service-tier` (`auto`, `standard`, `fast`, `priority`, `flex`), `--sandbox`, `--network` / `--no-network`, `--approval-policy`, `--isolation`, `--warmup-mode` (`auto`, `copy`, `symlink`, `off`), `--warmup-paths`, `--timeout`, `--idle-timeout`, `--task-id`, `--result-file`, `--cu`, `--dry-run`. |
+| `batch` | `--manifest`, `--cwd`, `--quality`, `--network` / `--no-network`, `--approval-policy`, `--max-concurrency`, `--timeout`, `--dry-run`. Validates non-overlapping `files` ownership across parallel writable items. |
+| `resume` | `--task-id`/`--session-id`, `--cwd`, required `--prompt`, routing/sandbox options, `--service-tier`, `--network` or `--no-network`, `--approval-policy`, `--timeout`, `--idle-timeout`, `--result-file`, `--cu-repair`, `--dry-run`. |
+| `reply` | `--task-id`/`--session-id`, `--request-id`, `--answer`, `--decision` (`accept`, `acceptForSession`, `decline`, `cancel`), `--steer`, `--timeout`, `--idle-timeout`, `--result-file`. |
 | `review` | `--task-id`, `--cwd`, routing options, `--service-tier`, `--adversarial`, `--approval-policy`, `--base`, `--uncommitted`, `--prompt`, `--timeout`, `--idle-timeout`, `--dry-run`. |
 | `status` | Optional `--task-id`. |
 | `health` | Check local Codex CLI, Git, Node, model cache, and report-schema readiness. |

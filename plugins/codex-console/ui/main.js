@@ -1,8 +1,12 @@
 import {
   App,
+  LATEST_PROTOCOL_VERSION,
+  McpUiHostStylesSchema,
+  McpUiInitializeResultSchema,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { renderPixelCat } from './cat-pet.js';
 import { annotateHunkLines, diffKey, formatInlineReviewBundle, selectedPatch, splitPatch } from './diff.js';
@@ -11,7 +15,7 @@ import { DEFAULT_LOCALE, normalizeLocale, translate } from '../shared/i18n.mjs';
 import { parseReleaseNotes } from '../shared/release-notes.mjs';
 import { version as APP_VERSION } from '../package.json';
 
-const app = new App({ name: 'Antigravity Lead Codex', version: APP_VERSION }, {});
+const app = new App({ name: 'Antigravity Lead Codex', version: APP_VERSION }, {}, { autoResize: false });
 const SLEEP_IDLE_MS = 12 * 60 * 1000;
 const TRACE_LABELS = new Map([
   ['reasoning', 'Reasoning'], ['commandExecution', 'Command'], ['mcpToolCall', 'Tool'],
@@ -138,7 +142,10 @@ const state = {
   toastTimer: null,
   autoRefreshTimer: null,
   liveRefreshTimer: null,
-  lastPollMs: 12_000,
+  lastPollMs: 5_000,
+  snapshotVersion: null,
+  lastDetailSig: null,
+  resizeRaf: null,
 };
 
 // ---------------- Formatters ----------------
@@ -158,6 +165,7 @@ function t(english, values) {
 
 const statuses = new Map([
   ['running', 'Running'], ['goal_active', 'Goal in progress'], ['blocked', 'Blocked'],
+  ['waiting_brain', 'Waiting for Brain'],
   ['limited', 'Quota limited'], ['paused', 'Paused'], ['complete', 'Completed'],
   ['completed', 'Completed'], ['exec_done', 'Completed'], ['archived', 'Archived'],
   ['failed', 'Failed'], ['timed_out', 'Timed out'], ['partial', 'Partially completed'],
@@ -275,9 +283,15 @@ function quotaWindowLabel(window) {
   return t('{count}-hour quota', { count: Math.max(1, Math.round(minutes / 60)) });
 }
 
+const MD_CACHE = new Map();
+const MAX_MD_CACHE = 400;
+
 function renderMd(text) {
   if (!text) return '';
-  const lines = String(text).split('\n');
+  const key = String(text);
+  const cached = MD_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const lines = key.split('\n');
   let html = '';
   let inList = false;
   let inCode = false;
@@ -377,6 +391,11 @@ function renderMd(text) {
   }
   flush();
   if (inCode && codeBuf.length) html += `<pre>${esc(codeBuf.join('\n'))}</pre>`;
+  if (MD_CACHE.size >= MAX_MD_CACHE) {
+    const oldest = MD_CACHE.keys().next().value;
+    if (oldest !== undefined) MD_CACHE.delete(oldest);
+  }
+  MD_CACHE.set(key, html);
   return html;
 }
 
@@ -554,11 +573,15 @@ async function triggerRescuePlan(task) {
 // ---------------- Server RPC ----------------
 
 let demoBackend = null;
+let hostConnectPromise = null;
 
 async function callTool(name, args = {}) {
   if (state.disposed) throw new Error('Console view is closed');
   if (state.demoMode && demoBackend) {
     return demoBackend.handleTool(name, args);
+  }
+  if (hostConnectPromise) {
+    await hostConnectPromise;
   }
   const res = await app.callServerTool({ name, arguments: args });
   if (res?.isError) {
@@ -575,74 +598,134 @@ async function callTool(name, args = {}) {
   return res?.structuredContent ?? {};
 }
 
-async function refreshSnapshot({ silent = false } = {}) {
+function taskDetailSignature(task) {
+  if (!task) return '';
+  return [
+    task.id,
+    task.status?.code || '',
+    task.updatedAtMs || 0,
+    task.tokensUsed || 0,
+    task.queuedCount || 0,
+    task.runningOpsCount || 0,
+    task.latestTurnStatus || '',
+    task.latestReply || '',
+    task.title || '',
+    task.pinned ? 1 : 0,
+    task.settled ? 1 : 0,
+    task.bindingCount || 0,
+    task.liveBridge?.updatedAtMs || 0,
+    task.liveBridge?.activeTurnId || '',
+    task.liveBridge?.pendingApprovals?.length || 0,
+  ].join('|');
+}
+
+async function applySnapshotPayload(data, { silent = false, prefsRevision = state.prefsRevision } = {}) {
+  state.snapshotVersion = typeof data?.version === 'string' ? data.version : null;
+  state.connected = Boolean(data.connected);
+  state.health = data.health || null;
+  state.stats = data.stats || state.stats;
+  state.tasks = data.tasks || [];
+  state.managedAgents = data.managedAgents || [];
+  state.bindings = data.bindings || [];
+  state.analytics = data.analytics || null;
+  state.runtime = data.runtime || {};
+  state.codexEnv = data.codexEnv || null;
+  trackTaskTransitions(state.tasks);
+  if (data.uiPrefs && !state.savingPrefs && prefsRevision === state.prefsRevision) {
+    state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs, locale: normalizeLocale(data.uiPrefs.locale) };
+  }
+  if (data.updateInfo && !state.applyingUpdate) {
+    state.updateInfo = data.updateInfo;
+  }
+  if (state.stats.runningCount || state.stats.runningOpsCount || state.stats.goalBlockedCount) {
+    state.lastCatWakeMs = Date.now();
+  }
+  if (data.quota) state.quota = data.quota;
+
+  if (
+    data.updateInfo?.autoCheckDue &&
+    state.uiPrefs.autoCheckUpdates &&
+    !state.autoUpdateCheckedSession &&
+    !state.checkingUpdate &&
+    !state.applyingUpdate
+  ) {
+    state.autoUpdateCheckedSession = true;
+    void checkPluginUpdates({ force: false, silent: true });
+  }
+
+  if (state.selectedThreadId && !state.tasks.some((t) => t.id === state.selectedThreadId)) {
+    const redirected = state.tasks.find((t) => t.dispatchTask?.taskId === state.selectedThreadId);
+    if (redirected) state.selectedThreadId = redirected.id;
+  }
+  if (!state.selectedThreadId && state.tasks.length) {
+    const visible = state.tasks.filter((t) => !t.isSubagent && !t.hidden);
+    const pick =
+      visible.find((t) => t.isAgyDispatched && t.status.code === 'running') ||
+      visible.find((t) => t.pinned) ||
+      visible.find((t) => t.isAgyDispatched) ||
+      visible[0];
+    state.selectedThreadId = pick?.id || null;
+  }
+  if (!state.selectedAgentId && state.managedAgents.length) {
+    state.selectedAgentId = state.managedAgents[0].id;
+  }
+  if (!state.selectedBindingId && state.bindings.length) {
+    state.selectedBindingId = state.bindings[0].id;
+  }
+  if (state.selectedThreadId) {
+    const selTask = state.tasks.find(t => t.id === state.selectedThreadId) || null;
+    const nextSig = taskDetailSignature(selTask);
+    const isActiveTask = Boolean(
+      selTask && (
+        selTask.status?.code === 'running' ||
+        selTask.runningOpsCount > 0 ||
+        selTask.liveBridge?.activeTurnId
+      )
+    );
+    const shouldReloadDetail =
+      !silent ||
+      !state.selectedDetail ||
+      state.selectedDetail?.task?.id !== state.selectedThreadId ||
+      isActiveTask ||
+      state.detailSubTab === 'git' ||
+      nextSig !== state.lastDetailSig;
+    if (shouldReloadDetail) {
+      // Render task list first so first paint never blocks on detail + git status
+      render();
+      await loadThreadDetail(state.selectedThreadId, { silent: true });
+    }
+  }
+  scheduleAutoRefresh();
+  void refreshLiveEvents();
+}
+
+async function refreshSnapshot({ silent = false, conditional = false } = {}) {
   if (state.disposed || state.loadingSnapshot) return;
   state.loadingSnapshot = true;
   const prefsRevision = state.prefsRevision;
   if (!silent) render();
+  let skipRender = false;
   try {
-    const data = await callTool('console_snapshot', { limit: 180 });
-    state.connected = Boolean(data.connected);
-    state.health = data.health || null;
-    state.stats = data.stats || state.stats;
-    state.tasks = data.tasks || [];
-    state.managedAgents = data.managedAgents || [];
-    state.bindings = data.bindings || [];
-    state.analytics = data.analytics || null;
-    state.runtime = data.runtime || {};
-    state.codexEnv = data.codexEnv || null;
-    trackTaskTransitions(state.tasks);
-    if (data.uiPrefs && !state.savingPrefs && prefsRevision === state.prefsRevision) {
-      state.uiPrefs = { ...DEFAULT_UI_PREFS, ...data.uiPrefs, locale: normalizeLocale(data.uiPrefs.locale) };
+    const reqArgs = { limit: 100 };
+    if (conditional && state.snapshotVersion) reqArgs.ifVersion = state.snapshotVersion;
+    const data = await callTool('console_snapshot', reqArgs);
+    if (data?.unchanged) {
+      if (data.version) state.snapshotVersion = data.version;
+      skipRender = true;
+      if (state.selectedThreadId && !state.selectedDetail) {
+        skipRender = false;
+        await loadThreadDetail(state.selectedThreadId, { silent: true });
+      }
+      scheduleAutoRefresh();
+      void refreshLiveEvents();
+      return;
     }
-    if (data.updateInfo && !state.applyingUpdate) {
-      state.updateInfo = data.updateInfo;
-    }
-    if (state.stats.runningCount || state.stats.runningOpsCount || state.stats.goalBlockedCount) {
-      state.lastCatWakeMs = Date.now();
-    }
-    if (data.quota) state.quota = data.quota;
-
-    if (
-      data.updateInfo?.autoCheckDue &&
-      state.uiPrefs.autoCheckUpdates &&
-      !state.autoUpdateCheckedSession &&
-      !state.checkingUpdate &&
-      !state.applyingUpdate
-    ) {
-      state.autoUpdateCheckedSession = true;
-      void checkPluginUpdates({ force: false, silent: true });
-    }
-
-    if (state.selectedThreadId && !state.tasks.some((t) => t.id === state.selectedThreadId)) {
-      const redirected = state.tasks.find((t) => t.dispatchTask?.taskId === state.selectedThreadId);
-      if (redirected) state.selectedThreadId = redirected.id;
-    }
-    if (!state.selectedThreadId && state.tasks.length) {
-      const visible = state.tasks.filter((t) => !t.isSubagent && !t.hidden);
-      const pick =
-        visible.find((t) => t.isAgyDispatched && t.status.code === 'running') ||
-        visible.find((t) => t.pinned) ||
-        visible.find((t) => t.isAgyDispatched) ||
-        visible[0];
-      state.selectedThreadId = pick?.id || null;
-    }
-    if (!state.selectedAgentId && state.managedAgents.length) {
-      state.selectedAgentId = state.managedAgents[0].id;
-    }
-    if (!state.selectedBindingId && state.bindings.length) {
-      state.selectedBindingId = state.bindings[0].id;
-    }
-    if (state.selectedThreadId) {
-      await loadThreadDetail(state.selectedThreadId, { silent: true });
-    }
-    scheduleAutoRefresh();
-    void refreshLiveEvents();
+    await applySnapshotPayload(data, { silent, prefsRevision });
   } catch (err) {
     if (!silent) showToast(err.message, 'error');
   } finally {
     state.loadingSnapshot = false;
-    render();
+    if (!skipRender) render();
   }
 }
 
@@ -776,6 +859,8 @@ async function loadThreadDetail(threadId, { silent = false } = {}) {
       resolvedId = detail.task.id;
     }
     state.selectedDetail = detail;
+    const matchedTask = state.tasks.find(t => t.id === resolvedId) || detail?.task;
+    state.lastDetailSig = taskDetailSignature(matchedTask);
     markTaskRead(resolvedId, Math.max(Date.now(), Number(detail?.task?.updatedAtMs || 0)));
   } catch (err) {
     if (!silent && request === state.detailRequest && state.selectedThreadId === threadId) showToast(err.message, 'error');
@@ -840,8 +925,9 @@ function waitForOpPoll(ms) {
 }
 
 async function pollOp(opId, threadId) {
-  for (let i = 0; i < 60 && !state.disposed; i++) {
-    await waitForOpPoll(2500);
+  for (let i = 0; i < 120 && !state.disposed; i++) {
+    const delayMs = i < 4 ? 400 : i < 12 ? 750 : 1200;
+    await waitForOpPoll(delayMs);
     if (state.disposed) return;
     try {
       const { op } = await callTool('console_get_op', { opId });
@@ -1046,7 +1132,7 @@ function composerModeFor(task) {
   return state.composerMode === 'dispatch_resume' && !task.dispatchTask ? 'resume' : state.composerMode;
 }
 
-async function respondToApproval(threadId, requestId, { decision, answers } = {}) {
+async function respondToApproval(threadId, requestId, { decision, answers, answer } = {}) {
   const key = `${threadId}:${requestId}`;
   if (state.approvalBusy.has(key)) return;
   state.approvalBusy.add(key);
@@ -1057,6 +1143,7 @@ async function respondToApproval(threadId, requestId, { decision, answers } = {}
       requestId,
       ...(decision ? { decision } : {}),
       ...(answers ? { answers } : {}),
+      ...(answer !== undefined ? { answer } : {}),
     });
     if (res?.liveBridge) {
       if (state.selectedDetail?.task?.id === threadId) {
@@ -1546,11 +1633,13 @@ function mergeLiveBridgeProgress(progress, liveBridge) {
   const completedSteps = steps.filter(s => s.status === 'done').length;
   const deltaLines = String(liveBridge?.lastDeltaText || '').trim().split('\n').map(l => l.trim()).filter(Boolean);
   const liveAction = livePlan?.explanation || deltaLines[deltaLines.length - 1] || progress?.currentAction || '';
+  const hasPending = Boolean(liveBridge?.pendingApprovals?.length);
+  const hasAskBrain = Boolean(liveBridge?.pendingApprovals?.some(item => item.kind === 'askBrain'));
   return {
     ...(progress || {}),
-    statusCode: liveActive ? 'running' : (progress?.statusCode || 'idle'),
-    statusTone: liveActive ? 'info' : (progress?.statusTone || 'muted'),
-    statusLabel: liveActive ? t('Running') : (progress?.statusLabel || ''),
+    statusCode: hasPending ? 'blocked' : liveActive ? 'running' : (progress?.statusCode || 'idle'),
+    statusTone: hasPending ? 'warning' : liveActive ? 'info' : (progress?.statusTone || 'muted'),
+    statusLabel: hasPending ? (hasAskBrain ? t('Waiting for Brain') : (progress?.statusLabel || t('Blocked'))) : liveActive ? t('Running') : (progress?.statusLabel || ''),
     summary: livePlan?.explanation || progress?.summary || liveAction || t('Running'),
     currentAction: liveAction.slice(0, 180),
     steps,
@@ -1566,12 +1655,15 @@ function renderProgressCard(progress, threadId) {
   const expanded = state.progressExpandedByThread.get(threadId) ?? (running && window.innerWidth > 640);
   const marks = { done: '✓', in_progress: '●', failed: '✕', pending: '○' };
   const labels = { done: t('Completed'), in_progress: t('In progress'), failed: t('Failed'), pending: t('Pending') };
+  const badgeText = progress.statusLabel && (progress.statusLabel === 'Waiting for Brain' || progress.statusLabel === t('Waiting for Brain'))
+    ? t('Waiting for Brain')
+    : statusLabel(statusCode, progress.statusLabel);
   return `
     <div class="progress-dock ${running && !expanded ? 'is-sticky' : ''}">
       <section class="progress-card" aria-label="${t('Task progress')}">
         ${hasSteps ? `<button type="button" class="progress-head" id="btnToggleProgress" aria-expanded="${expanded}">` : '<div class="progress-head static">'}
           <span class="status-dot ${dotClass(statusCode)}" aria-hidden="true"></span>
-          <span class="progress-badge tone-${esc(progress.statusTone)}">${esc(statusLabel(statusCode, progress.statusLabel))}</span>
+          <span class="progress-badge tone-${esc(progress.statusTone)}">${esc(badgeText)}</span>
           <div class="progress-copy">
             <span class="progress-summary">${esc(summary)}</span>
             ${running && currentAction && currentAction !== summary ? `<div class="progress-live">${esc(currentAction)}</div>` : ''}
@@ -1896,7 +1988,7 @@ function renderTaskActions(threadId, status, worktree) {
   const button = (action, label, tone) => `<button type="button" class="text-btn ${tone}"
     id="task-action-${action}" data-task-action="${action}" data-task-thread="${esc(threadId)}"
     ${state.taskActions.has(taskActionKey(action, threadId)) ? 'disabled' : ''}>${t(label)}</button>`;
-  if (status === 'running') return button('stop', 'Stop', 'danger');
+  if (status === 'running' || status === 'waiting_brain') return button('stop', 'Stop', 'danger');
   return worktree && !['cleaned', 'partial_cleaned'].includes(status)
     ? button('review', 'Run Code Review', 'violet') + button('clean', 'Clean Worktree', '')
     : '';
@@ -1953,8 +2045,23 @@ function renderChildThreadsStrip(childThreads) {
   </div>`;
 }
 
+function renderBriefStrip(brief) {
+  if (!brief || typeof brief !== 'object') return '';
+  const files = Array.isArray(brief.files) ? brief.files.filter(Boolean) : [];
+  const verify = Array.isArray(brief.verify) ? brief.verify.filter(Boolean) : [];
+  const contract = typeof brief.contract === 'string' ? brief.contract.trim() : '';
+  if (!files.length && !verify.length && !contract) return '';
+  return `<div class="ports-strip" aria-label="${t('Context brief')}">
+    ${files.length ? `<span class="meta-pill">${t('Owned files')}: ${esc(files.slice(0, 4).join(', '))}${files.length > 4 ? ` +${files.length - 4}` : ''}</span>` : ''}
+    ${verify.length ? `<span class="meta-pill">${t('Verification')}: ${esc(verify.join(' · ').slice(0, 80))}</span>` : ''}
+    ${contract ? `<span class="meta-pill" title="${esc(contract)}">${t('Shared contract')}: ${esc(contract.slice(0, 72))}${contract.length > 72 ? '…' : ''}</span>` : ''}
+  </div>`;
+}
+
 function renderPendingApprovals(liveBridge, task) {
-  const list = liveBridge?.pendingApprovals || [];
+  const list = liveBridge?.pendingApprovals?.length
+    ? liveBridge.pendingApprovals
+    : (task?.dispatchTask?.status === 'waiting_brain' ? (task.dispatchTask.pendingInteractions || []) : []);
   if (!list.length) return '';
   return `<div class="approval-stack" aria-label="${t('Approval required')}">
     ${list.map(item => {
@@ -1966,7 +2073,34 @@ function renderPendingApprovals(liveBridge, task) {
           ? t('File change approval')
           : item.kind === 'permissions'
             ? t('Permission request')
-            : t('Codex asks a question');
+            : item.kind === 'askBrain'
+              ? t('Brain question')
+              : t('Codex asks a question');
+      if (item.kind === 'askBrain') {
+        const saved = state.approvalAnswers.get(busyKey) || {};
+        const val = saved.answer ?? (item.options?.[0] || '');
+        return `<section class="approval-card kind-input" role="alert" data-approval-id="${esc(item.requestId)}">
+          <div class="approval-head">
+            <span class="status-dot blocked"></span>
+            <strong>${esc(heading)}</strong>
+          </div>
+          <div class="approval-question">
+            <div class="approval-q-title">${esc(item.question || '')}</div>
+            ${item.context ? `<pre class="approval-cmd">${esc(item.context)}</pre>` : ''}
+            ${item.options?.length ? `<div class="approval-opts">${item.options.map(opt => `
+              <button type="button" class="approval-opt-btn ${val === opt ? 'active' : ''}"
+                data-approval-opt="${esc(busyKey)}" data-qid="answer" data-val="${esc(opt)}" ${busy ? 'disabled' : ''}>
+                <span>${esc(opt)}</span>
+              </button>`).join('')}</div>` : ''}
+            <input type="text" class="approval-text-input"
+              data-approval-input="${esc(busyKey)}" data-qid="answer" value="${esc(val)}" placeholder="${t('Type an answer for Codex…')}" ${busy ? 'disabled' : ''} />
+          </div>
+          <div class="approval-actions">
+            <button type="button" class="solid-btn compact" data-approval-submit="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Send answer')}</button>
+            <button type="button" class="text-btn danger" data-approval-decision="decline" data-approval-id="${esc(item.requestId)}" data-approval-thread="${esc(task.id)}" ${busy ? 'disabled' : ''}>${t('Decline')}</button>
+          </div>
+        </section>`;
+      }
       if (item.kind === 'userInput') {
         const saved = state.approvalAnswers.get(busyKey) || {};
         const questionsHtml = (item.questions || []).map(q => {
@@ -2083,7 +2217,7 @@ function renderTaskDetailPane() {
           <div class="doc-title tip-trigger" id="btnRenameTask" data-tip="${t('Rename this task')}">${esc(task.title)}</div>
           <div class="doc-actions">
             ${task.dispatchTask ? renderTaskActions(task.id, task.dispatchTask.status, task.dispatchTask.isolation === 'worktree' && task.dispatchTask.worktreeExists !== false) : ''}
-            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : hasLiveTurn && task.dispatchTask?.status !== 'running' ? `<button class="text-btn danger tip-trigger tip-bottom-right" id="btnInterruptTurn" data-interrupt-turn="${esc(task.id)}" data-tip="${t('Interrupt the active live turn')}">${t('Stop')}</button>` : ''}
+            ${runningOp ? `<button class="text-btn danger tip-trigger tip-bottom-right" data-stop-op="${esc(runningOp.id)}" data-tip="${t('Stop the current background operation')}">${t('Stop')}</button>` : hasLiveTurn && task.dispatchTask?.status !== 'running' && task.dispatchTask?.status !== 'waiting_brain' ? `<button class="text-btn danger tip-trigger tip-bottom-right" id="btnInterruptTurn" data-interrupt-turn="${esc(task.id)}" data-tip="${t('Interrupt the active live turn')}">${t('Stop')}</button>` : ''}
             <button class="text-btn violet tip-trigger tip-bottom-right tip-wrap" id="btnDiagnoseBlocker" data-tip="${t('Inspect progress and blockers in a read-only fork')}">${t('Diagnostics')}</button>
             <button class="text-btn tip-trigger tip-bottom-right tip-wrap" id="btnOpenReadonlyModal" data-tip="${t('Ask a custom question in a read-only fork')}">${t('Read-only')}</button>
             <button class="icon-btn tip-trigger tip-bottom-right" id="btnDetailPin" data-tip="${task.pinned ? t('Unpin') : t('Pin this task')}">${task.pinned ? '★' : '☆'}</button>
@@ -2107,6 +2241,7 @@ function renderTaskDetailPane() {
           <button type="button" class="quick-pill" id="btnScanPorts" ${portsBusy ? 'disabled' : ''}>${portsBusy ? t('Scanning ports…') : t('Ports')}</button>
         </div>
         ${portsHtml}
+        ${renderBriefStrip(task.dispatchTask?.brief)}
         ${renderChildThreadsStrip(detail?.childThreads)}
       </header>
       ${approvalsHtml}
@@ -3588,8 +3723,16 @@ function bindEvents() {
       const requestId = el.dataset.approvalSubmit;
       const key = `${threadId}:${requestId}`;
       const liveBridge = state.selectedDetail?.liveBridge || selectedTask()?.liveBridge;
-      const req = liveBridge?.pendingApprovals?.find(item => item.requestId === requestId);
+      const pendingList = liveBridge?.pendingApprovals?.length
+        ? liveBridge.pendingApprovals
+        : (selectedTask()?.dispatchTask?.pendingInteractions || []);
+      const req = pendingList.find(item => item.requestId === requestId);
       const saved = { ...(state.approvalAnswers.get(key) || {}) };
+      if (req?.kind === 'askBrain') {
+        const answerText = saved.answer ?? req.options?.[0] ?? '';
+        respondToApproval(threadId, requestId, { decision: 'accept', answer: String(answerText) });
+        return;
+      }
       for (const q of req?.questions || []) {
         if (saved[q.id] === undefined && q.options?.[0]?.label) saved[q.id] = q.options[0].label;
       }
@@ -3884,14 +4027,35 @@ function scheduleAutoRefresh() {
     state.stats.runningCount > 0 ||
     state.stats.runningOpsCount > 0 ||
     active?.status?.code === 'running';
-  const ms = bridgeActive ? 2_500 : hot ? 4_000 : 12_000;
+  const ms = bridgeActive ? 800 : hot ? 1_500 : 5_000;
   if (state.autoRefreshTimer && state.lastPollMs === ms) return;
   if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
   state.lastPollMs = ms;
   state.autoRefreshTimer = setInterval(() => {
-    if (!state.modal && !state.sendingMessage) refreshSnapshot({ silent: true });
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!state.modal && !state.sendingMessage) refreshSnapshot({ silent: true, conditional: true });
   }, ms);
 }
+
+const onVisibilityChange = () => {
+  if (state.disposed) return;
+  if (document.visibilityState === 'visible' && !state.modal && !state.sendingMessage) {
+    refreshSnapshot({ silent: true, conditional: true });
+  }
+};
+
+const onWindowResize = () => {
+  if (state.disposed) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    render();
+    return;
+  }
+  if (state.resizeRaf) return;
+  state.resizeRaf = requestAnimationFrame(() => {
+    state.resizeRaf = null;
+    if (!state.disposed) render();
+  });
+};
 
 app.ontoolinput = () => {};
 
@@ -3906,7 +4070,10 @@ const globalKeyHandler = (e) => {
 app.onteardown = () => {
   state.disposed = true;
   document.removeEventListener('keydown', globalKeyHandler);
-  window.removeEventListener('resize', render);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  window.removeEventListener('resize', onWindowResize);
+  if (state.resizeRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(state.resizeRaf);
+  state.resizeRaf = null;
   clearInterval(state.autoRefreshTimer);
   clearInterval(state.liveRefreshTimer);
   clearTimeout(state.catReactionTimer);
@@ -3929,8 +4096,14 @@ app.ontoolresult = (result) => {
     if (sc.initialQuery) setSearchQuery(sc.initialQuery);
     if (sc.stats) state.stats = sc.stats;
     if (sc.connected !== undefined) state.connected = sc.connected;
+    if (sc.initialSnapshot && typeof sc.initialSnapshot === 'object') {
+      void applySnapshotPayload(sc.initialSnapshot, { silent: false }).then(() => {
+        if (!state.disposed) render();
+      });
+      return;
+    }
   }
-  refreshSnapshot();
+  refreshSnapshot({ conditional: Boolean(state.snapshotVersion) });
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -3941,6 +4114,113 @@ app.onhostcontextchanged = (ctx) => {
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+function sanitizeHostContext(rawCtx) {
+  if (!rawCtx || typeof rawCtx !== 'object' || Array.isArray(rawCtx)) return undefined;
+  const next = { ...rawCtx };
+  if (next.theme !== undefined && next.theme !== 'light' && next.theme !== 'dark') {
+    delete next.theme;
+  }
+  if (next.displayMode !== undefined && !['inline', 'fullscreen', 'pip'].includes(next.displayMode)) {
+    next.displayMode = 'inline';
+  }
+  if (next.platform !== undefined && !['web', 'desktop', 'mobile'].includes(next.platform)) {
+    next.platform = 'web';
+  }
+  if (next.styles && typeof next.styles === 'object' && !Array.isArray(next.styles)) {
+    const rawVars = next.styles.variables;
+    if (rawVars && typeof rawVars === 'object' && !Array.isArray(rawVars)) {
+      const safeVars = {};
+      for (const [key, val] of Object.entries(rawVars)) {
+        if (typeof val === 'string' && key.startsWith('--') && /^--[A-Za-z0-9_-]+$/.test(key)) {
+          try {
+            document?.documentElement?.style?.setProperty(key, val);
+          } catch { /* ignore */ }
+        }
+        if ((typeof val === 'string' || val === undefined) && McpUiHostStylesSchema.safeParse({ variables: { [key]: val } }).success) {
+          safeVars[key] = val;
+        }
+      }
+      next.styles = { ...next.styles, variables: safeVars };
+    }
+  }
+  return next;
+}
+
+function sanitizeIncomingRpcMessage(raw) {
+  if (!raw || typeof raw !== 'object' || raw.jsonrpc !== '2.0') return raw;
+  if (raw.method === 'ui/notifications/host-context-changed' && raw.params && typeof raw.params === 'object') {
+    return { ...raw, params: sanitizeHostContext(raw.params) || {} };
+  }
+  if (
+    raw.id !== undefined &&
+    raw.method === undefined &&
+    raw.result &&
+    typeof raw.result === 'object' &&
+    ('hostContext' in raw.result || 'hostCapabilities' in raw.result || 'protocolVersion' in raw.result)
+  ) {
+    const r = raw.result;
+    const candidate = {
+      ...r,
+      protocolVersion: typeof r.protocolVersion === 'string' && r.protocolVersion ? r.protocolVersion : LATEST_PROTOCOL_VERSION,
+      hostCapabilities: r.hostCapabilities && typeof r.hostCapabilities === 'object' && !Array.isArray(r.hostCapabilities) ? r.hostCapabilities : {},
+      hostInfo: {
+        name: typeof r.hostInfo?.name === 'string' && r.hostInfo.name ? r.hostInfo.name : 'Host',
+        version: typeof r.hostInfo?.version === 'string' && r.hostInfo.version ? r.hostInfo.version : '1.0.0',
+      },
+      ...(r.hostContext !== undefined ? { hostContext: sanitizeHostContext(r.hostContext) } : {}),
+    };
+    const checked = McpUiInitializeResultSchema.safeParse(candidate);
+    if (checked.success) return { ...raw, result: candidate };
+    return {
+      ...raw,
+      result: {
+        protocolVersion: LATEST_PROTOCOL_VERSION,
+        hostCapabilities: candidate.hostCapabilities,
+        hostInfo: candidate.hostInfo,
+        hostContext: candidate.hostContext?.theme ? { theme: candidate.hostContext.theme } : {},
+      },
+    };
+  }
+  return raw;
+}
+
+function createResilientTransport() {
+  const target = window.parent || window;
+  const transport = {
+    onclose: undefined,
+    onerror: undefined,
+    onmessage: undefined,
+    sessionId: undefined,
+    setProtocolVersion: undefined,
+    _listener: null,
+    async start() {
+      this._listener = (event) => {
+        if (window.parent && window.parent !== window && event.source === window) return;
+        if (!event.data || typeof event.data !== 'object' || event.data.jsonrpc !== '2.0') return;
+        const sanitized = sanitizeIncomingRpcMessage(event.data);
+        const parsed = JSONRPCMessageSchema.safeParse(sanitized);
+        if (parsed.success) {
+          this.onmessage?.(parsed.data);
+        } else {
+          this.onerror?.(new Error(`Invalid JSON-RPC message received: ${parsed.error.message}`));
+        }
+      };
+      window.addEventListener('message', this._listener);
+    },
+    async send(message) {
+      target.postMessage(message, '*');
+    },
+    async close() {
+      if (this._listener) {
+        window.removeEventListener('message', this._listener);
+        this._listener = null;
+      }
+      this.onclose?.();
+    },
+  };
+  return transport;
+}
 
 async function boot() {
   const params = new URLSearchParams(window.location?.search || '');
@@ -3966,7 +4246,7 @@ async function boot() {
     }
     document.documentElement.setAttribute('data-theme', theme);
     window.matchMedia('(max-width: 640px)').addEventListener('change', render);
-    window.addEventListener('resize', render);
+    window.addEventListener('resize', onWindowResize);
     document.addEventListener('keydown', globalKeyHandler);
     render();
     await refreshSnapshot();
@@ -3976,11 +4256,27 @@ async function boot() {
     return;
   }
 
-  await app.connect();
+  // Render shell immediately so the pane is never blank while awaiting host handshake
+  render();
+  let connectWarnTimer = setTimeout(() => {
+    if (state.disposed || state.connected || state.tasks.length) return;
+    const root = document?.getElementById('root');
+    if (root) {
+      root.innerHTML = `<div class="boot-loading"><div>${esc(t('Host bridge timed out. Reopen this pane or click Reconnect.'))}</div><button type="button" class="solid-btn" id="btnBootReconnect">${esc(t('Reconnect'))}</button></div>`;
+      document.getElementById('btnBootReconnect')?.addEventListener('click', () => window.location.reload());
+    }
+  }, 4500);
+  try {
+    hostConnectPromise = app.connect(createResilientTransport());
+    await hostConnectPromise;
+  } finally {
+    clearTimeout(connectWarnTimer);
+  }
   if (state.disposed) return;
   window.matchMedia('(max-width: 640px)').addEventListener('change', render);
-  window.addEventListener('resize', render);
+  window.addEventListener('resize', onWindowResize);
   document.addEventListener('keydown', globalKeyHandler);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   state.capabilities = app.getHostCapabilities() || {};
   const ctx = app.getHostContext();
   if (ctx?.theme) {
@@ -3989,7 +4285,9 @@ async function boot() {
   }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   render();
-  await refreshSnapshot();
+  if (!state.snapshotVersion) {
+    await refreshSnapshot();
+  }
   if (state.disposed) return;
   scheduleAutoRefresh();
   state.liveRefreshTimer = setInterval(refreshLiveEvents, 1000);

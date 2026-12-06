@@ -56,7 +56,7 @@ const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
 const PAGE_BYTES = 64 * 1024;
 const LAZY_FILE_THRESHOLD = 20;
-const DIFF_CONCURRENCY = 6;
+const MAX_MYERS_EDITS = 1500;
 const sensitiveFile = /(?:^|\/)(?:\.env(?:\..*)?|\.ssh|\.aws|\.kube|\.gnupg|\.docker|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json|(?:[^/]*(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)[^/]*)|id_(?:rsa|ed25519|dsa|ecdsa)[^/]*|[^/]+\.(?:pem|key|p12|pfx|jks|kdbx))(?=\/|$)/i;
 const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|avif|pdf|zip|gz|tar|tgz|bz2|xz|7z|rar|mp4|mov|avi|mkv|webm|mp3|wav|flac|ogg|woff2?|ttf|otf|eot|rgb|bin|exe|dll|so|dylib|sqlite3?|db|pyc|class|wasm)$/i;
 
@@ -69,6 +69,44 @@ async function git(cwd, args, allowed = [0], maxBuffer = 4 * 1024 * 1024) {
     if (allowed.includes(err.code)) return { bytes: err.stdout, code: err.code };
     throw consoleError('git_command_failed', 'Could not inspect the registered Git workspace.');
   }
+}
+
+function gitWithStdin(cwd, args, stdinBuffer, maxBuffer = 8 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', safeGitArgs(args, ['--no-optional-locks', '--literal-pathspecs']), {
+      cwd,
+      env: buildExecEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const done = (err, bytes) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve({ bytes, code: 0 });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      done(consoleError('git_command_failed', 'Could not inspect the registered Git workspace.'));
+    }, 15_000);
+    timer.unref?.();
+    child.stdout.on('data', chunk => {
+      total += chunk.length;
+      if (total <= maxBuffer) chunks.push(chunk);
+    });
+    child.stderr.resume();
+    child.stdin.on('error', () => {});
+    child.on('error', () => done(consoleError('git_command_failed', 'Could not inspect the registered Git workspace.')));
+    child.on('close', code => {
+      if (code === 0) done(null, Buffer.concat(chunks));
+      else done(consoleError('git_command_failed', 'Could not inspect the registered Git workspace.'));
+    });
+    child.stdin.end(stdinBuffer);
+  });
 }
 
 function directory(raw) {
@@ -165,20 +203,292 @@ function parsePorcelainStatus(bytes) {
   return map;
 }
 
-async function mapWithConcurrency(items, limit, fn) {
-  const results = new Array(items.length);
-  let next = 0;
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  await Promise.all(Array.from({ length: workerCount }, async (_, workerIdx) => {
-    while (next < items.length) {
-      const idx = next++;
-      results[idx] = await fn(items[idx], idx, workerIdx);
-    }
-  }));
-  return results;
+function splitDiffLines(text) {
+  if (!text) return { lines: [], noNewline: false };
+  const noNewline = !text.endsWith('\n');
+  const body = noNewline ? text : text.slice(0, -1);
+  return { lines: body.split('\n'), noNewline };
 }
 
-async function filePatch(dir, name, base, scratch, slot = 0) {
+function formatHunkRange(start, count) {
+  return count === 1 ? String(start) : `${start},${count}`;
+}
+
+function myersEditOps(aLines, bLines) {
+  const n = aLines.length;
+  const m = bLines.length;
+  if (!n && !m) return [];
+  if (!n) return bLines.map((line, j) => ({ op: '+', aIdx: 0, bIdx: j, text: line }));
+  if (!m) return aLines.map((line, i) => ({ op: '-', aIdx: i, bIdx: 0, text: line }));
+
+  const maxD = Math.min(n + m, MAX_MYERS_EDITS);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  const trace = [];
+  let foundD = -1;
+
+  for (let d = 0; d <= maxD; d++) {
+    const snap = new Int32Array(2 * d + 1);
+    for (let k = -d; k <= d; k += 2) {
+      let x;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && aLines[x] === bLines[y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      snap[k + d] = x;
+      if (x >= n && y >= m) {
+        foundD = d;
+        break;
+      }
+    }
+    trace.push(snap);
+    if (foundD >= 0) break;
+  }
+
+  if (foundD < 0) {
+    // Fallback for massive divergent edits: single replace block in O(N+M)
+    const ops = [];
+    for (let i = 0; i < n; i++) ops.push({ op: '-', aIdx: i, bIdx: 0, text: aLines[i] });
+    for (let j = 0; j < m; j++) ops.push({ op: '+', aIdx: n, bIdx: j, text: bLines[j] });
+    return ops;
+  }
+
+  const rev = [];
+  let x = n;
+  let y = m;
+  for (let d = foundD; d > 0; d--) {
+    const prev = trace[d - 1];
+    const prevD = d - 1;
+    const k = x - y;
+    const prevK = (k === -d || (k !== d && prev[k - 1 + prevD] < prev[k + 1 + prevD])) ? k + 1 : k - 1;
+    const prevX = prev[prevK + prevD];
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+      rev.push({ op: ' ', aIdx: x, bIdx: y, text: aLines[x] });
+    }
+    if (x === prevX) {
+      y--;
+      rev.push({ op: '+', aIdx: x, bIdx: y, text: bLines[y] });
+    } else {
+      x--;
+      rev.push({ op: '-', aIdx: x, bIdx: y, text: aLines[x] });
+    }
+  }
+  while (x > 0 && y > 0) {
+    x--;
+    y--;
+    rev.push({ op: ' ', aIdx: x, bIdx: y, text: aLines[x] });
+  }
+  rev.reverse();
+  return rev;
+}
+
+function buildUnifiedDiff(name, originalText, currentText, context = 3) {
+  if (originalText === null && currentText === null) return '';
+  const quote = s => /[\s"\\]/.test(s) ? JSON.stringify(s) : s;
+  const before = quote('a/' + name);
+  const after = quote('b/' + name);
+  const header = [
+    'diff --git ' + before + ' ' + after,
+    '--- ' + (originalText !== null ? before : '/dev/null'),
+    '+++ ' + (currentText !== null ? after : '/dev/null'),
+  ];
+  if (originalText === currentText) return header.join('\n') + '\n';
+
+  const a = originalText !== null ? splitDiffLines(originalText) : null;
+  const b = currentText !== null ? splitDiffLines(currentText) : null;
+  if (a === null) {
+    if (!b.lines.length) return header.join('\n') + '\n';
+    const out = [...header, `@@ -0,0 +${formatHunkRange(1, b.lines.length)} @@`];
+    for (const line of b.lines) out.push('+' + line);
+    if (b.noNewline) out.push('\\ No newline at end of file');
+    return out.join('\n') + '\n';
+  }
+  if (b === null) {
+    if (!a.lines.length) return header.join('\n') + '\n';
+    const out = [...header, `@@ -${formatHunkRange(1, a.lines.length)} +0,0 @@`];
+    for (const line of a.lines) out.push('-' + line);
+    if (a.noNewline) out.push('\\ No newline at end of file');
+    return out.join('\n') + '\n';
+  }
+
+  let prefix = 0;
+  const minLen = Math.min(a.lines.length, b.lines.length);
+  while (prefix < minLen && a.lines[prefix] === b.lines[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a.lines[a.lines.length - 1 - suffix] === b.lines[b.lines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  // If trailing newline status differs on an identical last line, keep that last line inside the diff middle.
+  if (a.noNewline !== b.noNewline && suffix > 0) suffix--;
+  if (a.noNewline !== b.noNewline && prefix === a.lines.length && prefix === b.lines.length && prefix > 0) {
+    prefix--;
+  }
+
+  const aMid = a.lines.slice(prefix, a.lines.length - suffix);
+  const bMid = b.lines.slice(prefix, b.lines.length - suffix);
+  const midOps = myersEditOps(aMid, bMid);
+
+  const ops = [];
+  for (let i = 0; i < prefix; i++) ops.push({ op: ' ', aIdx: i, bIdx: i, text: a.lines[i] });
+  for (const item of midOps) {
+    ops.push({ op: item.op, aIdx: item.aIdx + prefix, bIdx: item.bIdx + prefix, text: item.text });
+  }
+  const aSufStart = a.lines.length - suffix;
+  const bSufStart = b.lines.length - suffix;
+  for (let i = 0; i < suffix; i++) {
+    ops.push({ op: ' ', aIdx: aSufStart + i, bIdx: bSufStart + i, text: a.lines[aSufStart + i] });
+  }
+  // Handle identical line text with differing EOF newline as a replace of the final line.
+  if (a.noNewline !== b.noNewline && ops.length && ops[ops.length - 1].op === ' ') {
+    const last = ops.pop();
+    ops.push({ op: '-', aIdx: last.aIdx, bIdx: last.bIdx, text: last.text });
+    ops.push({ op: '+', aIdx: last.aIdx + 1, bIdx: last.bIdx, text: last.text });
+  }
+
+  const changeRanges = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].op === ' ') {
+      idx++;
+      continue;
+    }
+    const start = idx;
+    while (idx < ops.length && ops[idx].op !== ' ') idx++;
+    changeRanges.push([start, idx]);
+  }
+  if (!changeRanges.length) return header.join('\n') + '\n';
+
+  const groups = [];
+  for (const [start, end] of changeRanges) {
+    const hStart = Math.max(0, start - context);
+    const hEnd = Math.min(ops.length, end + context);
+    const prev = groups[groups.length - 1];
+    if (prev && hStart <= prev[1]) {
+      prev[1] = hEnd;
+    } else {
+      groups.push([hStart, hEnd]);
+    }
+  }
+
+  const lastAIdx = a.lines.length - 1;
+  const lastBIdx = b.lines.length - 1;
+  const out = [...header];
+  for (const [gStart, gEnd] of groups) {
+    const slice = ops.slice(gStart, gEnd);
+    let oldCount = 0;
+    let newCount = 0;
+    let firstA = null;
+    let firstB = null;
+    const body = [];
+    for (const item of slice) {
+      if (item.op === ' ') {
+        if (firstA === null) firstA = item.aIdx;
+        if (firstB === null) firstB = item.bIdx;
+        oldCount++;
+        newCount++;
+        body.push(' ' + item.text);
+        if (a.noNewline && b.noNewline && item.aIdx === lastAIdx && item.bIdx === lastBIdx) {
+          body.push('\\ No newline at end of file');
+        }
+      } else if (item.op === '-') {
+        if (firstA === null) firstA = item.aIdx;
+        if (firstB === null) firstB = item.bIdx;
+        oldCount++;
+        body.push('-' + item.text);
+        if (a.noNewline && item.aIdx === lastAIdx) body.push('\\ No newline at end of file');
+      } else {
+        if (firstA === null) firstA = item.aIdx;
+        if (firstB === null) firstB = item.bIdx;
+        newCount++;
+        body.push('+' + item.text);
+        if (b.noNewline && item.bIdx === lastBIdx) body.push('\\ No newline at end of file');
+      }
+    }
+    const oldStart = oldCount === 0 ? (firstA ?? 0) : (firstA ?? 0) + 1;
+    const newStart = newCount === 0 ? (firstB ?? 0) : (firstB ?? 0) + 1;
+    out.push(`@@ -${formatHunkRange(oldStart, oldCount)} +${formatHunkRange(newStart, newCount)} @@`);
+    out.push(...body);
+  }
+  return out.join('\n') + '\n';
+}
+
+async function batchReadBaseBlobs(dir, base, names) {
+  const result = new Map(); // name -> { omit?: true, tooLarge?: true, bytes?: Buffer }
+  if (!base || !names.length) return result;
+
+  const lsTree = await git(dir, ['ls-tree', '-l', '-z', base, '--', ...names]);
+  const blobByName = new Map();
+  const fetchShas = [];
+  for (const entry of lsTree.bytes.toString('utf8').split('\0')) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx < 0) continue;
+    const meta = entry.slice(0, tabIdx);
+    const relPath = entry.slice(tabIdx + 1);
+    const match = /^100(?:644|755) blob ([a-f0-9]+)\s+(\d+)$/.exec(meta);
+    if (!match) {
+      result.set(relPath, { omit: true });
+      continue;
+    }
+    const sha = match[1];
+    const size = Number(match[2]);
+    if (size > MAX_FILE_BYTES) {
+      result.set(relPath, { tooLarge: true });
+      continue;
+    }
+    blobByName.set(relPath, sha);
+    fetchShas.push(sha);
+  }
+  if (!blobByName.size) return result;
+
+  const uniqueFetchShas = [...new Set(fetchShas)];
+  const bytesBySha = new Map();
+  if (uniqueFetchShas.length) {
+    const batchInput = Buffer.from(uniqueFetchShas.join('\n') + '\n', 'utf8');
+    const maxBuf = Math.max(4 * 1024 * 1024, uniqueFetchShas.length * (MAX_FILE_BYTES + 128));
+    const batchOut = await gitWithStdin(dir, ['cat-file', '--batch'], batchInput, maxBuf);
+    const buf = batchOut.bytes;
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(10, pos);
+      if (nl < 0) break;
+      const headerLine = buf.subarray(pos, nl).toString('utf8');
+      pos = nl + 1;
+      const parts = headerLine.split(' ');
+      if (parts.length >= 3 && parts[1] === 'blob') {
+        const size = Number(parts[2]);
+        if (Number.isFinite(size) && size >= 0 && pos + size <= buf.length) {
+          bytesBySha.set(parts[0], buf.subarray(pos, pos + size));
+          pos += size + 1; // skip trailing LF delimiter
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  for (const [relPath, sha] of blobByName) {
+    if (result.has(relPath)) continue;
+    const bytes = bytesBySha.get(sha);
+    if (bytes) result.set(relPath, { bytes });
+  }
+  return result;
+}
+
+function computeFilePatchFromBytes(dir, name, baseEntry) {
   if (sensitiveFile.test(name) || redactWorkspaceText(name) !== name) return { patch: '[REDACTED]' };
   if (/[\x00-\x1f\\]/.test(name) || path.isAbsolute(name) || name.split('/').includes('..')) throw pathError();
   if (BINARY_EXT.test(name)) return { patch: msg('Binary file.'), binary: true };
@@ -193,38 +503,59 @@ async function filePatch(dir, name, base, scratch, slot = 0) {
   }
 
   let original = null;
-  if (base) {
-    const entry = (await git(dir, ['ls-tree', '-z', base, '--', name])).bytes.toString();
-    if (entry) {
-      const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(entry);
-      if (!blob) return { patch: msg('File contents omitted.') };
-      const size = Number((await git(dir, ['cat-file', '-s', blob[1]])).bytes);
-      if (size > MAX_FILE_BYTES) return { patch: msg('File exceeds the preview limit.'), truncated: true };
-      original = (await git(dir, ['cat-file', 'blob', blob[1]])).bytes;
-    }
+  if (baseEntry) {
+    if (baseEntry.omit) return { patch: msg('File contents omitted.') };
+    if (baseEntry.tooLarge) return { patch: msg('File exceeds the preview limit.'), truncated: true };
+    original = baseEntry.bytes ?? null;
   }
   if (current?.includes(0) || original?.includes(0)) return { patch: msg('Binary file.'), binary: true };
+  if (!current && !original) return { patch: '' };
   const limited = current?.length > MAX_FILE_BYTES;
   // Redact before diffing so partial hunks cannot expose credentials from either side.
-  const sides = [original, current].map((bytes, i) => {
-    if (bytes === null) return process.platform === 'win32' ? 'NUL' : os.devNull;
-    const tmp = path.join(scratch, `${i ? 'after' : 'before'}-${slot}`);
-    fs.writeFileSync(tmp, redactWorkspaceText(utf8Prefix(bytes, MAX_FILE_BYTES)), { mode: 0o600 });
-    return tmp;
-  });
-  if (!current && !original) return { patch: '' };
-  const raw = (await git(scratch, ['diff', '--no-index', '--no-color', '-U3', '--', ...sides], [0, 1])).bytes.toString();
-  const hunk = raw.indexOf('\n@@ ');
-  const quote = s => /[\s"\\]/.test(s) ? JSON.stringify(s) : s;
-  const before = quote('a/' + name), after = quote('b/' + name);
-  const lines = ['diff --git ' + before + ' ' + after, '--- ' + (original ? before : '/dev/null'), '+++ ' + (current ? after : '/dev/null')];
-  return { patch: lines.join('\n') + (hunk >= 0 ? raw.slice(hunk) : '\n'), truncated: Boolean(limited) };
+  const origText = original === null ? null : redactWorkspaceText(utf8Prefix(original, MAX_FILE_BYTES));
+  const curText = current === null ? null : redactWorkspaceText(utf8Prefix(current, MAX_FILE_BYTES));
+  return {
+    patch: buildUnifiedDiff(name, origText, curText, 3),
+    truncated: Boolean(limited),
+  };
 }
 
 export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 64000, summaryOnly, filePath } = {}) {
   const dir = workspace(ctx);
   const base = ctx.record?.base_sha || (await git(dir, ['rev-parse', '--verify', 'HEAD'], [0, 128])).bytes.toString().trim();
   if (base && !/^[a-f0-9]{4,64}$/i.test(base)) throw consoleError('invalid_diff_base', 'Diff base must be a Git commit SHA.');
+
+  if (filePath) {
+    const needsBaseRead =
+      !sensitiveFile.test(filePath) &&
+      redactWorkspaceText(filePath) === filePath &&
+      !BINARY_EXT.test(filePath) &&
+      !/[\x00-\x1f\\]/.test(filePath) &&
+      !path.isAbsolute(filePath) &&
+      !filePath.split('/').includes('..');
+    const [statusRes, baseMap] = await Promise.all([
+      git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', filePath]),
+      needsBaseRead ? batchReadBaseBlobs(dir, base, [filePath]) : Promise.resolve(new Map()),
+    ]);
+    const statusMap = parsePorcelainStatus(statusRes.bytes);
+    const result = computeFilePatchFromBytes(dir, filePath, baseMap.get(filePath) || null);
+    const bytes = Buffer.from(result.patch);
+    const patch = utf8Prefix(bytes, maxPatchBytes);
+    const truncated = Boolean(result.truncated || bytes.length > maxPatchBytes);
+    return {
+      files: [{
+        path: redactWorkspaceText(filePath),
+        xy: statusMap.get(filePath) || 'M',
+        absPath: path.join(dir, filePath),
+        binary: Boolean(result.binary),
+        patch,
+        truncated,
+      }],
+      totalFiles: 1,
+      truncated,
+    };
+  }
+
   const [tracked, untracked, statusRes] = await Promise.all([
     git(dir, base ? ['diff', '--relative', '--no-renames', '--name-only', '-z', base, '--', '.']
       : ['ls-files', '--cached', '-z', '--', '.']),
@@ -232,28 +563,6 @@ export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 6400
     git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.']),
   ]);
   const statusMap = parsePorcelainStatus(statusRes.bytes);
-
-  if (filePath) {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'console-patch-'));
-    try {
-      const result = await filePatch(dir, filePath, base, scratch, 0);
-      const bytes = Buffer.from(result.patch);
-      const patch = utf8Prefix(bytes, maxPatchBytes);
-      const truncated = Boolean(result.truncated || bytes.length > maxPatchBytes);
-      return {
-        files: [{
-          path: redactWorkspaceText(filePath),
-          xy: statusMap.get(filePath) || 'M',
-          absPath: path.join(dir, filePath),
-          binary: Boolean(result.binary),
-          patch,
-          truncated,
-        }],
-        totalFiles: 1,
-        truncated,
-      };
-    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
-  }
 
   const names = [...new Set([tracked, untracked].flatMap(list => list.bytes.toString().split('\0').filter(Boolean)))].sort();
   const slice = names.slice(0, maxFiles);
@@ -275,33 +584,35 @@ export async function collectGitDiff(ctx, { maxFiles = 100, maxPatchBytes = 6400
     };
   }
 
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'console-patch-'));
+  const eligibleForBase = slice.filter(name =>
+    !sensitiveFile.test(name) &&
+    redactWorkspaceText(name) === name &&
+    !BINARY_EXT.test(name) &&
+    !/[\x00-\x1f\\]/.test(name) &&
+    !path.isAbsolute(name) &&
+    !name.split('/').includes('..')
+  );
+  const baseMap = await batchReadBaseBlobs(dir, base, eligibleForBase);
+
   const files = [];
   let remaining = MAX_TOTAL_BYTES;
-  try {
-    const rawResults = await mapWithConcurrency(
-      slice,
-      DIFF_CONCURRENCY,
-      (name, _idx, workerIdx) => filePatch(dir, name, base, scratch, workerIdx),
-    );
-    for (let i = 0; i < slice.length; i++) {
-      if (!remaining) break;
-      const name = slice[i];
-      const result = rawResults[i];
-      const bytes = Buffer.from(result.patch);
-      const limit = Math.min(maxPatchBytes, remaining);
-      const patch = utf8Prefix(bytes, limit);
-      files.push({
-        path: redactWorkspaceText(name),
-        xy: statusMap.get(name) || 'M',
-        absPath: path.join(dir, name),
-        binary: Boolean(result.binary),
-        patch,
-        truncated: Boolean(result.truncated || bytes.length > limit),
-      });
-      remaining -= Buffer.byteLength(patch);
-    }
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  for (let i = 0; i < slice.length; i++) {
+    if (!remaining) break;
+    const name = slice[i];
+    const result = computeFilePatchFromBytes(dir, name, baseMap.get(name) || null);
+    const bytes = Buffer.from(result.patch);
+    const limit = Math.min(maxPatchBytes, remaining);
+    const patch = utf8Prefix(bytes, limit);
+    files.push({
+      path: redactWorkspaceText(name),
+      xy: statusMap.get(name) || 'M',
+      absPath: path.join(dir, name),
+      binary: Boolean(result.binary),
+      patch,
+      truncated: Boolean(result.truncated || bytes.length > limit),
+    });
+    remaining -= Buffer.byteLength(patch);
+  }
   return { files, totalFiles: names.length, truncated: names.length > files.length || files.some(f => f.truncated) };
 }
 
@@ -439,7 +750,7 @@ function cleanupWarmedWorktreeEntries(worktreeDir, warmedItems) {
   }
 }
 
-async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty = false) {
+async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty = false, appBridge = null) {
   const { record, task } = ctx;
   const id = managedId(record);
   const repo = directory(record.repo_root);
@@ -447,7 +758,9 @@ async function cleanWorktree(store, runner, ctx, confirmUnmerged, confirmDirty =
   const branch = 'agy-worker/' + id;
   if (record.isolation !== 'worktree' || !record.worktree_path || !samePath(expected, record.worktree_path) ||
       record.branch !== branch || samePath(repo, expected)) throw pathError();
-  if (record.status === 'running' || [...runner.activeOps.values()].some(e => e.taskId === id || e.threadId === task.id)) {
+  if (record.status === 'running' || record.status === 'waiting_brain' ||
+      appBridge?.getThreadBridgeState?.(task.id)?.activeTurnId ||
+      [...runner.activeOps.values()].some(e => e.taskId === id || e.threadId === task.id)) {
     throw consoleError('WORKTREE_ACTIVE', 'Stop the active task before cleaning its worktree.');
   }
   const dir = directory(expected);
@@ -1031,7 +1344,7 @@ export function registerConsoleActions(server, { store, runner, consoleDb, appBr
     return { stopped: result.stopped, alreadyFinished: result.alreadyFinished };
   });
   register('console_clean_worktree', 'Clean managed worktree', { ...thread, confirmUnmerged: z.boolean().optional(), confirmDirty: z.boolean().optional() },
-    ({ threadId, confirmUnmerged, confirmDirty }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged, confirmDirty));
+    ({ threadId, confirmUnmerged, confirmDirty }) => cleanWorktree(store, runner, taskContext(store, threadId), confirmUnmerged, confirmDirty, appBridge));
   register('console_review', 'Review workspace changes.', {
     ...thread,
     mode: z.enum(['standard', 'adversarial']).optional(),

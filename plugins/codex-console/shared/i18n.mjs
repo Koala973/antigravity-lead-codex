@@ -445,6 +445,17 @@ const zhCN = {
   "Demo mode": "离线演示",
   "Interrupt the active live turn": "中断当前实时运行轮次",
   "Turn interrupted": "已中断当前轮次",
+  "Waiting for Brain": "待答复",
+  "Brain question": "待答问题",
+  "Type an answer for Codex…": "输入回复给 Codex…",
+  "Send answer": "发送回复",
+  "Answer sent": "已发送回复",
+  "Owned files": "负责文件",
+  "Shared contract": "共享契约",
+  "Verification": "验收命令",
+  "Context brief": "背景摘要",
+  "Host bridge timed out. Reopen this pane or click Reconnect.": "宿主握手超时，请点击重新连接或关闭后重开侧栏面板。",
+  "Reconnect": "重新连接",
 };
 
 export function normalizeLocale(locale) {

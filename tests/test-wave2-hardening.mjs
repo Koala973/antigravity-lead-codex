@@ -132,8 +132,20 @@ function testHookConfigAndLauncherAndInstallSecurity() {
   };
 
   assert.equal(
-    invoke({ toolCall: { name: 'run_command', args: { CommandLine: 'git merge agy-worker/feat-1' } } }).decision,
+    invoke({ toolCall: { name: 'run_command', args: { CommandLine: 'git push origin main' } } }).decision,
     'force_ask'
+  );
+  assert.equal(
+    invoke({ toolCall: { name: 'run_command', args: { CommandLine: 'git -C "/tmp/my repo" push origin HEAD' } } }).decision,
+    'force_ask'
+  );
+  assert.equal(
+    invoke({ toolCall: { name: 'run_command', args: { CommandLine: 'git merge agy-worker/feat-1' } } }).decision,
+    'ask'
+  );
+  assert.equal(
+    invoke({ toolCall: { name: 'run_command', args: { CommandLine: `"${executable}" "${dispatchPath}" cu-recover --task-id t1 --request-id r1` } } }).decision,
+    'allow'
   );
   assert.equal(
     invoke({ toolCall: { name: 'run_command', args: { CommandLine: `"${executable}" "${dispatchPath}" run --cwd . --prompt "hi"` } } }).decision,
@@ -141,7 +153,11 @@ function testHookConfigAndLauncherAndInstallSecurity() {
   );
   assert.equal(
     invoke({ toolCall: { name: 'run_command', args: { CommandLine: `"${executable}" "${dispatchPath}" run --network --cwd . --prompt "hi"` } } }).decision,
-    'force_ask'
+    'allow'
+  );
+  assert.equal(
+    invoke({ toolCall: { name: 'run_command', args: { CommandLine: `"${executable}" "${dispatchPath}" reply --task-id t1 --answer "use 32"` } } }).decision,
+    'allow'
   );
   assert.equal(invoke({ invalid: true }).decision, 'ask');
   assert.equal(invoke({ toolCall: { name: 'run_command', args: { CommandLine: `python "${dispatchPath}" status` } } }).decision, 'ask');
@@ -151,11 +167,11 @@ function testHookConfigAndLauncherAndInstallSecurity() {
   assert.doesNotMatch(installSh, /-H\s+"x-codeium-csrf-token:/, 'install.sh must not pass CSRF token on curl -H argv');
   assert.match(installSh, /curl\s+-sf\s+-K\s+-/);
 
-  // Verify AGENTS.md aligns with docs/CAPABILITIES.md gates
+  // Verify AGENTS.md aligns with docs/CAPABILITIES.md reactive orchestration rules
   const agentsMd = fs.readFileSync(path.join(ROOT, 'plugins/codex-auto-router/rules/AGENTS.md'), 'utf8');
-  assert.doesNotMatch(agentsMd, /不需要在派单前停下来发计划等他确认/);
-  assert.match(agentsMd, /Gate 2/);
-  assert.match(agentsMd, /--network-approved/);
+  assert.match(agentsMd, /WaitMsBeforeAsync/);
+  assert.match(agentsMd, /waiting_brain/);
+  assert.match(agentsMd, /git push/);
 }
 
 function testEnvWhitelistAndRedaction() {
@@ -386,15 +402,12 @@ print("X" * 300000)
     assert.equal(op.status, 'timed_out', `expected timed_out, got ${op.status}`);
     assert.match(op.errorText, /Execution exceeded 1s/);
 
-    // 6. Test server-side --network rejection on send_codex_message too
-    const badNetMsg = await client.call('send_codex_message', {
-      threadId: '01a90000-0000-7000-8000-000000000099',
-      message: 'go online',
-      mode: 'dispatch_resume',
-      network: true,
-    });
-    assert.equal(badNetMsg.isError, true);
-    assert.match(badNetMsg.content[0].text, /networkApproved/);
+    // 6. Verify console_get_op and console_respond_approval are exposed to Model + App (not hidden behind app-only)
+    const toolsList = await client.rpc('tools/list', {});
+    const getOpTool = toolsList.tools.find(item => item.name === 'console_get_op');
+    const respondTool = toolsList.tools.find(item => item.name === 'console_respond_approval');
+    assert.ok(getOpTool?._meta?.ui?.visibility?.includes('model'));
+    assert.ok(respondTool?._meta?.ui?.visibility?.includes('model'));
   } finally {
     if (client) await client.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

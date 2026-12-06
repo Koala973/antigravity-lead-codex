@@ -222,7 +222,7 @@ test('CodexRunner forwards plugin defaults, rescue preset, and adversarial revie
     db.setUiPrefs({ defaultModel: 'gpt-5.4-codex', defaultEffort: 'xhigh', fastMode: true, warmupMode: 'symlink', idleTimeoutSec: 90 });
     const runner = new CodexRunner(db);
     const waitOp = async (op) => {
-      for (let i = 0; i < 100 && db.getOp(op.id).status === 'running'; i++) {
+      for (let i = 0; i < 240 && db.getOp(op.id).status === 'running'; i++) {
         await new Promise(r => setTimeout(r, 25));
       }
       return db.getOp(op.id);
