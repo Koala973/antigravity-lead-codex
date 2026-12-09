@@ -1,0 +1,70 @@
+name: Deploy Interactive Demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/codex-console/dist/app.html"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare static demo bundle
+        run: |
+          mkdir -p _site
+          cp plugins/codex-console/dist/app.html _site/app.html
+          cp img/logo.svg _site/logo.svg
+          cat > _site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>Antigravity Lead Codex</title>
+            <script>
+              const params = new URLSearchParams(location.search);
+              if (!params.has("demo")) params.set("demo", "1");
+              if (!params.has("lang") && /^zh\b/i.test(navigator.language || "")) {
+                params.set("lang", "zh-CN");
+              }
+              location.replace("./app.html?" + params.toString());
+            </script>
+            <noscript>
+              <meta http-equiv="refresh" content="0; url=./app.html?demo=1" />
+            </noscript>
+          </head>
+          <body>
+            <p><a href="./app.html?demo=1">Open Antigravity Lead Codex Demo</a></p>
+          </body>
+          </html>
+          HTML
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
