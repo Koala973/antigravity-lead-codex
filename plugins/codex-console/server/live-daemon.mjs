@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { msg } from '../shared/server-messages.mjs';
 import { CodexAppServerBridge } from './app-server-bridge.mjs';
 import { buildExecEnv, resolveCodexBin } from './runner.mjs';
 
@@ -93,6 +94,9 @@ export async function startLiveDaemonServer({
 
   let lastRequestAtMs = Date.now();
   let closing = false;
+  // A turn has no active id yet while its body, thread or initial RPC is pending.
+  let inFlightTurns = 0;
+  const busy = () => inFlightTurns > 0 || bridge.getActiveCount() > 0;
 
   const sendJson = (res, status, payload) => {
     res.writeHead(status, {
@@ -117,6 +121,12 @@ export async function startLiveDaemonServer({
     }
 
     const url = new URL(req.url || '/', `http://${BIND_HOST}`);
+    if (closing) {
+      sendJson(res, 503, { ok: false, error: msg('Live daemon is shutting down.') });
+      return;
+    }
+    const turnRequest = req.method === 'POST' && url.pathname.startsWith('/turn/');
+    if (turnRequest) inFlightTurns++;
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, {
@@ -125,6 +135,7 @@ export async function startLiveDaemonServer({
           codexPid: bridge.getPid(),
           connected: bridge.isConnected(),
           activeCount: bridge.getActiveCount(),
+          inFlightTurns,
           revision: bridge.getRevision(),
           codexBin: effectiveCodexBin,
           codexHome,
@@ -251,8 +262,10 @@ export async function startLiveDaemonServer({
         }
 
         if (url.pathname === '/shutdown') {
-          sendJson(res, 200, { ok: true, stopping: true });
-          setImmediate(() => shutdown());
+          // Recheck after reading the body. A new turn may have arrived since /health.
+          const stopping = !busy();
+          sendJson(res, 200, { ok: true, stopping });
+          if (stopping) shutdown();
           return;
         }
       }
@@ -264,6 +277,8 @@ export async function startLiveDaemonServer({
         code: err.code || 'daemon_error',
         error: err.displayMessage || err.message || String(err),
       });
+    } finally {
+      if (turnRequest) inFlightTurns--;
     }
   });
 
@@ -288,7 +303,7 @@ export async function startLiveDaemonServer({
   const idleTimer = idleExitMs > 0
     ? setInterval(() => {
         if (closing) return;
-        if (bridge.getActiveCount() > 0) {
+        if (busy()) {
           lastRequestAtMs = Date.now();
           return;
         }

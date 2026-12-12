@@ -276,6 +276,8 @@ const zhCN = {
   "Never": "从不",
   "Smart": "智能",
   "Max": "最高",
+  "Ultra": "超高",
+  "Persistent": "持久",
   "Balanced": "均衡",
   "Auto": "自动",
   "Low": "低",

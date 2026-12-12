@@ -48,7 +48,7 @@ WORKTREES_DIR = STATE_DIR / "worktrees"
 
 BIN_DIRS = ("~/.local/bin", "~/.npm-global/bin", "~/.volta/bin", "/opt/homebrew/bin", "/usr/local/bin")
 BUNDLED_CODEX_BIN = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
-FALLBACK_FLAGSHIP = "gpt-6.2-astra"
+FALLBACK_FLAGSHIP = "gpt-6.3-astra"
 FALLBACK_WIDE_FAST = "gpt-6.2-sol"
 
 VALID_DIFFICULTIES = ("auto", "low", "medium", "hard", "extreme")
@@ -57,7 +57,7 @@ VALID_QUALITIES = ("smart", "max", "balanced")
 SUPPORTED_BACKEND = "codex"
 # Internal backward-compatibility aliases accepted for legacy callers/manifests/state.
 _COMPAT_BACKENDS = (SUPPORTED_BACKEND, "auto")
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 MODEL_ID = re.compile(r"[A-Za-z0-9._/:@-]{1,160}")
 VALID_SANDBOXES = ("read-only", "workspace-write")
 VALID_ISOLATIONS = ("auto", "worktree", "inplace")
@@ -106,6 +106,7 @@ EXEC_ENV_WHITELIST = frozenset(
         "NO_PROXY",
         "TZ",
         "CODEX_HOME",
+        "AGY_MODELS_CACHE_FILE",
         "CODEX_SQLITE_HOME",
         # Windows essentials
         "SYSTEMROOT",
@@ -369,7 +370,7 @@ def _validate_binary_override(override: str | None, env_name: str) -> str | None
     if "\x00" in override or "\n" in override or "\r" in override:
         raise ValueError(f"Invalid {env_name} override: contains control characters.")
     expanded = os.path.expanduser(override.strip())
-    resolved = shutil.which(expanded) if not os.path.isabs(expanded) and os.sep not in expanded else expanded
+    resolved = shutil.which(_candidate_names_for(expanded)[0]) if not os.path.dirname(expanded) else expanded
     if not resolved:
         for cand in _candidate_names_for(expanded):
             if _is_runnable_file(cand):
@@ -414,26 +415,30 @@ def build_exec_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     if os.name == "nt":
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
+    elif node_dir := _console_node_dir():
+        # npm launchers use /usr/bin/env node, even when invoked by absolute path.
+        current = env.get("PATH", os.defpath)
+        if node_dir not in current.split(os.pathsep):
+            env["PATH"] = os.pathsep.join(filter(None, (current, node_dir)))
 
     if extra_env:
         env.update(extra_env)
     return env
 
 
-def parse_codex_semver(version_text: str | None) -> tuple[int, int, int, int, int]:
+def parse_codex_semver(version_text: str | None) -> tuple[int, int, int, int, tuple]:
     """Parse 'codex-cli 0.171.0-alpha.13' into a sortable tuple where stable > prerelease."""
     if not isinstance(version_text, str) or not version_text:
-        return (-1, 0, 0, 0, 0)
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.]+))?", version_text)
+        return (-1, 0, 0, 0, ())
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?", version_text)
     if not match:
-        return (-1, 0, 0, 0, 0)
+        return (-1, 0, 0, 0, ())
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
     pre = match.group(4)
     if not pre:
-        return (major, minor, patch, 1, 0)
-    pre_nums = re.findall(r"\d+", pre)
-    pre_patch = int(pre_nums[-1]) if pre_nums else 0
-    return (major, minor, patch, 0, pre_patch)
+        return (major, minor, patch, 1, ())
+    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split("."))
+    return (major, minor, patch, 0, identifiers)
 
 
 def _compile_keyword_matcher(keywords: tuple[str, ...]) -> tuple[re.Pattern[str] | None, tuple[str, ...]]:
@@ -489,8 +494,25 @@ def _save_bin_version_cache(cache: dict[str, dict[str, Any]]) -> None:
         _write_private_text(_bin_version_cache_path(), json.dumps(cache, ensure_ascii=False) + "\n")
 
 
+def _console_node_dir() -> str | None:
+    root = Path(os.environ.get("GEMINI_CONFIG_DIR") or "~/.gemini/config").expanduser()
+    config = root / "plugins" / "codex-console" / "mcp_config.json"
+    try:
+        servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+        entry = servers.get("codex_console") or servers.get("codex-console")
+        command = entry["command"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not isinstance(command, str) or not os.path.isabs(command) or not _is_runnable_file(command):
+        return None
+    directory = os.path.dirname(command)
+    return directory if os.pathsep not in directory else None
+
+
 def _expanded_bin_dirs() -> tuple[str, ...]:
     raw_dirs = BIN_DIRS + _windows_extra_bin_dirs()
+    if node_dir := _console_node_dir():
+        raw_dirs = (node_dir, *raw_dirs)
     out: list[str] = []
     seen: set[str] = set()
     for d in raw_dirs:
@@ -512,11 +534,11 @@ def _expanded_bin_dirs() -> tuple[str, ...]:
 
 def list_codex_candidates() -> list[dict[str, Any]]:
     """Inspect all available Codex CLI binaries and sort newest-first."""
-    extra_dirs = _expanded_bin_dirs()
+    path_dirs = (directory for directory in os.get_exec_path() if directory)
     raw_candidates = [
-        shutil.which(os.path.expanduser(os.environ.get("CODEX_BIN") or "codex")),
-        shutil.which("codex"),
-        *(os.path.join(directory, "codex") for directory in extra_dirs),
+        _validate_binary_override(os.environ.get("CODEX_BIN"), "CODEX_BIN"),
+        *(os.path.abspath(os.path.expanduser(os.path.join(directory, "codex")))
+          for directory in (*path_dirs, *_expanded_bin_dirs())),
         BUNDLED_CODEX_BIN,
     ]
     seen_real: set[str] = set()
@@ -524,8 +546,7 @@ def list_codex_candidates() -> list[dict[str, Any]]:
     for path in raw_candidates:
         if not path:
             continue
-        expanded = os.path.expanduser(path)
-        for cand_path in _candidate_names_for(expanded):
+        for cand_path in _candidate_names_for(path):
             if not _is_runnable_file(cand_path):
                 continue
             real = os.path.normcase(os.path.realpath(cand_path))
@@ -597,13 +618,13 @@ def list_codex_candidates() -> list[dict[str, Any]]:
     return candidates
 
 
-def get_codex_bin() -> str | None:
+def get_codex_bin(candidates: list[dict[str, Any]] | None = None) -> str | None:
     override = _validate_binary_override(os.environ.get("CODEX_BIN"), "CODEX_BIN")
     if override:
         return override
-    extra_dirs = _expanded_bin_dirs()
-    fallbacks = tuple(os.path.join(directory, "codex") for directory in extra_dirs)
-    return find_binary("codex", (*fallbacks, BUNDLED_CODEX_BIN))
+    if candidates is None:
+        candidates = list_codex_candidates()
+    return candidates[0]["bin"] if candidates else None
 
 
 def get_node_bin() -> str | None:
@@ -661,6 +682,8 @@ def normalize_cached_model(entry: dict[str, Any]) -> dict[str, Any] | None:
     if entry.get("visibility") not in (None, "list") or entry.get("supported_in_api") is False:
         return None
     raw_levels = entry.get("supported_reasoning_levels")
+    if not isinstance(raw_levels, list):
+        raw_levels = entry.get("supported_efforts")
     efforts: list[str] = []
     if isinstance(raw_levels, list):
         for lvl in raw_levels:
@@ -676,12 +699,12 @@ def normalize_cached_model(entry: dict[str, Any]) -> dict[str, Any] | None:
         "context_window": context_window if isinstance(context_window, int) else 0,
         "description": str(entry.get("description") or ""),
         "default_reasoning_level": entry.get("default_reasoning_level"),
-        "supported_efforts": efforts,
+        "supported_efforts": efforts if isinstance(raw_levels, list) else None,
     }
 
 
 def pick_frontier_roles(listed_models: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Pick newest-generation flagship (highest capability) and wide_fast (largest context) siblings."""
+    """Prefer same-generation siblings, then a wider or fast model one minor behind."""
     if not listed_models:
         return None, None
     ranked = sorted(
@@ -691,10 +714,12 @@ def pick_frontier_roles(listed_models: list[dict[str, Any]]) -> tuple[dict[str, 
     top_gen = ranked[0]["gen"]
     top_candidates = ranked[:3] if top_gen == (-1, -1) else [m for m in ranked if m["gen"] == top_gen]
 
+    def _flagship_slug(m: dict[str, Any]) -> bool:
+        return any(token in ("astra", "pro", "max") for token in m["slug"].lower().split("-"))
+
     def _flagship_rank(m: dict[str, Any]) -> tuple[int, int, int, str]:
         desc = m["description"].lower()
-        slug_l = m["slug"].lower()
-        if any(token in slug_l.split("-") for token in ("astra", "pro", "max")):
+        if _flagship_slug(m):
             tier = 0
         elif "most capable" in desc or "complex" in desc:
             tier = 1
@@ -702,17 +727,24 @@ def pick_frontier_roles(listed_models: list[dict[str, Any]]) -> tuple[dict[str, 
             tier = 2
         return (tier, m["priority"], -m["context_window"], m["slug"])
 
+    def _fast_hint(m: dict[str, Any]) -> bool:
+        combined = m["slug"].replace("_", "-") + " " + m["description"]
+        return re.search(r"\b(?:go-to|fast|sol|mini|flash)\b", combined, re.IGNORECASE | re.ASCII) is not None
+
     flagship = min(top_candidates, key=_flagship_rank)
     siblings = [m for m in top_candidates if m["slug"] != flagship["slug"]]
-    if not siblings:
-        return flagship, flagship
+    if not siblings and top_gen[0] >= 0:
+        siblings = [
+            m for m in ranked
+            if m["gen"] == (top_gen[0], top_gen[1] - 1)
+            and "legacy" not in m["description"].lower()
+            and (m["context_window"] > flagship["context_window"]
+                 or (_fast_hint(m) and not _flagship_slug(m)))
+        ]
 
-    def _wide_rank(m: dict[str, Any]) -> tuple[int, int, int]:
-        combined = f"{m['slug']} {m['description']}".lower()
-        fast_hint = 0 if any(tok in combined for tok in ("go-to", "fast", "sol", "mini", "flash")) else 1
-        return (-m["context_window"], fast_hint, m["priority"])
-
-    wide_fast = min(siblings, key=_wide_rank)
+    wide_fast = min(siblings, default=flagship, key=lambda m: (
+        -m["gen"][0], -m["gen"][1], -m["context_window"], not _fast_hint(m), m["priority"], m["slug"],
+    ))
     return flagship, wide_fast
 
 
@@ -785,13 +817,54 @@ def discover_frontier_models() -> dict[str, Any]:
     }
 
 
-def pick_supported_effort(preferred_chain: tuple[str, ...], supported_efforts: list[str]) -> str:
-    if not supported_efforts:
-        return preferred_chain[0]
+def persistent_model(frontier: dict[str, Any], *, prefer_wide: bool = False, explicit_model: str | None = None) -> str:
+    listed = frontier["listed_models"]
+    if explicit_model:
+        levels = next((m.get("supported_efforts") for m in listed if m["slug"] == explicit_model), None)
+        if levels is not None and "persistent" not in levels:
+            raise ValueError(f"Model {explicit_model} does not support persistent reasoning.")
+        return explicit_model
+    if not listed:
+        return FALLBACK_FLAGSHIP
+    roles = ("wide_fast", "flagship") if prefer_wide else ("flagship", "wide_fast")
+    unknown = None
+    for model in (frontier[roles[0]], frontier[roles[1]], *listed):
+        levels = model.get("supported_efforts")
+        if levels is None:
+            unknown = unknown or model["slug"]
+        elif "persistent" in levels:
+            return model["slug"]
+    if unknown:
+        return unknown
+    raise ValueError("No listed model supports persistent reasoning.")
+
+
+def pick_supported_effort(preferred_chain: tuple[str, ...], supported_efforts: list[str] | None) -> str:
+    # The last-supported fallback must also respect the explicit-only quota tier.
+    automatic = [eff for eff in supported_efforts or [] if eff != "persistent"]
     for eff in preferred_chain:
-        if eff in supported_efforts:
+        if eff in automatic:
             return eff
-    return supported_efforts[-1]
+    return automatic[-1] if automatic else preferred_chain[0]
+
+
+def _ordinary_resume_frontier(effort: str | None) -> dict[str, Any]:
+    frontier = discover_frontier_models()
+    listed = frontier["listed_models"]
+    if not listed:
+        return frontier
+    eligible = []
+    for model in listed:
+        levels = model["supported_efforts"]
+        if levels is None or (effort in levels if effort else any(level != "persistent" for level in levels)):
+            eligible.append(model)
+    if not eligible:
+        raise ValueError(f"No listed model supports {effort or 'non-persistent'} reasoning.")
+    if len(eligible) == len(listed):
+        return frontier
+    flagship, wide_fast = pick_frontier_roles(eligible)
+    return {**frontier, "flagship": flagship, "wide_fast": wide_fast,
+            "listed_models": eligible, "listed_slugs": [m["slug"] for m in eligible]}
 
 
 def classify_difficulty(prompt: str, files_hint: list[str] | None = None) -> tuple[str, str]:
@@ -828,6 +901,7 @@ def resolve_model_and_effort(
     quality: str = "smart",
     alternate: bool | None = None,
     prefer_wide: bool = False,
+    frontier: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pick a repeatable route for the workload; rotate medium tasks only when requested."""
     if difficulty not in VALID_DIFFICULTIES or quality not in VALID_QUALITIES:
@@ -840,7 +914,8 @@ def resolve_model_and_effort(
     else:
         effective_difficulty, difficulty_reason = difficulty, f"explicit difficulty={difficulty}"
 
-    frontier = discover_frontier_models()
+    if frontier is None:
+        frontier = discover_frontier_models()
     flagship, wide_fast = frontier["flagship"], frontier["wide_fast"]
     flagship_slug, wide_slug = flagship["slug"], wide_fast["slug"]
     use_wide = prefer_wide or (difficulty == "auto" and len(files_hint or []) >= 10
@@ -849,14 +924,17 @@ def resolve_model_and_effort(
         use_wide = ((effective_difficulty == "low" and quality != "max")
                     or (effective_difficulty == "medium" and quality == "balanced"))
     rr_slot = None
-    if alternate and not prefer_wide and not explicit_model and effective_difficulty == "medium" and wide_slug != flagship_slug:
+    if not explicit_model and alternate and not prefer_wide and effective_difficulty == "medium" and wide_slug != flagship_slug:
         with locked_state() as state:
             rr_slot = int(state.get("rr_counter", 0))
             state["rr_counter"] = rr_slot + 1
         use_wide = rr_slot % 2 == (1 if quality == "max" else 0)
+    if explicit_effort == "persistent":
+        final_model = persistent_model(frontier, prefer_wide=use_wide, explicit_model=explicit_model)
+        use_wide = final_model == wide_slug and wide_slug != flagship_slug
+    else:
+        final_model = explicit_model or (wide_slug if use_wide else flagship_slug)
 
-    target = wide_fast if use_wide else flagship
-    final_model = explicit_model or target["slug"]
     efforts_by_quality = {
         "smart": {"low": ("medium", "high", "low"), "medium": ("high", "xhigh", "medium"),
                   "hard": ("xhigh", "max", "high"), "extreme": ("max", "ultra", "xhigh", "high")},
@@ -868,6 +946,8 @@ def resolve_model_and_effort(
     supported = next((m["supported_efforts"] for m in frontier["listed_models"] if m["slug"] == final_model), [])
     final_effort = explicit_effort or pick_supported_effort(efforts_by_quality[quality][effective_difficulty], supported)
     role = "explicit override" if explicit_model else ("wide_fast" if use_wide else "flagship")
+    if not explicit_model and final_model not in (flagship_slug, wide_slug):
+        role = "compatible model"
     route_note = f"quality={quality}, difficulty={effective_difficulty} -> {role}: {final_model} (effort={final_effort})"
     return {
         "requested_difficulty": difficulty,
@@ -2055,37 +2135,54 @@ def _daemon_http_request(
         conn.close()
 
 
-def _ensure_live_daemon(codex_bin: str) -> dict[str, Any]:
+def _ensure_live_daemon(codex_bin: str | None = None, *, reply: bool = False) -> dict[str, Any]:
     daemon_dir = _resolve_live_daemon_dir()
+    daemon_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Serialize discovery and replacement across both batch threads and separate dispatch processes.
+    with (daemon_dir / "live-daemon.lock").open("a+") as lock, _exclusive_file_lock(lock):
+        return _ensure_live_daemon_locked(daemon_dir, codex_bin, reply=reply)
+
+
+def _ensure_live_daemon_locked(daemon_dir: Path, codex_bin: str | None, *, reply: bool) -> dict[str, Any]:
     info_path = daemon_dir / "live-daemon.json"
     codex_home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
 
-    def _probe_existing() -> dict[str, Any] | None:
-        if not info_path.is_file():
-            return None
+    def _probe_existing() -> tuple[dict[str, Any], dict[str, Any]] | None:
         try:
             info = json.loads(info_path.read_text(encoding="utf-8"))
-            if not isinstance(info, dict) or not isinstance(info.get("port"), int) or not isinstance(info.get("token"), str):
-                return None
-            health = _daemon_http_request(info, "GET", "/health", None, timeout_sec=2.0)
-            if (
-                os.path.normcase(os.path.realpath(str(health.get("codexBin") or "")))
-                != os.path.normcase(os.path.realpath(codex_bin))
-            ):
-                with contextlib.suppress(Exception):
-                    _daemon_http_request(info, "POST", "/shutdown", {}, timeout_sec=1.5)
-                return None
-            return info
-        except Exception:
+        except (FileNotFoundError, ValueError):
+            return None
+        if not isinstance(info, dict) or not isinstance(info.get("port"), int) or not isinstance(info.get("token"), str):
+            return None
+        try:
+            return info, _daemon_http_request(info, "GET", "/health", None, timeout_sec=2.0)
+        except ConnectionRefusedError:
             return None
 
-    existing = _probe_existing()
+    probed = _probe_existing()
+    if reply:
+        if not probed:
+            raise RuntimeError("The live daemon for this session is no longer available.")
+        return probed[0]
+    if not codex_bin:
+        raise RuntimeError("codex CLI not found")
+
+    existing = None
+    if probed:
+        existing, health = probed
+        current_bin = health.get("codexBin")
+        idle = (health.get("activeCount") == 0 and not health.get("inFlightTurns")
+                and not health.get("pendingApprovals"))
+        if (idle and current_bin and os.path.normcase(os.path.realpath(current_bin))
+                != os.path.normcase(os.path.realpath(codex_bin))):
+            result = _daemon_http_request(existing, "POST", "/shutdown", {}, timeout_sec=1.5)
+            if result.get("stopping") is True:
+                existing = None
     if existing is None:
         node_bin = get_node_bin()
         daemon_script = _resolve_live_daemon_script()
         if not node_bin or not daemon_script:
             raise RuntimeError("Node.js or live-daemon.mjs not available for bidirectional app-server.")
-        daemon_dir.mkdir(parents=True, exist_ok=True)
         _chmod_safe(daemon_dir, 0o700)
         idle_ms = "15000" if STATE_DIR.resolve() != _DEFAULT_STATE_DIR.resolve() else str(20 * 60 * 1000)
         spawn_env = build_exec_env({
@@ -2094,6 +2191,8 @@ def _ensure_live_daemon(codex_bin: str) -> dict[str, Any]:
             "CODEX_CONSOLE_DATA_DIR": str(daemon_dir),
             "CODEX_LIVE_DAEMON_DIR": str(daemon_dir),
         })
+        if spawn_env.get("AGY_MODELS_CACHE_FILE"):
+            spawn_env["AGY_MODELS_CACHE_FILE"] = os.path.abspath(os.path.expanduser(spawn_env["AGY_MODELS_CACHE_FILE"]))
         popen_kw: dict[str, Any] = {
             "cwd": str(daemon_dir),
             "env": spawn_env,
@@ -2111,8 +2210,9 @@ def _ensure_live_daemon(codex_bin: str) -> dict[str, Any]:
         )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            existing = _probe_existing()
-            if existing is not None:
+            current = _probe_existing()
+            if current and (not probed or current[0] != probed[0]):
+                existing = current[0]
                 break
             time.sleep(0.05)
         if existing is None:
@@ -2985,7 +3085,7 @@ def execute_single_task(
 
 def cmd_health(_args: argparse.Namespace) -> int:
     candidates = list_codex_candidates()
-    codex_bin = get_codex_bin()
+    codex_bin = get_codex_bin(candidates)
     node_bin = get_node_bin()
     git_bin = get_git_bin()
 
@@ -3077,6 +3177,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         raise ValueError("Manifest must be a non-empty JSON list or an object with a 'tasks' list.")
 
     seen_owned_files: dict[str, int] = {}
+    frontier = None
     # Pre-validate every manifest item's policy and file-ownership boundaries BEFORE starting any worker.
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
@@ -3124,10 +3225,16 @@ def cmd_batch(args: argparse.Namespace) -> int:
         else:
             validate_approval_policy(args.approval_policy)
         normalize_backend(item.get("backend", args.backend))
-        if item.get("model") is not None:
-            selected_model(item.get("model"))
+        model = selected_model(item.get("model"))
         if item.get("effort") is not None:
             validate_effort(item.get("effort"))
+        if item.get("effort") == "persistent":
+            if frontier is None:
+                frontier = discover_frontier_models()
+            try:
+                persistent_model(frontier, explicit_model=model)
+            except ValueError as exc:
+                raise ValueError(f"Manifest item #{idx}: {exc}") from exc
 
     default_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
 
@@ -3306,11 +3413,19 @@ def execute_resume_task(
     if not codex_bin and not dry_run:
         raise RuntimeError("codex CLI not found")
     inherit = difficulty == "auto" and not prefer_wide and quality == "smart"
+    inherited_effort = original.get("effort") if inherit else None
+    inherited_model = original.get("model") if inherit and effort != "persistent" else None
+    frontier = None
+    if original.get("effort") == "persistent" and effort != "persistent" and not selected_model(model):
+        frontier = _ordinary_resume_frontier(effort)
+        if frontier["listed_models"] and inherited_model not in frontier["listed_slugs"]:
+            inherited_model = None
     routing = resolve_model_and_effort(
         difficulty=difficulty,
         prompt=prompt_text,
-        explicit_model=model or (original.get("model") if inherit else None),
-        explicit_effort=effort or (original.get("effort") if inherit else None),
+        explicit_model=model or inherited_model,
+        explicit_effort=effort or (inherited_effort if inherited_effort != "persistent" else None),
+        frontier=frontier,
         quality=quality,
         alternate=alternate,
         prefer_wide=prefer_wide,
@@ -3808,7 +3923,11 @@ def cmd_review(args: argparse.Namespace) -> int:
     flagship_slug, wide_slug = flagship["slug"], wide_fast["slug"]
     author_model = task_record.get("model") if task_record else None
 
-    review_model = selected_model(args.model) or (wide_slug if author_model == flagship_slug else flagship_slug)
+    review_model = selected_model(args.model)
+    if args.effort == "persistent":
+        review_model = persistent_model(frontier, prefer_wide=author_model == flagship_slug, explicit_model=review_model)
+    elif not review_model:
+        review_model = wide_slug if author_model == flagship_slug else flagship_slug
 
     if args.effort:
         review_effort = validate_effort(args.effort)
@@ -4101,10 +4220,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
     if not thread_id:
         raise ValueError("Task has no active Codex session_id to reply to.")
 
-    codex_bin = get_codex_bin()
-    if not codex_bin:
-        raise RuntimeError("codex CLI not found")
-    daemon_info = _ensure_live_daemon(codex_bin)
+    daemon_info = _ensure_live_daemon(reply=True)
 
     answer_text = sys.stdin.read() if args.answer == "-" else args.answer
     steer_text = sys.stdin.read() if args.steer == "-" else args.steer

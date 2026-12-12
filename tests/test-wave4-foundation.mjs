@@ -8,9 +8,140 @@ import path from 'node:path';
 import test from 'node:test';
 import { readRolloutTelemetry } from '../plugins/codex-console/server/codex-store.mjs';
 import { ConsoleDB } from '../plugins/codex-console/server/console-db.mjs';
-import { CodexRunner } from '../plugins/codex-console/server/runner.mjs';
+import { QuotaTracker } from '../plugins/codex-console/server/quota.mjs';
+import { buildExecEnv, CodexRunner } from '../plugins/codex-console/server/runner.mjs';
+import { CodexAppServerBridge } from '../plugins/codex-console/server/app-server-bridge.mjs';
+import { clearCatalogCache, getCodexEnvironmentSnapshot, resolveCodexBin } from '../plugins/codex-console/server/engine-config.mjs';
 import { PluginUpdater, resolveTarBin } from '../plugins/codex-console/server/updater.mjs';
 import { registerConsoleActions } from '../plugins/codex-console/server/console-actions.mjs';
+
+test('console discovers Codex next to the installed Node runtime outside PATH', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-node-'));
+  const env = { GEMINI_CONFIG_DIR: tmp, PATH: '', CODEX_BIN: '' };
+  const previous = { ...process.env };
+  try {
+    Object.assign(process.env, env);
+    const stat = fs.statSync;
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+      if (/^codex(?:\.exe)?$/i.test(path.basename(file)) && !file.startsWith(tmp + path.sep)) {
+        throw new Error('Outside fixture');
+      }
+      return stat(file, ...args);
+    });
+    const directory = path.join(tmp, 'custom runtime', 'bin');
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const command = path.join(directory, 'node' + suffix);
+    const codex = path.join(directory, 'codex' + suffix);
+    fs.mkdirSync(directory, { recursive: true });
+    for (const bin of [command, codex]) fs.writeFileSync(bin, '', { mode: 0o755 });
+    const config = path.join(tmp, 'plugins', 'codex-console', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, JSON.stringify({ mcpServers: { codex_console: { command } } }));
+    assert.equal(resolveCodexBin(), codex);
+    const child = buildExecEnv({ includeDispatchVars: true });
+    assert.equal(child.GEMINI_CONFIG_DIR, tmp);
+    assert.ok((child.PATH || child.Path).split(path.delimiter).includes(directory));
+    fs.writeFileSync(config, '{');
+    clearCatalogCache();
+    assert.notEqual(resolveCodexBin(), codex);
+  } finally {
+    for (const key of Object.keys(env)) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    clearCatalogCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Codex picks the newest PATH or pinned CLI, caches probes and honors overrides', {
+  skip: process.platform === 'win32' && 'uses POSIX shell fixtures',
+}, t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-version-')));
+  const old = path.join(tmp, 'old', 'codex');
+  const alias = path.join(tmp, 'alias', 'codex');
+  const newer = path.join(tmp, 'new', 'codex');
+  const pinned = path.join(tmp, 'pinned', 'codex');
+  const probes = path.join(tmp, 'probes');
+  const env = { GEMINI_CONFIG_DIR: tmp, AGY_MODELS_CACHE_FILE: path.join(tmp, 'models.json'),
+    PATH: [old, alias, newer].map(file => path.dirname(file)).join(path.delimiter), CODEX_BIN: '' };
+  const previous = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(env)) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    clearCatalogCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  Object.assign(process.env, env);
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (file, ...args) => {
+    if (path.basename(file) === 'codex' && !file.startsWith(tmp + path.sep)) throw new Error('Outside fixture');
+    return stat(file, ...args);
+  });
+  const install = (file, version) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `#!/bin/sh
+[ "$1" = "--warmup" ] && exit 0
+[ "$1" = "--version" ] || exit 1
+echo probe >> "${probes}"
+${version ? 'echo codex-cli ' + version : 'exec /bin/sleep 3'}
+`, { mode: 0o755 });
+    // Keep macOS first-launch checks outside the version probe timeout.
+    if (process.platform === 'darwin') execFileSync(file, ['--warmup']);
+  };
+  const probeCount = () => fs.readFileSync(probes, 'utf8').trim().split('\n').length;
+  install(old, '1.9.0');
+  fs.mkdirSync(path.dirname(alias));
+  fs.symlinkSync(old, alias);
+  assert.equal(resolveCodexBin(), old);
+  assert.equal(fs.existsSync(probes), false, 'aliases of a single CLI need no probes');
+  install(newer, '1.10.0-alpha.2');
+  assert.equal(resolveCodexBin(), newer);
+  assert.equal(resolveCodexBin(), newer);
+  assert.equal(probeCount(), 2);
+  install(pinned, '1.10.0');
+  const command = path.join(path.dirname(pinned), 'node');
+  fs.symlinkSync(process.execPath, command);
+  const config = path.join(tmp, 'plugins', 'codex-console', 'mcp_config.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, JSON.stringify({ mcpServers: { codex_console: { command } } }));
+  assert.equal(resolveCodexBin(), pinned);
+  assert.equal(probeCount(), 3);
+  install(newer, '1.11.0');
+  assert.equal(resolveCodexBin(), newer);
+  assert.equal(probeCount(), 4);
+  install(pinned, '1.12.0-beta.10');
+  install(newer, '1.12.0-rc.1');
+  assert.equal(resolveCodexBin(), newer);
+  assert.equal(probeCount(), 6);
+  install(old, '1.12.0-rc.10');
+  assert.equal(resolveCodexBin(), old);
+  assert.equal(probeCount(), 7);
+  process.env.CODEX_BIN = pinned;
+  assert.equal(resolveCodexBin(), pinned);
+  assert.equal(probeCount(), 7);
+
+  process.env.CODEX_BIN = '';
+  install(old, null);
+  const before = performance.now();
+  assert.equal(resolveCodexBin(), newer);
+  assert.ok(performance.now() - before < 1800, 'a broken launcher must time out promptly');
+  assert.equal(probeCount(), 8);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 60_000);
+  assert.equal(resolveCodexBin(), newer);
+  clearCatalogCache();
+  assert.equal(getCodexEnvironmentSnapshot().binPath, newer);
+  const runner = new CodexRunner(null);
+  const quota = new QuotaTracker({ codexBin: runner.codexBin });
+  assert.equal(quota.codexBin, newer);
+  assert.equal(probeCount(), 8, 'neither TTL nor model refresh evicts positive or negative probes');
+  install(old, '1.13.0');
+  assert.equal(resolveCodexBin(), old);
+  assert.equal(probeCount(), 9, 'only the repaired launcher needs a new probe');
+});
 
 test('readRolloutTelemetry parses context occupancy, cache hit rate, cache drop warning, and caches by mtime+size', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-telemetry-'));
@@ -115,6 +246,10 @@ test('ConsoleDB validates and persists Wave 1 plugin-level UI preferences withou
     assert.equal(saved.idleTimeoutSec, 240);
     assert.equal(saved.notifySound, true);
     assert.equal(saved.autoSortNeedsAttention, false);
+    for (const defaultEffort of ['ultra', 'persistent']) {
+      db.setUiPrefs({ defaultEffort });
+      assert.equal(db.getUiPrefs().defaultEffort, defaultEffort);
+    }
 
     assert.throws(() => db.setUiPrefs({ defaultEffort: 'turbo' }), TypeError);
     assert.throws(() => db.setUiPrefs({ warmupMode: 'hardlink' }), TypeError);
@@ -197,11 +332,79 @@ test('PluginUpdater defers hot reload when active managed operations exist', asy
   }
 });
 
+test('persistent routing honors actual model capabilities across CLI, dispatch and live turns', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-effort-'));
+  const db = new ConsoleDB(path.join(tmp, 'data'));
+  const previous = process.env.AGY_MODELS_CACHE_FILE;
+  const cache = path.join(tmp, 'models.json');
+  process.env.AGY_MODELS_CACHE_FILE = path.relative(process.cwd(), cache);
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_MODELS_CACHE_FILE;
+    else process.env.AGY_MODELS_CACHE_FILE = previous;
+    clearCatalogCache();
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const runner = new CodexRunner(db);
+  assert.equal(buildExecEnv({ includeDispatchVars: true }).AGY_MODELS_CACHE_FILE, path.resolve(cache));
+  db.setUiPrefs({ defaultEffort: 'persistent' });
+  const bridge = new CodexAppServerBridge({ consoleDb: db });
+  const connected = t.mock.method(bridge, 'ensureConnected', async () => {});
+  const rpc = t.mock.method(bridge, '_sendRpc', async () => ({ threadId: 'test', turnId: 'turn' }));
+  const launched = t.mock.method(runner, '_startManagedProcess', () => {});
+  const args = { cwd: tmp, prompt: 'Edit', threadId: 'test', taskId: 'task' };
+  const run = () => runner.spawnWorker(args);
+  const resume = () => runner.sendMessage({ ...args, mode: 'dispatch_resume', message: 'Edit', allowDuplicate: true });
+  const review = () => runner.startReview(args);
+  const direct = () => runner.startCodexExec({ ...args, opType: 'exec_resume', mode: 'resume' });
+  const live = () => bridge.startOrResumeInteractiveTurn(args);
+  const flagship = { slug: 'gpt-6.3-astra', supported_reasoning_levels: ['high', 'max'] };
+  const wide = { slug: 'gpt-6.2-sol', context_window: 500000, supported_reasoning_levels: ['max'] };
+  const third = { slug: 'gpt-6.1-special', supported_reasoning_levels: [{ effort: 'persistent' }] };
+  const unknown = { slug: 'gpt-6.0' };
+  const setCatalog = models => fs.writeFileSync(cache, JSON.stringify({ models }));
+  setCatalog([wide, flagship, { ...third, supported_reasoning_levels: [] },
+    { ...third, slug: 'gpt-7', visibility: 'hide' }, { ...third, slug: 'gpt-8', supported_in_api: false }]);
+  for (const action of [run, resume, review, direct, live]) {
+    await assert.rejects(async () => action(), /No listed model supports persistent/);
+  }
+  assert.equal(launched.mock.callCount(), 0);
+  assert.equal(connected.mock.callCount(), 0);
+  setCatalog([{ slug: 'gpt-5', supported_efforts: ['persistent'] }, third, wide, flagship]);
+  assert.throws(() => runner.spawnWorker({ ...args, model: wide.slug }), /does not support persistent/);
+  for (const action of [run, resume, review, direct]) {
+    await action();
+    const argv = launched.mock.calls.at(-1).arguments[0].args;
+    assert.equal(argv[argv.indexOf(action === direct ? '-m' : '--model') + 1], third.slug);
+  }
+  await live();
+  assert.equal(rpc.mock.calls.at(-1).arguments[1].model, third.slug);
+  assert.equal(rpc.mock.calls.at(-1).arguments[1].effort, 'persistent');
+  setCatalog([{ slug: flagship.slug }, wide, third]);
+  assert.equal(runner._resolveExecDefaults().model, third.slug);
+  setCatalog([flagship, wide, unknown]);
+  assert.equal(runner._resolveExecDefaults().model, unknown.slug);
+  setCatalog([{ ...wide, supported_efforts: ['persistent'], supported_reasoning_levels: undefined }, flagship, third]);
+  assert.equal(runner._resolveExecDefaults().model, wide.slug);
+  setCatalog([flagship, wide].map(entry => ({ ...entry, supported_reasoning_levels: ['persistent'] })));
+  assert.equal(runner._resolveExecDefaults().model, flagship.slug);
+  assert.equal(runner._resolveExecDefaults({ dispatch: true }).model, '', 'dispatch retains difficulty-based selection');
+  assert.equal(runner._resolveExecDefaults({ model: wide.slug, dispatch: true }).model, wide.slug);
+  db.setUiPrefs({ defaultModel: wide.slug });
+  assert.equal(runner._resolveExecDefaults().model, wide.slug);
+  setCatalog([flagship, wide, third]);
+  assert.equal(runner._resolveExecDefaults().model, third.slug);
+  fs.unlinkSync(cache);
+  assert.equal(runner._resolveExecDefaults().model, 'gpt-6.3-astra');
+  assert.equal(runner._resolveExecDefaults({ model: 'custom' }).model, 'custom');
+});
+
 test('CodexRunner forwards plugin defaults, rescue preset, and adversarial review flags', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-runner-'));
   const db = new ConsoleDB(path.join(tmp, 'data'));
   const prevDispatch = process.env.AGY_DISPATCH_SCRIPT;
   const prevCodex = process.env.CODEX_BIN;
+  const prevCache = process.env.AGY_MODELS_CACHE_FILE;
   try {
     const fakeDispatch = path.join(tmp, 'fake_dispatch.py');
     fs.writeFileSync(fakeDispatch, [
@@ -218,6 +421,7 @@ test('CodexRunner forwards plugin defaults, rescue preset, and adversarial revie
       { mode: 0o755 });
     process.env.AGY_DISPATCH_SCRIPT = fakeDispatch;
     process.env.CODEX_BIN = fakeCodex;
+    process.env.AGY_MODELS_CACHE_FILE = path.join(tmp, 'models.json');
 
     db.setUiPrefs({ defaultModel: 'gpt-5.4-codex', defaultEffort: 'xhigh', fastMode: true, warmupMode: 'symlink', idleTimeoutSec: 90 });
     const runner = new CodexRunner(db);
@@ -254,9 +458,19 @@ test('CodexRunner forwards plugin defaults, rescue preset, and adversarial revie
     assert.equal(execArgs[execArgs.indexOf('-m') + 1], 'gpt-5.4-codex');
     assert.ok(execArgs.includes('model_reasoning_effort="xhigh"'));
     assert.ok(execArgs.includes('service_tier="priority"'));
+
+    db.setUiPrefs({ defaultModel: 'gpt-6.3-astra', defaultEffort: 'persistent' });
+    const persistent = await waitOp(runner.spawnWorker({ cwd: tmp, prompt: 'Build' }));
+    assert.equal(persistent.status, 'succeeded', persistent.errorText);
+    const { args } = JSON.parse(persistent.outputText);
+    assert.equal(args[args.indexOf('--effort') + 1], 'persistent');
+    const auto = await waitOp(runner.spawnWorker({ cwd: tmp, prompt: 'Edit', effort: 'auto' }));
+    assert.equal(auto.status, 'succeeded', auto.errorText);
+    assert.ok(!JSON.parse(auto.outputText).args.includes('--effort'));
   } finally {
     if (prevDispatch === undefined) delete process.env.AGY_DISPATCH_SCRIPT; else process.env.AGY_DISPATCH_SCRIPT = prevDispatch;
     if (prevCodex === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = prevCodex;
+    if (prevCache === undefined) delete process.env.AGY_MODELS_CACHE_FILE; else process.env.AGY_MODELS_CACHE_FILE = prevCache;
     db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }

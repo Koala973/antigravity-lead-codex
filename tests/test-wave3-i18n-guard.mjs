@@ -55,6 +55,10 @@ assert.equal(
 const missingUiKeys = new Set();
 const uiCallRe = /\bt\(\s*(['"])((?:\\.|(?!\1).)+)\1/g;
 const uiMain = readFileSync(path.join(consoleRoot, 'ui/main.js'), 'utf8');
+for (const [key, zh] of [['Ultra', '超高'], ['Persistent', '持久']]) {
+  assert.equal(translate('zh-CN', key), zh);
+  assert.ok(uiMain.includes(`t('${key}')`), `${key} must use the translation catalog`);
+}
 for (const m of uiMain.matchAll(uiCallRe)) {
   const key = m[1] === '"' ? JSON.parse(`"${m[2]}"`) : m[2].replace(/\\'/g, "'");
   if (translate('zh-CN', key) === key && /[A-Za-z]/.test(key)) {

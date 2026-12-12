@@ -128,7 +128,7 @@ function pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin }) {
     const entry = mcpCfg?.mcpServers?.codex_console;
     if (entry && typeof entry === 'object') {
       entry.command = realNode;
-      entry.env = { ...(entry.env || {}), PATH: buildAugmentedPath(realNode) };
+      entry.env = { ...(entry.env || {}), PATH: buildAugmentedPath(nodeBin) };
       fs.writeFileSync(mcpPath, JSON.stringify(mcpCfg, null, 2) + '\n');
     }
   }
@@ -181,6 +181,7 @@ async function main() {
     process.exit(1);
   }
   ok(`Node.js verified: ${process.version} (${process.execPath})`);
+  process.env.PATH = [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter);
 
   if (mode === 'all') {
     const py = findPython();

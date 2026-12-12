@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { resolveCodexBin, validateBinaryOverride } from './engine-config.mjs';
+import { extraBinDirs, resolveCodexBin, resolvePersistentModel, validateBinaryOverride, VALID_EFFORTS } from './engine-config.mjs';
 import { redactSensitiveText } from './console-db.mjs';
 import { pathHasSymlink, realPath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { safeGitArgs } from './git-args.mjs';
@@ -74,6 +74,7 @@ const EXEC_ENV_WHITELIST = new Set([
 const DISPATCH_INTERNAL_ENV_KEYS = new Set([
   'AGY_DISPATCH_STATE_DIR',
   'AGY_MODELS_CACHE_FILE',
+  'GEMINI_CONFIG_DIR',
   'CODEX_BIN',
 ]);
 
@@ -258,27 +259,17 @@ export function buildExecEnv({ includeDispatchVars = false, extraEnv = null } = 
     }
   }
 
-  const extraPaths = IS_WIN
-    ? [
-        process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
-        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Volta', 'bin') : '',
-        process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'nodejs') : '',
-        process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Git', 'cmd') : '',
-      ].filter(Boolean)
-    : [
-        path.join(os.homedir(), '.local', 'bin'),
-        path.join(os.homedir(), '.npm-global', 'bin'),
-        path.join(os.homedir(), '.volta', 'bin'),
-        '/opt/homebrew/bin',
-        '/usr/local/bin',
-      ];
   const curPath = existingPathVal.split(path.delimiter).filter(Boolean);
-  env[existingPathKey] = [...new Set([...curPath, ...extraPaths])].join(path.delimiter);
+  env[existingPathKey] = [...new Set([...curPath, ...extraBinDirs()])].join(path.delimiter);
   if (IS_WIN) {
     env.PYTHONUTF8 ||= '1';
     env.PYTHONIOENCODING ||= 'utf-8';
   }
   if (extraEnv) Object.assign(env, extraEnv);
+  if (includeDispatchVars && env.AGY_MODELS_CACHE_FILE) {
+    // Dispatch may start in the target repository instead of the console's cwd.
+    env.AGY_MODELS_CACHE_FILE = path.resolve(expandHome(env.AGY_MODELS_CACHE_FILE));
+  }
   return env;
 }
 
@@ -412,7 +403,6 @@ export function openWorkspaceFile(root, relative) {
 }
 
 const VALID_APPROVAL_POLICIES = new Set(['on-request', 'on-failure', 'never']);
-const VALID_EFFORTS = new Set(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const VALID_SERVICE_TIERS = new Set(['auto', 'standard', 'fast', 'priority', 'flex']);
 const VALID_WARMUP_MODES = new Set(['auto', 'copy', 'symlink', 'off']);
 
@@ -428,7 +418,7 @@ function normalizeModelArg(raw) {
 function normalizeEffortArg(raw) {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (!value || value === 'auto') return '';
-  return VALID_EFFORTS.has(value) ? value : '';
+  return VALID_EFFORTS.includes(value) ? value : '';
 }
 
 function normalizeServiceTier(raw, fastMode = false) {
@@ -477,13 +467,16 @@ export class CodexRunner {
     this.maxConcurrentOps = Math.max(1, Number(process.env.CODEX_CONSOLE_MAX_CONCURRENT_OPS) || 4);
   }
 
-  _resolveExecDefaults({ model = '', effort = '', serviceTier = '', warmupMode = '', idleTimeoutSec = null } = {}) {
+  _resolveExecDefaults({ model = '', effort = '', serviceTier = '', warmupMode = '', idleTimeoutSec = null, dispatch = false } = {}) {
     const prefs = this.consoleDb?.getUiPrefs?.() || {};
-    const effModel = normalizeModelArg(model) || normalizeModelArg(prefs.defaultModel);
+    const explicitModel = normalizeModelArg(model);
     const explicitEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
     const effEffort = explicitEffort === 'auto'
       ? ''
       : (normalizeEffortArg(explicitEffort) || normalizeEffortArg(prefs.defaultEffort));
+    const effModel = effEffort === 'persistent'
+      ? resolvePersistentModel(explicitModel, { defaultModel: prefs.defaultModel, dispatch })
+      : explicitModel || normalizeModelArg(prefs.defaultModel);
     const tier = normalizeServiceTier(serviceTier, Boolean(prefs.fastMode));
     const explicitWarmup = typeof warmupMode === 'string' ? warmupMode.trim().toLowerCase() : '';
     const effWarmupMode = normalizeWarmupModeArg(explicitWarmup, prefs.warmupMode || 'auto');
@@ -867,7 +860,7 @@ export class CodexRunner {
       const script = dispatchScript({ strict: true });
       if (!taskId) throw consoleError('task_unlinked', 'A linked dispatch task ID is required to resume.');
       if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
-      const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec });
+      const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec, dispatch: true });
       const op = this.consoleDb.createOp({
         threadId,
         prompt,
@@ -1021,7 +1014,7 @@ export class CodexRunner {
     const script = dispatchScript({ strict: true });
     if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
 
-    const eff = this._resolveExecDefaults({ model, effort, serviceTier, warmupMode, idleTimeoutSec });
+    const eff = this._resolveExecDefaults({ model, effort, serviceTier, warmupMode, idleTimeoutSec, dispatch: true });
     const effectiveEffort = eff.effort || (isRescue ? 'high' : '');
     const normalizedWarmupPaths = normalizeWarmupPathsArg(warmupPaths);
     const effNetwork = network !== false;
@@ -1148,7 +1141,7 @@ export class CodexRunner {
     this._assertConcurrencySlot();
     const script = dispatchScript({ strict: true });
     if (!fs.existsSync(script)) throw consoleError('dispatch_missing', 'Codex dispatch script not found.');
-    const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec });
+    const eff = this._resolveExecDefaults({ model, effort, serviceTier, idleTimeoutSec, dispatch: true });
     const isAdversarial = mode === 'adversarial';
     const args = [script, 'review', '--cwd', cwd, '--approval-policy', 'never'];
     if (taskId) args.push('--task-id', taskId);

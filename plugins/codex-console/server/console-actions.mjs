@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { buildExecEnv, openWorkspaceFile, redactWorkspaceText, resolvePythonBin, updateDispatchTaskStatus } from './runner.mjs';
 import { redactSensitiveText } from './console-db.mjs';
+import { VALID_EFFORTS } from './engine-config.mjs';
 import { safeGitArgs } from './git-args.mjs';
 import { pathHasSymlink, pathWithin, realPath, samePath, sameResolvedPath, stripExtendedPathPrefix } from './path-utils.mjs';
 import { consoleError, msg } from '../shared/server-messages.mjs';
@@ -1349,7 +1350,7 @@ export function registerConsoleActions(server, { store, runner, consoleDb, appBr
     ...thread,
     mode: z.enum(['standard', 'adversarial']).optional(),
     model: z.string().min(1).max(160).optional(),
-    effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+    effort: z.enum(VALID_EFFORTS).optional(),
     serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional(),
     idleTimeoutSec: z.number().int().min(0).max(3600).optional(),
   }, ({ threadId, mode, model, effort, serviceTier, idleTimeoutSec }) => {

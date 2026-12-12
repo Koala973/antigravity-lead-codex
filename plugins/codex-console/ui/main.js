@@ -2751,6 +2751,8 @@ function renderSettingsWorkspace() {
               <option value="high" ${defaultEffort === 'high' ? 'selected' : ''}>High</option>
               <option value="xhigh" ${defaultEffort === 'xhigh' ? 'selected' : ''}>XHigh</option>
               <option value="max" ${defaultEffort === 'max' ? 'selected' : ''}>${t('Max')}</option>
+              <option value="ultra" ${defaultEffort === 'ultra' ? 'selected' : ''}>${t('Ultra')}</option>
+              <option value="persistent" ${defaultEffort === 'persistent' ? 'selected' : ''}>${t('Persistent')}</option>
             </select>
           </label>
           <label class="setting-toggle">

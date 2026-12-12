@@ -20,7 +20,7 @@ import { ConsoleDB, redactSensitiveText } from './console-db.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { CodexRunner, buildExecEnv } from './runner.mjs';
 import { SharedLiveAppBridge } from './live-client.mjs';
-import { getCodexEnvironmentSnapshot } from './engine-config.mjs';
+import { getCodexEnvironmentSnapshot, VALID_EFFORTS } from './engine-config.mjs';
 import { QuotaTracker, localizeQuota } from './quota.mjs';
 import { PluginUpdater } from './updater.mjs';
 import { registerConsoleActions, collectGitDiff, inspectContext, diffLimits } from './console-actions.mjs';
@@ -418,7 +418,7 @@ server.registerTool(
       prompt: z.string().optional().describe("Custom question (omit to diagnose the current blocker)"),
       preset: z.enum(['diagnose_blocker', 'adversarial_review', 'rescue_plan', 'custom']).optional().describe("Preset read-only prompt mode"),
       model: z.string().min(1).max(160).optional().describe("Optional model ID override"),
-      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      effort: z.enum(VALID_EFFORTS).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously for fast answers"),
@@ -478,7 +478,7 @@ server.registerTool(
       network: z.boolean().optional().describe("Enable workspace-write networking for dispatch_resume (default true)"),
       networkApproved: z.boolean().optional().describe("Backward-compatible flag"),
       model: z.string().min(1).max(160).optional().describe("Optional model ID override"),
-      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      effort: z.enum(VALID_EFFORTS).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override"),
       idleTimeoutSec: z.number().int().min(0).max(3600).optional().describe("Optional idle watchdog timeout in seconds (0 disables)"),
       waitMs: z.number().int().min(0).max(25000).optional().describe("Optional milliseconds (up to 25000) to wait synchronously"),
@@ -562,7 +562,7 @@ server.registerTool(
       contract: z.string().max(8000).optional().describe("Shared cross-module interface contract"),
       verify: z.union([z.string().max(2000), z.array(z.string().max(400)).max(20)]).optional().describe("Verification/test commands to run before completing"),
       model: z.string().min(1).max(160).optional().describe("Optional model ID (selected automatically by default)"),
-      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional().describe("Optional reasoning effort override"),
+      effort: z.enum(VALID_EFFORTS).optional().describe("Optional reasoning effort override"),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional().describe("Optional service tier override (fast/priority for high speed)"),
       warmupMode: z.enum(['auto', 'copy', 'symlink', 'off']).optional().describe("Worktree dependency warmup mode (default auto)"),
       warmupPaths: z.union([z.string().max(1000), z.array(z.string().max(240)).max(32)]).optional().describe("Optional custom relative paths to warm into isolated worktrees"),
@@ -715,7 +715,7 @@ server.registerTool(
         traceDisplayMode: z.enum(['grouped', 'expanded']).optional(),
         autoCheckUpdates: z.boolean().optional(),
         defaultModel: z.string().max(160).optional(),
-        defaultEffort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+        defaultEffort: z.enum(VALID_EFFORTS).optional(),
         fastMode: z.boolean().optional(),
         warmupMode: z.enum(['auto', 'copy', 'symlink', 'off']).optional(),
         idleTimeoutSec: z.number().int().min(0).max(3600).optional(),
@@ -881,7 +881,7 @@ server.registerTool(
       cwd: z.string().min(1).max(1024).optional(),
       prompt: z.string().min(1),
       model: z.string().min(1).max(160).optional(),
-      effort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+      effort: z.enum(VALID_EFFORTS).optional(),
       serviceTier: z.enum(['auto', 'standard', 'fast', 'priority', 'flex']).optional(),
       approvalPolicy: z.enum(['on-request', 'on-failure', 'never', 'untrusted']).optional(),
       sandbox: z.enum(['read-only', 'workspace-write']).optional(),

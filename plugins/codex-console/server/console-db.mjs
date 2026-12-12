@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { VALID_EFFORTS } from './engine-config.mjs';
 
 const DEFAULT_UI_PREFS = Object.freeze({
   locale: 'en',
@@ -60,7 +61,7 @@ function validUiPref(key, value) {
   if (key === 'uiStyle') return value === 'minimal' || value === 'glow';
   if (key === 'traceDisplayMode') return value === 'grouped' || value === 'expanded';
   if (key === 'defaultModel') return typeof value === 'string' && value.length <= 160 && !/[\x00-\x1f]/.test(value);
-  if (key === 'defaultEffort') return ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value);
+  if (key === 'defaultEffort') return VALID_EFFORTS.includes(value);
   if (key === 'warmupMode') return ['auto', 'copy', 'symlink', 'off'].includes(value);
   if (key === 'idleTimeoutSec') return Number.isInteger(value) && value >= 0 && value <= 3600;
   return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates', 'fastMode', 'notifySound', 'autoSortNeedsAttention'].includes(key) && typeof value === 'boolean';

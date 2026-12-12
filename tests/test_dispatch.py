@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -32,6 +34,8 @@ class DispatchAndHookTests(unittest.TestCase):
         parse = self.dispatch.parse_codex_semver
         self.assertGreater(parse("codex-cli 0.171.0"), parse("codex-cli 0.171.0-alpha.13"))
         self.assertGreater(parse("codex-cli 0.172.0-alpha.1"), parse("codex-cli 0.171.0"))
+        self.assertGreater(parse("codex-cli 1.2.3-rc.1"), parse("codex-cli 1.2.3-beta.10"))
+        self.assertGreater(parse("codex-cli 1.2.3-rc.10"), parse("codex-cli 1.2.3-rc.2"))
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -40,7 +44,7 @@ class DispatchAndHookTests(unittest.TestCase):
         self.cache = self.root / "models_cache.json"
         env = mock.patch.dict(os.environ, {
             "AGY_DISPATCH_STATE_DIR": str(self.root), "AGY_MODELS_CACHE_FILE": str(self.cache),
-            "CODEX_HOME": str(self.root), "CODEX_BIN": sys.executable,
+            "CODEX_HOME": str(self.root), "CODEX_BIN": sys.executable, "GEMINI_CONFIG_DIR": str(self.root),
         })
         env.start()
         self.addCleanup(env.stop)
@@ -57,6 +61,71 @@ class DispatchAndHookTests(unittest.TestCase):
             code = getattr(self.dispatch, "cmd_" + args.subcommand)(args)
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
+
+    def test_pinned_node_directory_and_newest_codex_respect_override(self):
+        config = self.root / "plugins" / "codex-console" / "mcp_config.json"
+        config.parent.mkdir(parents=True)
+        directory = self.root.resolve() / "custom runtime" / "bin"
+        directory.mkdir(parents=True)
+        suffix = ".exe" if os.name == "nt" else ""
+        node = directory / ("node" + suffix)
+        latest = directory / ("codex" + suffix)
+        bundled = self.root / ("codex" + suffix)
+        for executable in (node, latest, bundled):
+            executable.touch(mode=0o755)
+        config.write_text(json.dumps({"mcpServers": {"codex_console": {"command": str(node)}}}))
+        versions = {str(latest): "codex-cli 1.10.0", str(bundled): "codex-cli 1.9.0"}
+        with mock.patch.dict(os.environ, {"PATH": str(self.root), "NODE_BIN": "", "CODEX_BIN": ""}), \
+             mock.patch.multiple(self.dispatch, BIN_DIRS=(), BUNDLED_CODEX_BIN=str(bundled)), \
+             mock.patch.object(self.dispatch, "_windows_extra_bin_dirs", return_value=()), \
+             mock.patch.object(self.dispatch, "probe_version", side_effect=lambda cmd: versions[cmd[0]]):
+            self.assertEqual(self.dispatch.get_node_bin(), str(node))
+            self.assertEqual(self.dispatch.get_codex_bin(), str(latest))
+            if os.name != "nt":
+                self.assertIn(str(directory), self.dispatch.build_exec_env()["PATH"].split(os.pathsep))
+            os.environ["CODEX_BIN"] = str(bundled)
+            self.assertEqual(self.dispatch.get_codex_bin(), os.path.realpath(bundled))
+            for raw in ("{", '{"mcpServers":null}', '{"mcpServers":{"codex_console":{"command":"node"}}}'):
+                config.write_text(raw)
+                self.assertEqual(self.dispatch._expanded_bin_dirs(), ())
+
+    def test_codex_scans_entire_path_deduplicates_and_rechecks_changed_versions(self):
+        old_dir, new_dir = self.root / "old", self.root / "new"
+        suffix = ".exe" if os.name == "nt" else ""
+        old, new = [parent / ("codex" + suffix) for parent in (old_dir, new_dir)]
+        for binary in (old, new):
+            binary.parent.mkdir()
+            binary.touch(mode=0o755)
+        versions = {str(old): "codex-cli 1.9.0", str(new): "codex-cli 1.10.0-alpha.2"}
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, [old_dir, new_dir])), "CODEX_BIN": ""}), \
+             mock.patch.object(self.dispatch, "_expanded_bin_dirs", return_value=(str(old_dir),)), \
+             mock.patch.object(self.dispatch, "BUNDLED_CODEX_BIN", str(old)), \
+             mock.patch.object(self.dispatch, "probe_version", side_effect=lambda cmd: versions[cmd[0]]) as probe:
+            self.assertEqual([c["bin"] for c in self.dispatch.list_codex_candidates()], [str(new), str(old)])
+            self.assertEqual(self.dispatch.get_codex_bin(), str(new))
+            self.assertEqual(probe.call_count, 2)
+            versions[str(old)] = "codex-cli 1.10.0"
+            old.write_text("new release")
+            self.assertEqual(self.dispatch.get_codex_bin(), str(old))
+            self.assertEqual(probe.call_count, 3)
+            os.environ["CODEX_BIN"] = str(new)
+            self.assertEqual(self.dispatch.get_codex_bin(), os.path.realpath(new))
+            self.assertEqual(probe.call_count, 3)
+
+    def test_windows_path_batch_shim_does_not_hide_later_executable(self):
+        shim, native = self.root / "shim" / "codex.cmd", self.root / "native" / "codex.exe"
+        for binary in (shim, native):
+            binary.parent.mkdir()
+            binary.touch(mode=0o755)
+        windows = SimpleNamespace(**dict(vars(os), name="nt"))
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, [shim.parent, native.parent])),
+                                          "PATHEXT": ".CMD;.EXE", "CODEX_BIN": ""}), \
+             mock.patch.object(self.dispatch, "os", windows), \
+             mock.patch.object(self.dispatch, "_expanded_bin_dirs", return_value=()), \
+             mock.patch.object(self.dispatch, "BUNDLED_CODEX_BIN", ""), \
+             mock.patch.object(self.dispatch, "probe_version", return_value="codex-cli 1.0.0") as probe:
+            self.assertEqual(self.dispatch.get_codex_bin(), str(native))
+            probe.assert_called_once_with([str(native), "--version"])
 
     def test_cu_repair_rechecks_reservation_under_state_lock(self):
         dispatch = self.dispatch
@@ -239,12 +308,243 @@ class DispatchAndHookTests(unittest.TestCase):
             self.cache.write_bytes(b"\xff")
             catalog = self.dispatch.discover_frontier_models()
             self.assertEqual((catalog["source_file"], catalog["wide_fast"]["slug"]), (str(desktop), "gpt-8-codex"))
-        self.assertEqual(self.dispatch.resolve_model_and_effort(**hard)["model"], "gpt-6.2-astra")
+        self.assertEqual(self.dispatch.resolve_model_and_effort(**hard)["model"], "gpt-6.3-astra")
         self.cache.unlink()
         catalog = self.dispatch.discover_frontier_models()
         self.assertFalse(catalog["exists"])
         self.assertEqual(catalog["listed_models"], [])
+        self.assertEqual(catalog["flagship"]["slug"], "gpt-6.3-astra")
         self.assertEqual(catalog["wide_fast"]["slug"], "gpt-6.2-sol")
+
+    def test_frontier_wide_fast_fallback_only_one_minor_back(self):
+        flagship = {"slug": "gpt-6.3-astra", "priority": 1, "context_window": 272000}
+        sol = {"slug": "gpt-6.2-sol", "priority": 2, "context_window": 500000}
+        astra = {"slug": "gpt-6.2-astra", "priority": 3, "context_window": 272000}
+        for others, expected in [
+            ([sol, astra], sol["slug"]),
+            ([sol], sol["slug"]),
+            ([astra], flagship["slug"]),
+            ([{"slug": "gpt-6.2", "context_window": 128000, "description": "For solving complex tasks"}], flagship["slug"]),
+            ([{"slug": "gpt-6.2_minimal", "description": "breakfast flashback"}], flagship["slug"]),
+            ([{"slug": "gpt-6.2_sol"}], "gpt-6.2_sol"),
+            ([], flagship["slug"]),
+            ([sol, {"slug": "gpt-6.3-mini"}], "gpt-6.3-mini"),
+            ([dict(sol, description="LeGaCy"), dict(sol, slug="gpt-6.1-sol"),
+              dict(sol, slug="gpt-5.3-sol"), dict(astra, description="Fast"),
+              dict(astra, slug="gpt-6.2-pro-mini"), dict(astra, slug="gpt-6.2-max-flash")], flagship["slug"]),
+            ([dict(astra, context_window=600000), sol], astra["slug"]),
+            ([dict(astra, slug="gpt-6.2-base", description="Go-to model")], "gpt-6.2-base"),
+            ([dict(sol, slug="gpt-6.2-wide", priority=0), sol, dict(sol, slug="gpt-6.2-mini")], "gpt-6.2-mini"),
+        ]:
+            with self.subTest(others=others):
+                self.cache.write_text(json.dumps([*others, flagship]))
+                route = self.dispatch.resolve_model_and_effort(difficulty="low", prompt="edit")
+                self.assertEqual(route["discovered_flagship"], flagship["slug"])
+                self.assertEqual(route["discovered_wide_fast"], expected)
+                self.assertEqual(route["model"], expected)
+
+    def test_persistent_requires_explicit_effort(self):
+        model = {"slug": "gpt-6.3-astra", "supported_reasoning_levels": [
+            "low", "medium", "high", "xhigh", "max", "ultra", {"effort": "persistent"},
+        ]}
+        self.cache.write_text(json.dumps([model]))
+        self.assertIn("persistent", self.dispatch.discover_frontier_models()["flagship"]["supported_efforts"])
+        for quality, expected in (("smart", "max"), ("max", "ultra"), ("balanced", "xhigh")):
+            route = self.dispatch.resolve_model_and_effort(difficulty="extreme", prompt="work", quality=quality)
+            self.assertEqual(route["effort"], expected)
+        for levels, expected in [(["low", "persistent"], "low"), (["persistent"], "max")]:
+            self.cache.write_text(json.dumps([dict(model, supported_reasoning_levels=levels)]))
+            route = self.dispatch.resolve_model_and_effort(difficulty="extreme", prompt="work")
+            self.assertEqual(route["effort"], expected)
+        sol = {"slug": "gpt-6.2-sol", "context_window": 500000, "supported_reasoning_levels": ["max", "ultra"]}
+        self.cache.write_text(json.dumps([model, sol]))
+        with self.dispatch.locked_state() as state:
+            state["tasks"]["prior"] = {"session_id": "demo", "effort": "persistent", "model": sol["slug"]}
+            state["tasks"]["author"] = {"model": model["slug"]}
+        resume = ("resume", "--task-id", "prior", "--prompt", "continue")
+        automatic = self.cli(*resume, "--cwd", str(self.root), "--dry-run")
+        self.assertNotEqual(automatic["routing"]["effort"], "persistent")
+        for args in [("run", "--prompt", "work", "--isolation", "inplace"), resume, ("review", "--task-id", "author")]:
+            preview = self.cli(*args, "--cwd", str(self.root), "--dry-run", "--effort", "persistent")
+            self.assertIn('model_reasoning_effort="persistent"', preview["command"])
+            self.assertIn(model["slug"], preview["command"])
+        self.cache.unlink()
+        options = dict(difficulty="low", prompt="edit", explicit_effort="persistent")
+        self.assertEqual(self.dispatch.resolve_model_and_effort(**options)["model"], model["slug"])
+        self.assertEqual(self.dispatch.resolve_model_and_effort(**options, explicit_model="custom")["model"], "custom")
+
+    def test_persistent_uses_compatible_catalog_models_for_run_resume_and_review(self):
+        flagship = {"slug": "gpt-6.3-astra", "supported_reasoning_levels": ["high", "max"]}
+        wide = {"slug": "gpt-6.2-sol", "context_window": 500000, "supported_reasoning_levels": ["high", "max"]}
+        third = {"slug": "gpt-6.1-special", "supported_reasoning_levels": [{"effort": "persistent"}]}
+        older = {"slug": "gpt-6.0-special", "supported_efforts": ["persistent"]}
+        with self.dispatch.locked_state() as state:
+            state["tasks"]["prior"] = {"model": flagship["slug"], "session_id": "prior"}
+        common = ("--cwd", str(self.root), "--dry-run", "--effort", "persistent")
+        commands = [("run", "--prompt", "edit", "--isolation", "inplace"),
+                    ("resume", "--task-id", "prior", "--prompt", "edit"), ("review", "--task-id", "prior")]
+        for args in commands:
+            with self.subTest(command=args[0]):
+                self.cache.write_text(json.dumps([older, wide, flagship, third]))
+                preview = self.cli(*args, *common)
+                self.assertIn(third["slug"], preview["command"])
+                with self.assertRaisesRegex(ValueError, "does not support persistent"):
+                    self.cli(*args, *common, "--model", wide["slug"])
+                self.cache.write_text(json.dumps([flagship, wide, dict(third, supported_reasoning_levels=[])]))
+                with self.assertRaisesRegex(ValueError, "No listed model supports persistent"):
+                    self.cli(*args, *common)
+                both = [dict(item, supported_reasoning_levels=["persistent"]) for item in [flagship, wide]]
+                self.cache.write_text(json.dumps(both))
+                self.assertIn(wide["slug"], self.cli(*args, *common)["command"])
+        self.assertIn(flagship["slug"], self.cli(*commands[0], *common, "--difficulty", "hard")["command"])
+
+    def test_persistent_prefers_confirmed_support_over_unknown_metadata(self):
+        unknown = {"slug": "gpt-7-astra"}
+        supported = {"slug": "gpt-5", "supported_efforts": ["persistent"]}
+        unsupported = {"slug": "gpt-7-sol", "supported_reasoning_levels": ["max"]}
+        options = dict(difficulty="low", prompt="edit", explicit_effort="persistent")
+        self.cache.write_text(json.dumps([unknown, unsupported, supported]))
+        self.assertEqual(self.dispatch.resolve_model_and_effort(**options)["model"], supported["slug"])
+        self.cache.write_text(json.dumps([unknown, unsupported]))
+        self.assertEqual(self.dispatch.resolve_model_and_effort(**options)["model"], unknown["slug"])
+
+    def test_resume_leaving_persistent_rechecks_the_inherited_model(self):
+        prior = {"slug": "gpt-7-astra", "supported_efforts": ["persistent"]}
+        only_persistent = {"slug": "gpt-7-sol", "supported_efforts": ["persistent"]}
+        capable = {"slug": "gpt-6.3-astra", "supported_efforts": ["medium", "high"]}
+        fast = {"slug": "gpt-6.2-sol", "supported_efforts": ["medium"]}
+        with self.dispatch.locked_state() as state:
+            state["tasks"]["saved"] = {"session_id": "s", "model": prior["slug"], "effort": "persistent"}
+
+        def route(*args):
+            preview = self.cli("resume", "--task-id", "saved", "--cwd", str(self.root),
+                               "--dry-run", "--prompt", "edit", *args)
+            return preview["routing"]["model"], preview["routing"]["effort"]
+
+        self.cache.write_text(json.dumps([prior, only_persistent, capable, fast]))
+        self.assertEqual(route(), (fast["slug"], "medium"))
+        self.assertEqual(route("--difficulty", "hard"), (capable["slug"], "high"))
+        self.assertEqual(route("--effort", "high"), (capable["slug"], "high"))
+        self.assertEqual(route("--model", capable["slug"]), (capable["slug"], "medium"))
+        self.assertEqual(route("--effort", "persistent"), (only_persistent["slug"], "persistent"))
+        self.cache.write_text(json.dumps([dict(prior, supported_efforts=["high", "persistent"]), fast]))
+        self.assertEqual(route(), (prior["slug"], "high"))
+        self.cache.write_text(json.dumps([prior, only_persistent]))
+        with self.assertRaisesRegex(ValueError, "No listed model supports"):
+            route()
+        self.assertEqual(self.dispatch.pick_supported_effort(("high",), ["persistent"]), "high")
+
+    def test_batch_rejects_incompatible_persistent_before_any_workers_or_writes(self):
+        manifest = self.root / "batch.json"
+        supported = {"slug": "gpt-7-astra", "supported_efforts": ["persistent"]}
+        limited = {"slug": "gpt-7-sol", "supported_efforts": ["high"]}
+        first = {"prompt": "first", "task_id": "first", "files": ["first.txt"]}
+        argv = ("batch", "--manifest", str(manifest), "--cwd", str(self.root))
+        for models, item in [
+            ([supported, limited], {"model": limited["slug"]}),
+            ([limited], {}),
+            ([limited], {"model": "auto", "resume": True, "session_id": "s"}),
+        ]:
+            with self.subTest(item=item):
+                self.cache.write_text(json.dumps(models))
+                manifest.write_text(json.dumps([first, dict(item, prompt="second", effort="persistent")]))
+                before = {p: p.read_bytes() for p in self.root.iterdir()}
+                with mock.patch("concurrent.futures.ThreadPoolExecutor", side_effect=AssertionError("premature worker pool")) as pool, \
+                     mock.patch.object(self.dispatch, "execute_single_task") as run, \
+                     mock.patch.object(self.dispatch, "execute_resume_task") as resume:
+                    with self.assertRaisesRegex(ValueError, "item #1.*persistent"):
+                        self.cli(*argv)
+                    pool.assert_not_called()
+                    run.assert_not_called()
+                    resume.assert_not_called()
+                self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
+        self.cache.write_text(json.dumps([supported, limited]))
+        manifest.write_text(json.dumps([dict(first, isolation="inplace"),
+                                        {"prompt": "second", "effort": "persistent", "isolation": "inplace"}]))
+        batch = self.cli(*argv, "--dry-run")
+        self.assertEqual(batch["results"][1]["routing"]["model"], supported["slug"])
+
+    def test_live_daemon_preserves_active_sessions_and_reply_during_cli_change(self):
+        directory = self.root / "live-daemon"
+        directory.mkdir()
+        info = {"port": 1234, "token": "fixture"}
+        (directory / "live-daemon.json").write_text(json.dumps(info))
+        for health, reply in [
+            ({"activeCount": 1}, False),
+            ({"activeCount": 0, "inFlightTurns": 1}, False),
+            ({"activeCount": 0, "pendingApprovals": [{"id": 123}]}, False),
+            ({"activeCount": 0}, True),
+            ({}, False),
+        ]:
+            calls = []
+
+            def request(_info, method, endpoint, *args, **kwargs):
+                calls.append(endpoint)
+                return {"codexBin": "old", **health} if endpoint == "/health" else {"ok": True}
+
+            with self.subTest(health=health, reply=reply), \
+                 mock.patch.object(self.dispatch, "_resolve_live_daemon_dir", return_value=directory), \
+                 mock.patch.object(self.dispatch, "_daemon_http_request", side_effect=request), \
+                 mock.patch.object(self.dispatch.subprocess, "Popen") as spawn:
+                self.assertEqual(self.dispatch._ensure_live_daemon("new", reply=reply), info)
+                self.assertNotIn("/shutdown", calls)
+                spawn.assert_not_called()
+
+    def test_parallel_workers_share_one_live_daemon_startup(self):
+        directory = self.root / "live-daemon"
+        info = {"port": 1234, "token": "fixture"}
+        ready = threading.Barrier(2, timeout=5)
+        launched = threading.Event()
+
+        def connect():
+            ready.wait()
+            return self.dispatch._ensure_live_daemon("codex")
+
+        def start(*args, **kwargs):
+            # Leave a window where an unlocked second worker would also try to spawn.
+            launched.set()
+
+        with mock.patch.object(self.dispatch, "_resolve_live_daemon_dir", return_value=directory), \
+             mock.patch.object(self.dispatch, "get_node_bin", return_value="node"), \
+             mock.patch.object(self.dispatch, "_daemon_http_request", return_value={"codexBin": "codex"}), \
+             mock.patch.object(self.dispatch.subprocess, "Popen", side_effect=start) as spawn, \
+             ThreadPoolExecutor(max_workers=2) as workers:
+            results = [workers.submit(connect) for _ in range(2)]
+            self.assertTrue(launched.wait(2))
+            metadata = directory / "live-daemon.json"
+            metadata.write_text(json.dumps(info))
+            self.assertEqual([f.result(timeout=6) for f in results], [info, info])
+            spawn.assert_called_once()
+
+    def test_live_daemon_switches_only_when_still_idle_and_passes_model_catalog(self):
+        directory = self.root / "live-daemon"
+        directory.mkdir()
+        info_file = directory / "live-daemon.json"
+        old, new = ({"port": port, "token": "fixture"} for port in (1234, 5678))
+        for busy in (True, False):
+            info_file.write_text(json.dumps(old))
+            shutdown_calls = []
+
+            def request(info, method, endpoint, *args, **kwargs):
+                if endpoint == "/health":
+                    return {"codexBin": "old" if info == old else "new", "activeCount": 0}
+                if endpoint == "/shutdown":
+                    shutdown_calls.append(info)
+                    return {"ok": True, "stopping": not busy}
+                return {"ok": True}
+
+            def start(*args, **kwargs):
+                self.assertEqual(kwargs["env"]["AGY_MODELS_CACHE_FILE"], str(self.cache))
+                info_file.write_text(json.dumps(new))
+
+            with self.subTest(busy=busy), \
+                 mock.patch.object(self.dispatch, "_resolve_live_daemon_dir", return_value=directory), \
+                 mock.patch.object(self.dispatch, "_daemon_http_request", side_effect=request), \
+                 mock.patch.object(self.dispatch, "get_node_bin", return_value="node"), \
+                 mock.patch.object(self.dispatch.subprocess, "Popen", side_effect=start) as spawn:
+                self.assertEqual(self.dispatch._ensure_live_daemon("new"), old if busy else new)
+                self.assertEqual(shutdown_calls, [old])
+                self.assertEqual(spawn.call_count, int(not busy))
 
     def test_batch_alias_order_and_manifest_checks(self):
         manifest = self.root / "batch.json"
@@ -254,7 +554,7 @@ class DispatchAndHookTests(unittest.TestCase):
         batch = self.cli(*argv)
         self.assertEqual(batch["batch_failed"], 0)
         self.assertEqual([r["backend"] for r in batch["results"]], ["codex", "codex"])
-        self.assertEqual([r["routing"]["model"] for r in batch["results"]], ["gpt-6.2-astra", "gpt-6.2-sol"])
+        self.assertEqual([r["routing"]["model"] for r in batch["results"]], ["gpt-6.3-astra", "gpt-6.2-sol"])
         for field, value, message in [
             ("effort", "unknown", "Invalid reasoning effort"), ("model", "bad id", "Invalid model"),
             ("backend", "other-cli", "Unsupported backend"), ("sandbox", "invalid", "Unsupported sandbox"),
@@ -310,7 +610,7 @@ class DispatchAndHookTests(unittest.TestCase):
             self.assertEqual(run["title"], "Update source module")
             self.assertEqual((run["session_id"], run["branch"]), ("task-session", "agy-worker/demo"))
             self.assertEqual(run["approval_policy"], "on-request")
-            self.assertEqual(run["model_used"], "gpt-6.2-astra")
+            self.assertEqual(run["model_used"], "gpt-6.3-astra")
             # Resume defaults to network=True for workspace-write, and --no-network locks it offline
             resume = self.cli("resume", "--session-id", run["session_id"], "--prompt", "inspect",
                               "--no-network", "--backend", "auto")

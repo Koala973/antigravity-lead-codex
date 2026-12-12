@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { redactSensitiveText } from './console-db.mjs';
 import { buildExecEnv, resolveCodexBin } from './runner.mjs';
+import { resolvePersistentModel } from './engine-config.mjs';
 import { consoleError } from '../shared/server-messages.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -675,13 +676,34 @@ export class CodexAppServerBridge {
     return this.readyPromise;
   }
 
-  async startOrResumeInteractiveTurn({
+  resolveTurnOptions({ model = '', effort = '', serviceTier = '', ...params }) {
+    const prefs = this.consoleDb?.getUiPrefs?.() || {};
+    const rawEffort = (effort || '').trim().toLowerCase();
+    const chosenEffort = rawEffort || prefs.defaultEffort;
+    const chosenModel = (model || '').trim();
+    // A headless daemon may outlive the catalog used by the caller to validate this pair.
+    const resolved = !this.consoleDb && chosenModel && chosenModel !== 'auto';
+    return {
+      ...params,
+      model: chosenEffort === 'persistent' && !resolved
+        ? resolvePersistentModel(chosenModel, { defaultModel: prefs.defaultModel })
+        : chosenModel || (prefs.defaultModel || '').trim() || null,
+      effort: chosenEffort && chosenEffort !== 'auto' ? chosenEffort : null,
+      serviceTier: normalizeServiceTierForAppServer(serviceTier, Boolean(prefs.fastMode)),
+    };
+  }
+
+  async startOrResumeInteractiveTurn(params) {
+    return this.startResolvedTurn(this.resolveTurnOptions(params));
+  }
+
+  async startResolvedTurn({
     threadId = null,
     cwd = null,
     prompt,
-    model = '',
-    effort = '',
-    serviceTier = '',
+    model: effModel,
+    effort: effEffort,
+    serviceTier: effTier,
     approvalPolicy = 'on-request',
     sandbox = 'workspace-write',
     networkAccess = true,
@@ -692,15 +714,8 @@ export class CodexAppServerBridge {
   }) {
     const text = String(prompt || '').trim();
     if (!text) throw consoleError('message_empty', 'Message cannot be empty.');
-    await this.ensureConnected();
 
-    const prefs = this.consoleDb?.getUiPrefs?.() || {};
-    const effModel = (model || '').trim() || (prefs.defaultModel || '').trim() || null;
-    const rawEffort = (effort || '').trim().toLowerCase();
-    const effEffort = rawEffort === 'auto'
-      ? null
-      : (rawEffort || (prefs.defaultEffort && prefs.defaultEffort !== 'auto' ? prefs.defaultEffort : null));
-    const effTier = normalizeServiceTierForAppServer(serviceTier, Boolean(prefs.fastMode));
+    await this.ensureConnected();
     const effApproval = normalizeApprovalForAppServer(approvalPolicy);
     const effSandboxPolicy = toSandboxPolicy(sandbox, networkAccess);
 

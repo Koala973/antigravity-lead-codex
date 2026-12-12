@@ -484,6 +484,10 @@ print(json.dumps(payload))
     assert.equal(openTool._meta.ui.resourceUri, 'ui://codex-console/app.html');
     assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
     assert.ok(toolList.some(t => t.name === 'console_ui_prefs'));
+    for (const tool of toolList) {
+      const effort = tool.inputSchema.properties?.effort;
+      if (effort) assert.ok(effort.enum.includes('persistent'), tool.name);
+    }
     assert.ok(toolList.some(t => t.name === 'console_check_update'));
     assert.ok(toolList.some(t => t.name === 'console_apply_update'));
     assert.ok(!toolList.some(t => t.name === 'console_engine_settings'));
@@ -733,9 +737,10 @@ print(json.dumps(payload))
       progressCardEnabled: false,
       traceDisplayMode: 'expanded',
       autoCheckUpdates: false,
+      defaultEffort: 'persistent',
     };
     await prefs('save', { uiStyle: 'glow', catLinkTaskStatus: true, progressCardEnabled: false, traceDisplayMode: 'expanded', autoCheckUpdates: false });
-    assert.deepEqual(await prefs('save', { catEnabled: false }), chosen);
+    assert.deepEqual(await prefs('save', { catEnabled: false, defaultEffort: 'persistent' }), chosen);
     for (const patch of [{ locale: 'de' }, { uiStyle: 'unknown' }, { uiStyle: 'minimal', catEnabled: 'true' }, { unknown: 'field' },
       { traceDisplayMode: 'invalid', progressCardEnabled: true }, { progressCardEnabled: 'yes' }, { autoCheckUpdates: 'yes' }]) {
       assert.equal((await client.call('console_ui_prefs', { action: 'save', prefs: patch })).isError, true);
@@ -809,6 +814,9 @@ print(json.dumps(payload))
     assert.equal(spawned.args[13], '--prompt');
     assert.equal(spawned.args[14], prompt);
     assert.ok(spawned.args.includes('--network'));
+    assert.ok(!spawned.args.includes('--effort'));
+    const persistent = await spawn({ model: 'gpt-6.3-astra', effort: 'persistent' });
+    assert.equal(persistent.args[persistent.args.indexOf('--effort') + 1], 'persistent');
     const offlineSpawned = await spawn({ network: false, taskId: 'offline-worker' });
     assert.ok(offlineSpawned.args.includes('--no-network'));
     const requested = await spawn({
@@ -826,10 +834,34 @@ print(json.dumps(payload))
     assert.ok(requested.args.includes('--network'));
     assert.equal((await data('manage_collab_binding', { action: 'list' })).bindings[0].threadId, 'fixture-session');
 
+    const flagship = { slug: 'gpt-6.3-astra', priority: 1, context_window: 272000 };
+    const sol = { slug: 'gpt-6.2-sol', priority: 2, context_window: 500000 };
+    const astra = { slug: 'gpt-6.2-astra', priority: 3, context_window: 272000 };
+    for (const [others, expected] of [
+      [[sol, astra], sol.slug],
+      [[sol], sol.slug],
+      [[astra], flagship.slug],
+      [[{ slug: 'gpt-6.2', context_window: 128000, description: 'For solving complex tasks' }], flagship.slug],
+      [[{ slug: 'gpt-6.2_minimal', description: 'breakfast flashback' }], flagship.slug],
+      [[{ slug: 'gpt-6.2_sol' }], 'gpt-6.2_sol'],
+      [[], flagship.slug],
+      [[sol, { slug: 'gpt-6.3-mini' }], 'gpt-6.3-mini'],
+      [[{ ...sol, description: 'LeGaCy' }, { ...sol, slug: 'gpt-6.1-sol' }, { ...sol, slug: 'gpt-5.3-sol' },
+        { ...astra, description: 'Fast' }, { ...astra, slug: 'gpt-6.2-pro-mini' },
+        { ...astra, slug: 'gpt-6.2-max-flash' }], flagship.slug],
+      [[{ ...astra, context_window: 600000 }, sol], astra.slug],
+      [[{ ...astra, slug: 'gpt-6.2-base', description: 'Go-to model' }], 'gpt-6.2-base'],
+      [[{ ...sol, slug: 'gpt-6.2-wide', priority: 0 }, sol, { ...sol, slug: 'gpt-6.2-mini' }], 'gpt-6.2-mini'],
+    ]) {
+      fs.writeFileSync(cache, JSON.stringify([...others, flagship]));
+      const { codexEnv } = await snapshot();
+      assert.equal(codexEnv.flagshipModel, flagship.slug);
+      assert.equal(codexEnv.wideFastModel, expected, JSON.stringify(others));
+    }
     fs.unlinkSync(cache);
     const fallback = (await snapshot()).codexEnv;
     assert.equal(fallback.cacheExists, false);
-    assert.equal(fallback.flagshipModel, 'gpt-6.2-astra');
+    assert.equal(fallback.flagshipModel, 'gpt-6.3-astra');
     assert.equal(fallback.wideFastModel, 'gpt-6.2-sol');
     fs.renameSync(path.join(codexHome, 'state_5.sqlite'), path.join(codexHome, 'state-backup.sqlite'));
     recorded.tasks.pending = { task_id: 'pending', backend: 'codex', status: 'running' };

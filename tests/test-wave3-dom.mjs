@@ -230,6 +230,23 @@ test('built app initializes in English and saves and applies locale without relo
   assert.equal(window.document, document);
 });
 
+test('settings save Ultra and Persistent and preserve the selection across locales', async context => {
+  const { get, click, select, model } = await mount(context);
+  click('#tab-settings');
+  const effort = '#prefDefaultEffort';
+  assert.equal(get(effort).value, 'auto');
+  assert.deepEqual(Array.from(get(effort).options, option => option.textContent).slice(-3), ['Max', 'Ultra', 'Persistent']);
+  for (const value of ['ultra', 'persistent']) {
+    select(effort, value);
+    await until(() => model.prefs.defaultEffort === value && !get(effort).disabled, 'save ' + value);
+    assert.equal(get(effort).value, value);
+  }
+  select('#uiLocale', 'zh-CN');
+  await until(() => model.prefs.locale === 'zh-CN' && !get('#uiLocale').disabled, 'switch locale');
+  assert.equal(get(effort).value, 'persistent');
+  assert.deepEqual(Array.from(get(effort).options, option => option.textContent).slice(-2), ['超高', '持久']);
+});
+
 test('unchanged refresh keeps DOM identity and a changed history preserves focus, scroll and disclosure state', async context => {
   const { document, get, click, window, model, calls } = await mount(context);
   const group = get('.trace-group');

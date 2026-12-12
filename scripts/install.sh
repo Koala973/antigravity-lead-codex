@@ -61,6 +61,7 @@ fi
 find_node22() {
   local candidates=()
   [[ -n "${CODEX_CONSOLE_NODE_BIN:-}" ]] && candidates+=("$CODEX_CONSOLE_NODE_BIN")
+  [[ -n "${NODE_BIN:-}" ]] && candidates+=("$NODE_BIN")
   command -v node >/dev/null 2>&1 && candidates+=("$(command -v node)")
   candidates+=(
     "/opt/homebrew/bin/node"
@@ -90,6 +91,8 @@ if [[ -z "$NODE_BIN" ]]; then
   err "Please install Node 22+ (e.g. brew install node@22 or nvm install 22) and re-run."
   exit 1
 fi
+NODE_DIR="$("$NODE_BIN" -p 'require("node:path").dirname(process.execPath)')"
+export PATH="$NODE_DIR:$(dirname "$NODE_BIN"):$PATH"
 NPM_BIN="$(dirname "$NODE_BIN")/npm"
 [[ -x "$NPM_BIN" ]] || NPM_BIN="$(command -v npm || true)"
 if [[ -z "$NPM_BIN" ]]; then
@@ -160,10 +163,10 @@ chmod +x "$PLUGINS_DIR/codex-console/bin/run-server.sh"
 
 if [[ "$SKIP_UI_BUILD" -eq 1 && -f "$PLUGINS_DIR/codex-console/dist/app.html" ]]; then
   log "Installing production Node.js dependencies for codex-console (npm ci --omit=dev; reusing prebuilt dist/app.html)..."
-  (cd "$PLUGINS_DIR/codex-console" && PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" ci --omit=dev --no-audit --no-fund)
+  (cd "$PLUGINS_DIR/codex-console" && "$NPM_BIN" ci --omit=dev --no-audit --no-fund)
 else
   log "Installing Node.js dependencies and building codex-console UI..."
-  (cd "$PLUGINS_DIR/codex-console" && PATH="$(dirname "$NODE_BIN"):$PATH" "$NPM_BIN" ci --no-audit --no-fund && "$NPM_BIN" run build:ui)
+  (cd "$PLUGINS_DIR/codex-console" && "$NPM_BIN" ci --no-audit --no-fund && "$NPM_BIN" run build:ui)
 fi
 "$NODE_BIN" -e '
 const fs = require("node:fs"), os = require("node:os"), path = require("node:path");

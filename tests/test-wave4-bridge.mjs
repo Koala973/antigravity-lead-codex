@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerBridge } from '../plugins/codex-console/server/app-server-bridge.mjs';
 import { SharedLiveAppBridge } from '../plugins/codex-console/server/live-client.mjs';
+import { startLiveDaemonServer } from '../plugins/codex-console/server/live-daemon.mjs';
 import { ConsoleDB } from '../plugins/codex-console/server/console-db.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -243,6 +244,124 @@ test('CodexAppServerBridge replays turn/start, turn/plan/updated, tokenUsage, tu
   }
 });
 
+test('daemon refuses a shutdown that races with a turn start or pending interaction', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-switch-'));
+  const daemon = await startLiveDaemonServer({ dataDir: tmp, idleExitMs: 0, codexBinOverride: process.execPath });
+  const request = async endpoint => {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}${endpoint}`, {
+      method: endpoint === '/health' ? 'GET' : 'POST',
+      headers: { Authorization: 'Bearer ' + daemon.token },
+    });
+    return res.json();
+  };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.mock.method(daemon.bridge, 'startOrResumeInteractiveTurn', async () => {
+    started.resolve();
+    await release.promise;
+    return { threadId: 'one' };
+  });
+  let active = 0;
+  t.mock.method(daemon.bridge, 'getActiveCount', () => active);
+  try {
+    assert.equal((await request('/health')).activeCount, 0);
+    const turn = request('/turn/start');
+    await started.promise;
+    try {
+      assert.equal((await request('/health')).inFlightTurns, 1);
+      assert.equal((await request('/shutdown')).stopping, false);
+    } finally {
+      release.resolve();
+      await turn;
+    }
+    active = 1;
+    assert.equal((await request('/shutdown')).stopping, false);
+    assert.ok(fs.existsSync(daemon.infoPath));
+    active = 0;
+    assert.equal((await request('/shutdown')).stopping, true);
+  } finally {
+    daemon.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('headless daemon accepts resolved pairs without rechecking a different model catalog', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-catalog-'));
+  const previous = process.env.AGY_MODELS_CACHE_FILE;
+  const cache = path.join(tmp, 'models.json');
+  fs.writeFileSync(cache, JSON.stringify([{ slug: 'gpt-7', supported_efforts: ['high'] }]));
+  process.env.AGY_MODELS_CACHE_FILE = cache;
+  const bridge = new CodexAppServerBridge({ consoleDb: null });
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_MODELS_CACHE_FILE;
+    else process.env.AGY_MODELS_CACHE_FILE = previous;
+    bridge.shutdownAll();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  t.mock.method(bridge, 'ensureConnected', async () => {});
+  const rpc = t.mock.method(bridge, '_sendRpc', async () => ({ threadId: 'remote', turnId: 'turn' }));
+  await bridge.startOrResumeInteractiveTurn({ prompt: 'Edit', model: 'gpt-7', effort: 'persistent' });
+  const params = rpc.mock.calls.at(-1).arguments[1];
+  assert.equal(params.model, 'gpt-7');
+  assert.equal(params.effort, 'persistent');
+  await assert.rejects(bridge.startOrResumeInteractiveTurn({ prompt: 'Edit', effort: 'persistent' }),
+    /No listed model supports persistent/);
+});
+
+test('shared bridge resolves saved effort, explicit auto and compatible models identically before local or remote turns', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-shared-'));
+  const cache = path.join(tmp, 'models.json');
+  fs.writeFileSync(cache, JSON.stringify([
+    { slug: 'gpt-7-astra', supported_efforts: ['high'] },
+    { slug: 'gpt-7-sol', supported_efforts: ['medium'] },
+    { slug: 'gpt-6.3-astra', supported_efforts: ['persistent'] },
+  ]));
+  const previous = { ...process.env };
+  process.env.AGY_MODELS_CACHE_FILE = cache;
+  process.env.CODEX_LIVE_DAEMON_DIR = tmp;
+  const db = new ConsoleDB(path.join(tmp, 'data'));
+  db.setUiPrefs({ defaultModel: 'gpt-7-sol', defaultEffort: 'persistent', fastMode: true });
+  const prefs = t.mock.method(db, 'getUiPrefs');
+  const daemon = await startLiveDaemonServer({ dataDir: tmp, idleExitMs: 0, codexBinOverride: process.execPath });
+  const shared = new SharedLiveAppBridge({ dataDir: tmp, consoleDb: db });
+  t.after(() => {
+    for (const key of ['CODEX_LIVE_DAEMON_DIR', 'AGY_MODELS_CACHE_FILE']) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    shared.shutdownAll();
+    daemon.shutdown();
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const turns = [];
+  for (const bridge of [shared.local, daemon.bridge]) {
+    t.mock.method(bridge, 'ensureConnected', async () => {});
+    t.mock.method(bridge, '_sendRpc', async (method, params) => {
+      if (method === 'turn/start') turns.push({ remote: bridge === daemon.bridge, ...params });
+      return { threadId: params.threadId, turnId: 'turn' };
+    });
+  }
+  daemon.bridge._ensureSession('remote');
+  await shared.syncRemote({ force: true });
+  for (const threadId of ['local', 'remote']) {
+    for (const [effort, expected, model] of [[undefined, 'persistent', 'gpt-6.3-astra'],
+      ['auto', undefined, 'gpt-7-sol'], ['medium', 'medium', 'gpt-7-sol']]) {
+      const before = prefs.mock.callCount();
+      await shared.startOrResumeInteractiveTurn({ threadId, prompt: 'Edit', effort });
+      const sent = turns.at(-1);
+      assert.equal(sent.remote, threadId === 'remote');
+      assert.equal(sent.effort, expected);
+      assert.equal(sent.model, model);
+      assert.equal(sent.serviceTierForTurn, 'priority');
+      assert.equal(prefs.mock.callCount(), before + 1);
+    }
+    await assert.rejects(shared.startOrResumeInteractiveTurn({ threadId, prompt: 'Edit', model: 'gpt-7-sol' }),
+      /does not support persistent/);
+  }
+  assert.equal(turns.length, 6);
+});
+
 test('dispatch.py run + live-daemon + SharedLiveAppBridge + dispatch.py reply complete full ask_brain wakeup loop', async () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wave4-e2e-live-')));
   const repoDir = path.join(tmp, 'repo');
@@ -415,7 +534,7 @@ rl.on('line', (line) => {
       DISPATCH_PY, 'reply',
       '--task-id', 'pool-tune',
       '--answer', '32',
-    ], { encoding: 'utf8', env, timeout: 15_000, windowsHide: true });
+    ], { encoding: 'utf8', env: { ...env, CODEX_BIN: process.execPath }, timeout: 15_000, windowsHide: true });
 
     assert.equal(replyRes.status, 0, replyRes.stderr);
     const completed = JSON.parse(replyRes.stdout);

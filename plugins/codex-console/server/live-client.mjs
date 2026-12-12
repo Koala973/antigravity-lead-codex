@@ -177,14 +177,15 @@ export class SharedLiveAppBridge {
     return this.local.getActiveCount() + remoteActive;
   }
 
-  async startOrResumeInteractiveTurn(params) {
+  async startOrResumeInteractiveTurn(input) {
+    const params = this.local.resolveTurnOptions(input);
     const info = readDaemonInfo(this.dataDir);
     if (info && params?.threadId && this._remoteStates[params.threadId]) {
       const res = await daemonRequest(info, 'POST', '/turn/start', params, 15_000);
       await this.syncRemote({ force: true });
       return res;
     }
-    return this.local.startOrResumeInteractiveTurn(params);
+    return this.local.startResolvedTurn(params);
   }
 
   async steerActiveTurn({ threadId, input }) {

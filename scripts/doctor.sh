@@ -22,6 +22,7 @@ echo "=== Antigravity-Lead-Codex Doctor ==="
 echo "OS: $(uname -s) $(uname -m)"
 
 # 1. Check Node >= 22.5 + node:sqlite (including --experimental-sqlite on 22.5-22.12)
+CODEX_CONSOLE_NODE_BIN="${CODEX_CONSOLE_NODE_BIN:-${NODE_BIN:-}}"
 NODE_BIN=""
 for cand in "${CODEX_CONSOLE_NODE_BIN:-}" "$(command -v node || true)" /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.local/bin/node"; do
   [[ -n "$cand" && -x "$cand" ]] || continue
