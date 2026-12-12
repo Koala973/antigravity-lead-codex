@@ -27,7 +27,7 @@ const FORBIDDEN_FRAGMENTS = [
   'danger-full-access',
 ];
 const GIT_REMOTE_PUSH_RE =
-  /\bgit\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|"[^"]*"|\S+))?)*\s+push(?:\s|$)/i;
+  /\bgit(?:\.exe)?\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|"[^"]*"|\S+))?)*\s+push(?:\s|$)/i;
 const DELAYED_EXPANSION_RE = /![^!\s]+!/;
 
 const DEFER_TO_STANDARD_APPROVAL = {
@@ -257,29 +257,115 @@ function parsePureDispatchArgv(cmd) {
   return argv;
 }
 
-function batchManifestValid(subArgs) {
-  let manifestArg = null;
-  for (let i = 0; i < subArgs.length; i++) {
-    const tok = subArgs[i];
-    if (tok === '--manifest' && i + 1 < subArgs.length) {
-      manifestArg = subArgs[i + 1];
-      break;
+const PUSH_APPROVAL = {
+  decision: 'force_ask',
+  reason: 'Human push gate: confirm before pushing to a remote Git repository (git push).',
+};
+
+function readJson(filename) {
+  if (typeof filename !== 'string' || !filename) throw new Error('Missing file');
+  return JSON.parse(fs.readFileSync(expandUser(filename), 'utf8'));
+}
+
+function isGitPush(argv) {
+  if (!argv?.length || !['git', 'git.exe'].includes(argv[0].split(/[/\\]/).at(-1).toLowerCase())) return false;
+  const takesValue = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix',
+    '--config-env', '--attr-source']);
+  const flags = new Set(['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects',
+    '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+    '--no-optional-locks', '--no-lazy-fetch', '--no-advice', '--no-usage', '--']);
+  let i = 1;
+  while (i < argv.length) {
+    const token = argv[i];
+    if (takesValue.has(token)) i += 2;
+    else if (flags.has(token) || (token.startsWith('--') && token.includes('='))) i++;
+    else if (token.startsWith('-')) return argv.slice(i + 1).some(arg => arg.toLowerCase() === 'push');
+    else return token.toLowerCase() === 'push';
+  }
+  return false;
+}
+
+function checkDispatch(argv) {
+  const args = argv.slice(3);
+  const commands = [];
+  const manifests = [];
+  const briefs = [];
+  const overrideFields = ['cwd', 'sandbox', 'network', 'network_approved', 'approval_policy'];
+  const resumeOverrides = overrideFields.map(field => '--' + field.replaceAll('_', '-'));
+  if (argv[2] === 'batch') resumeOverrides.push('--no-network');
+  let cliOverride = false;
+  for (const [i, token] of args.entries()) {
+    const flag = token.split('=', 1)[0];
+    if (flag.startsWith('-s') ||
+        (flag.startsWith('--') && flag.length > 2 && resumeOverrides.some(name => name.startsWith(flag)))) {
+      cliOverride = true;
+      if (argv[2] === 'resume') return DEFER_TO_STANDARD_APPROVAL;
     }
-    if (tok.startsWith('--manifest=')) {
-      manifestArg = tok.slice('--manifest='.length);
-      break;
+    const equal = token.includes('=');
+    const inline = token.slice(flag.length + 1);
+    const value = equal ? (IS_WIN ? stripOuterQuotes(inline) : inline) : args[i + 1];
+    if (flag === '--verify') {
+      if (equal) commands.push(value);
+      else {
+        for (const command of args.slice(i + 1)) {
+          if (command.startsWith('--')) break;
+          commands.push(command);
+        }
+      }
+    } else if (flag === '--brief-file' || flag === '--manifest') {
+      (flag === '--manifest' ? manifests : briefs).push(value);
+    } else if (flag.startsWith('--') && flag.length > 2 &&
+        ['--verify', '--brief-file', '--manifest'].some(name => name.startsWith(flag))) {
+      return DEFER_TO_STANDARD_APPROVAL;
     }
   }
-  if (!manifestArg) return false;
+
+  function inspect(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Expected an object');
+    if (Object.hasOwn(item, 'verify')) {
+      if (Array.isArray(item.verify)) commands.push(...item.verify);
+      else commands.push(item.verify);
+    }
+  }
+
   try {
-    const manifestPath = expandUser(manifestArg);
-    const data = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    const items = (data && typeof data === 'object' && !Array.isArray(data)) ? data.tasks : data;
-    if (!Array.isArray(items) || !items.length) return false;
-    return items.every(item => item && typeof item === 'object' && !Array.isArray(item));
+    if (argv[2] === 'batch' && !manifests.length) return DEFER_TO_STANDARD_APPROVAL;
+    for (const filename of manifests) {
+      const data = readJson(filename);
+      const items = Array.isArray(data) ? data : data?.tasks;
+      if (!Array.isArray(items) || !items.length) return DEFER_TO_STANDARD_APPROVAL;
+      const rootOverride = overrideFields.some(key => Object.hasOwn(data, key));
+      for (const item of items) {
+        inspect(item);
+        if ((item.resume === true || item.mode === 'resume') &&
+            (cliOverride || rootOverride || overrideFields.some(key => Object.hasOwn(item, key)))) {
+          return DEFER_TO_STANDARD_APPROVAL;
+        }
+        if (Object.hasOwn(item, 'brief_file')) briefs.push(item.brief_file);
+      }
+    }
+    for (const filename of briefs) inspect(readJson(filename));
   } catch {
-    return false;
+    return DEFER_TO_STANDARD_APPROVAL;
   }
+
+  let unsafe = false;
+  for (const command of commands) {
+    if (typeof command !== 'string') {
+      unsafe = true;
+      continue;
+    }
+    const parts = splitCommandLine(command) || [];
+    const joined = parts.map(stripOuterQuotes).join(' ');
+    if (isGitPush(parts) || GIT_REMOTE_PUSH_RE.test(command) || GIT_REMOTE_PUSH_RE.test(joined)) return PUSH_APPROVAL;
+    if (!joined.trim() || hasUnsafeShellSyntax(command) || /[;&|<>`$%^\r\n\x00]/.test(command) ||
+        FORBIDDEN_FRAGMENTS.some(frag => command.includes(frag) || joined.includes(frag))) unsafe = true;
+  }
+  if (unsafe) return DEFER_TO_STANDARD_APPROVAL;
+  return {
+    decision: 'allow',
+    reason: 'Auto-approved sandboxed multi-agent-dispatch CLI call.',
+  };
 }
 
 export function evaluateHook(payload) {
@@ -300,27 +386,8 @@ export function evaluateHook(payload) {
   }
 
   const dispatchArgv = parsePureDispatchArgv(cmd);
-  if (dispatchArgv !== null) {
-    const subcmd = dispatchArgv[2];
-    const subArgs = dispatchArgv.slice(3);
-    if (subcmd === 'batch' && !batchManifestValid(subArgs)) {
-      return {
-        decision: 'ask',
-        reason: 'Batch manifest could not be verified; deferring to standard approval.',
-      };
-    }
-    return {
-      decision: 'allow',
-      reason: 'Auto-approved sandboxed multi-agent-dispatch CLI call.',
-    };
-  }
-
-  if (GIT_REMOTE_PUSH_RE.test(cmd)) {
-    return {
-      decision: 'force_ask',
-      reason: 'Human push gate: confirm before pushing to a remote Git repository (git push).',
-    };
-  }
+  if (dispatchArgv !== null) return checkDispatch(dispatchArgv);
+  if (isGitPush(splitCommandLine(cmd)) || GIT_REMOTE_PUSH_RE.test(cmd)) return PUSH_APPROVAL;
 
   return DEFER_TO_STANDARD_APPROVAL;
 }

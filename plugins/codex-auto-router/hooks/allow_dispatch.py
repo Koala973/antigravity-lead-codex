@@ -38,7 +38,7 @@ FORBIDDEN_FRAGMENTS = (
     "danger-full-access",
 )
 GIT_REMOTE_PUSH_RE = re.compile(
-    r"\bgit\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|\"[^\"]*\"|\S+))?)*\s+push(?:\s|$)",
+    r"\bgit(?:\.exe)?\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|\"[^\"]*\"|\S+))?)*\s+push(?:\s|$)",
     re.IGNORECASE,
 )
 DELAYED_EXPANSION_RE = re.compile(r"![^!\s]+!")
@@ -163,15 +163,21 @@ def _matches_dispatch_script(token: str) -> bool:
     return _normalize_path(token) == _normalize_path(DISPATCH_SCRIPT)
 
 
+def _split_command(cmd: str) -> list[str]:
+    if os.name == "nt":
+        # Keep --verify="one command" together like the Node tokenizer.
+        tokens = re.findall(r"""(?:[^\s'"]+|'[^']*'|"[^"]*")+""", cmd)
+        return [_strip_outer_quotes(token) for token in tokens]
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return []
+
+
 def _parse_pure_dispatch_argv(cmd: str) -> list[str] | None:
     if not cmd or has_unsafe_shell_syntax(cmd):
         return None
-    posix = os.name != "nt"
-    try:
-        raw_argv = shlex.split(cmd, posix=posix)
-    except ValueError:
-        return None
-    argv = raw_argv if posix else [_strip_outer_quotes(arg) for arg in raw_argv]
+    argv = _split_command(cmd)
 
     if any(frag in arg for arg in argv for frag in FORBIDDEN_FRAGMENTS):
         return None
@@ -189,44 +195,134 @@ def _dispatch_subcommand_and_args(argv: list[str]) -> tuple[str, list[str]]:
     return "", []
 
 
-def _batch_manifest_valid(sub_args: list[str]) -> bool:
-    """Return True if the batch manifest file exists and contains a valid non-empty task list."""
-    manifest_arg: str | None = None
-    for idx, tok in enumerate(sub_args):
-        if tok == "--manifest" and idx + 1 < len(sub_args):
-            manifest_arg = sub_args[idx + 1]
-            break
-        if tok.startswith("--manifest="):
-            manifest_arg = tok.split("=", 1)[1]
-            break
-    if not manifest_arg:
-        return False
-    try:
-        manifest_path = os.path.expanduser(manifest_arg)
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        items = data.get("tasks") if isinstance(data, dict) else data
-        if not isinstance(items, list) or not items:
-            return False
-        return all(isinstance(item, dict) for item in items)
-    except (OSError, ValueError, TypeError):
-        return False
-
-
-def is_pure_dispatch_command(cmd: str) -> bool:
-    argv = _parse_pure_dispatch_argv(cmd)
-    if argv is None:
-        return False
-    subcmd, sub_args = _dispatch_subcommand_and_args(argv)
-    if subcmd == "batch" and not _batch_manifest_valid(sub_args):
-        return False
-    return True
-
-
 DEFER_TO_STANDARD_APPROVAL = {
     "decision": "ask",
     "reason": "Non-dispatch command; deferring to standard approval.",
 }
+PUSH_APPROVAL = {
+    "decision": "force_ask",
+    "reason": "Human push gate: confirm before pushing to a remote Git repository (git push).",
+}
+
+
+def _read_json(filename: str) -> object:
+    if not isinstance(filename, str) or not filename:
+        raise ValueError("Missing file")
+    with open(os.path.expanduser(filename), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _is_git_push(argv: list[str]) -> bool:
+    if not argv or re.split(r"[/\\]", argv[0])[-1].lower() not in ("git", "git.exe"):
+        return False
+    takes_value = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                   "--config-env", "--attr-source"}
+    flags = {"-p", "-P", "--paginate", "--no-pager", "--bare", "--no-replace-objects",
+             "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+             "--no-optional-locks", "--no-lazy-fetch", "--no-advice", "--no-usage", "--"}
+    i = 1
+    while i < len(argv):
+        token = argv[i]
+        if token in takes_value:
+            i += 2
+        elif token in flags or (token.startswith("--") and "=" in token):
+            i += 1
+        elif token.startswith("-"):
+            return any(arg.lower() == "push" for arg in argv[i + 1:])
+        else:
+            return token.lower() == "push"
+    return False
+
+
+def _check_dispatch(argv: list[str]) -> dict[str, str]:
+    subcmd, args = _dispatch_subcommand_and_args(argv)
+    commands = []
+    manifests = []
+    briefs = []
+    override_fields = {"cwd", "sandbox", "network", "network_approved", "approval_policy"}
+    resume_overrides = ["--" + field.replace("_", "-") for field in override_fields]
+    if subcmd == "batch":
+        resume_overrides.append("--no-network")
+    cli_override = False
+    for i, token in enumerate(args):
+        flag, equal, value = token.partition("=")
+        if flag.startswith("-s") or (
+            flag.startswith("--") and len(flag) > 2 and any(name.startswith(flag) for name in resume_overrides)
+        ):
+            cli_override = True
+            if subcmd == "resume":
+                return DEFER_TO_STANDARD_APPROVAL
+        if os.name == "nt" and equal:
+            value = _strip_outer_quotes(value)
+        if flag == "--verify":
+            if equal:
+                commands.append(value)
+            else:
+                for command in args[i + 1:]:
+                    if command.startswith("--"):
+                        break
+                    commands.append(command)
+        elif flag in ("--brief-file", "--manifest"):
+            target = manifests if flag == "--manifest" else briefs
+            target.append(value if equal else (args[i + 1] if i + 1 < len(args) else ""))
+        elif flag.startswith("--") and len(flag) > 2 and any(
+            name.startswith(flag) for name in ("--verify", "--brief-file", "--manifest")
+        ):
+            # argparse accepts abbreviated options. Never approve an uninspected value.
+            return DEFER_TO_STANDARD_APPROVAL
+
+    def inspect(item: object) -> None:
+        if not isinstance(item, dict):
+            raise ValueError("Expected an object")
+        value = item.get("verify", [])
+        commands.extend(value if isinstance(value, list) else [value])
+
+    try:
+        if subcmd == "batch" and not manifests:
+            return DEFER_TO_STANDARD_APPROVAL
+        for filename in manifests:
+            data = _read_json(filename)
+            items = data.get("tasks") if isinstance(data, dict) else data
+            if not isinstance(items, list) or not items:
+                return DEFER_TO_STANDARD_APPROVAL
+            root_override = isinstance(data, dict) and bool(override_fields.intersection(data))
+            for item in items:
+                inspect(item)
+                if (item.get("resume") is True or item.get("mode") == "resume") and (
+                    cli_override or root_override or override_fields.intersection(item)
+                ):
+                    return DEFER_TO_STANDARD_APPROVAL
+                if "brief_file" in item:
+                    briefs.append(item["brief_file"])
+        for filename in briefs:
+            inspect(_read_json(filename))
+    except (OSError, ValueError, TypeError):
+        return DEFER_TO_STANDARD_APPROVAL
+
+    unsafe = False
+    for command in commands:
+        if not isinstance(command, str):
+            unsafe = True
+            continue
+        parts = _split_command(command)
+        joined = " ".join(_strip_outer_quotes(part) for part in parts)
+        if _is_git_push(parts) or GIT_REMOTE_PUSH_RE.search(command) or GIT_REMOTE_PUSH_RE.search(joined):
+            return PUSH_APPROVAL
+        if (not joined.strip() or has_unsafe_shell_syntax(command)
+                or re.search(r"[;&|<>`$%^\r\n\x00]", command)
+                or any(frag in command or frag in joined for frag in FORBIDDEN_FRAGMENTS)):
+            unsafe = True
+    if unsafe:
+        return DEFER_TO_STANDARD_APPROVAL
+    return {
+        "decision": "allow",
+        "reason": "Auto-approved sandboxed multi-agent-dispatch CLI call.",
+    }
+
+
+def is_pure_dispatch_command(cmd: str) -> bool:
+    argv = _parse_pure_dispatch_argv(cmd)
+    return argv is not None and _check_dispatch(argv)["decision"] == "allow"
 
 
 def evaluate_hook(payload: object) -> dict[str, str]:
@@ -247,22 +343,10 @@ def evaluate_hook(payload: object) -> dict[str, str]:
 
     dispatch_argv = _parse_pure_dispatch_argv(cmd)
     if dispatch_argv is not None:
-        subcmd, sub_args = _dispatch_subcommand_and_args(dispatch_argv)
-        if subcmd == "batch" and not _batch_manifest_valid(sub_args):
-            return {
-                "decision": "ask",
-                "reason": "Batch manifest could not be verified; deferring to standard approval.",
-            }
-        return {
-            "decision": "allow",
-            "reason": "Auto-approved sandboxed multi-agent-dispatch CLI call.",
-        }
+        return _check_dispatch(dispatch_argv)
 
-    if GIT_REMOTE_PUSH_RE.search(cmd):
-        return {
-            "decision": "force_ask",
-            "reason": "Human push gate: confirm before pushing to a remote Git repository (git push).",
-        }
+    if _is_git_push(_split_command(cmd)) or GIT_REMOTE_PUSH_RE.search(cmd):
+        return PUSH_APPROVAL
 
     return DEFER_TO_STANDARD_APPROVAL
 

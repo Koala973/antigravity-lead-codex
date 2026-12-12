@@ -376,6 +376,9 @@ test('dispatch.py run + live-daemon + SharedLiveAppBridge + dispatch.py reply co
   execFileSync('git', ['-C', repoDir, 'config', 'commit.gpgsign', 'false'], { windowsHide: true });
   execFileSync('git', ['-C', repoDir, 'config', 'core.autocrlf', 'false'], { windowsHide: true });
   fs.writeFileSync(path.join(repoDir, 'pool.js'), 'export const maxPool = 10;\n');
+  fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({
+    name: 'pool-fixture', scripts: { test: 'node --check pool.js' },
+  }));
   execFileSync('git', ['-C', repoDir, 'add', '.'], { windowsHide: true });
   execFileSync('git', ['-C', repoDir, 'commit', '-qm', 'init'], { windowsHide: true });
 
@@ -384,6 +387,8 @@ test('dispatch.py run + live-daemon + SharedLiveAppBridge + dispatch.py reply co
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 
 if (process.argv.includes('--version')) {
   console.log('codex-cli 0.171.0');
@@ -407,6 +412,19 @@ rl.on('line', (line) => {
     return;
   }
   if (msg.method === 'initialized') return;
+  if (msg.method === 'command/exec') {
+    const { command, cwd, timeoutMs, sandboxPolicy } = msg.params;
+    assert.equal(sandboxPolicy.type, 'workspaceWrite');
+    assert.ok(sandboxPolicy.writableRoots.includes(cwd));
+    assert.equal(fs.realpathSync(cwd), fs.realpathSync(process.cwd()));
+    assert.equal(sandboxPolicy.networkAccess, true);
+    assert.ok(timeoutMs > 0 && timeoutMs <= 120000);
+    const proc = spawnSync(command[0], command.slice(1), { cwd, timeout: timeoutMs, encoding: 'utf8' });
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      exitCode: proc.status, stdout: proc.stdout, stderr: proc.stderr,
+    } });
+    return;
+  }
   if (msg.method === 'thread/start') {
     activeThread = '019-e2e-live-thread';
     activeCwd = msg.params.cwd;
@@ -540,6 +558,9 @@ rl.on('line', (line) => {
     const completed = JSON.parse(replyRes.stdout);
     assert.equal(completed.status, 'completed');
     assert.equal(completed.report.verification_passed, true);
+    assert.equal(completed.verification.executed, true);
+    assert.equal(completed.verification.commands[0].exit_code, 0);
+    assert.match(completed.verification.commands[0].output_excerpt, /node --check pool.js/);
     assert.match(completed.report.summary, /Updated maxPool to 32/);
     assert.match(completed.git_truth.key_diff_excerpt, /\+export const maxPool = 32;/);
   } finally {

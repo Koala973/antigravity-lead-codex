@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1389,43 +1393,423 @@ def _redact_diff_excerpt(text: str, max_chars: int = 6000) -> str:
     return cleaned
 
 
-def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
+FORBIDDEN_FRAGMENTS = (
+    "--dangerously-bypass-approvals-and-sandbox",
+    "danger-full-access",
+)
+GIT_REMOTE_PUSH_RE = re.compile(
+    r"\bgit(?:\.exe)?\b(?:\s+(?:-[a-zA-Z]|--[\w-]+)(?:=\S+|\s+(?:'[^']*'|\"[^\"]*\"|\S+))?)*\s+push(?:\s|$)",
+    re.IGNORECASE,
+)
+DELAYED_EXPANSION_RE = re.compile(r"![^!\s]+!")
+
+
+VERIFY_META = re.compile(r"[;&|<>`$%^\r\n\x00]")
+
+
+def _scope_path(path: str) -> str:
+    if os.name == "nt":
+        path = path.replace("\\", "/")
+    if path.rstrip("/") == ".":
+        return "."
+    while path.startswith("./"):
+        path = path[2:]
+    return path.rstrip("/")
+
+
+def _valid_scope_path(path: str) -> bool:
+    return bool(path) and not path.startswith("/") and ".." not in path.split("/")
+
+
+def _is_git_push(argv: list[str]) -> bool:
+    if not argv or re.split(r"[/\\]", argv[0])[-1].lower() not in ("git", "git.exe"):
+        return False
+    takes_value = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                   "--config-env", "--attr-source"}
+    flags = {"-p", "-P", "--paginate", "--no-pager", "--bare", "--no-replace-objects",
+             "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+             "--no-optional-locks", "--no-lazy-fetch", "--no-advice", "--no-usage", "--"}
+    i = 1
+    while i < len(argv):
+        token = argv[i]
+        if token in takes_value:
+            i += 2
+        elif token in flags or (token.startswith("--") and "=" in token):
+            i += 1
+        elif token.startswith("-"):
+            return any(arg.lower() == "push" for arg in argv[i + 1:])
+        else:
+            return token.lower() == "push"
+    return False
+
+
+def _verify_argv(command: str, workdir: Path, env: dict[str, str]) -> list[str]:
+    if VERIFY_META.search(command) or DELAYED_EXPANSION_RE.search(command):
+        return []
+    try:
+        argv = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return []
+    if os.name == "nt":
+        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in "'\"" else a for a in argv]
+    if not argv or not argv[0] or _is_git_push(argv):
+        return []
+    # Check again after removing quotes and escapes (e.g. git "push").
+    for text in (command, " ".join(argv)):
+        if GIT_REMOTE_PUSH_RE.search(text) or any(f in text for f in FORBIDDEN_FRAGMENTS):
+            return []
+    binary = argv[0]
+    if os.path.dirname(binary):
+        binary = str(workdir / binary)
+    resolved = binary if os.path.isabs(binary) and os.path.isfile(binary) else (
+        shutil.which(binary, path=env.get("PATH")) or binary
+    )
+    argv[0] = resolved
+    if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+        if any(VERIFY_META.search(a) or re.search(r'[!"()]', a) for a in argv):
+            return []
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", *argv]
+    return argv
+
+
+def _sandbox_exec(codex_bin: str, argv: list[str], workdir: Path, env: dict[str, str],
+                  network: bool, timeout: float) -> dict[str, Any]:
+    """Use a fresh app-server connection so a worker cannot supply the command result."""
+    launch = [codex_bin, "app-server"]
+    if codex_bin.lower().endswith(".mjs"):
+        node = get_node_bin()
+        if not node:
+            raise OSError("Node unavailable")
+        launch.insert(0, node)
+    real_workdir = os.path.realpath(workdir)
+    exec_env = dict(env)
+    exec_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    exec_env.setdefault("PYTHONPYCACHEPREFIX", os.path.join(os.path.realpath(tempfile.gettempdir()), "agy-verify-pycache"))
+    params = {
+        "command": argv, "cwd": real_workdir, "timeoutMs": int(timeout * 1000),
+        "env": {
+            "PYTHONDONTWRITEBYTECODE": exec_env["PYTHONDONTWRITEBYTECODE"],
+            "PYTHONPYCACHEPREFIX": exec_env["PYTHONPYCACHEPREFIX"],
+        },
+        "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [real_workdir],
+                          "networkAccess": bool(network)},
+    }
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        launch, cwd=real_workdir, env=exec_env, shell=False, start_new_session=os.name != "nt",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, encoding="utf-8",
+    ) as proc:
+        result = {}
+
+        def send(**message: Any) -> None:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            proc.stdin.flush()
+
+        def exchange() -> None:
+            try:
+                send(id=1, method="initialize", params={
+                    "clientInfo": {"name": "dispatch-verifier", "version": "1.0"},
+                    "capabilities": {"experimentalApi": True},
+                })
+                expected = 1
+                for line in proc.stdout:
+                    message = json.loads(line)
+                    if not isinstance(message, dict) or "error" in message:
+                        return
+                    if message.get("id") != expected or "method" in message:
+                        continue
+                    if not isinstance(message.get("result"), dict):
+                        return
+                    if expected == 1:
+                        send(method="initialized")
+                        send(id=2, method="command/exec", params=params)
+                        expected = 2
+                    else:
+                        result.update(message["result"])
+                        return
+            except (OSError, ValueError):
+                return
+
+        # A stalled handshake or incomplete JSON line must also respect the deadline.
+        rpc = threading.Thread(target=exchange, daemon=True)
+        rpc.start()
+        rpc.join(max(0, deadline - time.monotonic()))
+        if rpc.is_alive():
+            _terminate_process_tree(proc)
+            rpc.join(2)
+            raise subprocess.TimeoutExpired(launch, timeout)
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(proc)
+        return result
+
+
+def run_verify_command(command: str, workdir: Path, timeout: float, *,
+                       codex_bin: str | None, network: bool) -> dict[str, Any]:
+    start = time.monotonic()
+    env = build_exec_env()
+    argv = _verify_argv(command, workdir, env)
+    entry = {"command": command, "argv": argv, "exit_code": 2, "timed_out": False,
+             "duration_ms": 0, "output_excerpt": ""}
+    if not argv:
+        entry["error"] = "unsafe_or_forbidden_verify_command"
+        return entry
+    try:
+        if not codex_bin:
+            raise OSError("Missing sandbox executor")
+        result = _sandbox_exec(codex_bin, argv, workdir, env, network, timeout)
+        code = result.get("exitCode")
+        if type(code) is not int:
+            raise ValueError("Missing sandbox exit code")
+        entry.update(exit_code=code, timed_out=code == 124 or bool(result.get("timedOut")))
+        output = "\n".join(filter(None, (result.get("stdout"), result.get("stderr"))))
+        entry["output_excerpt"] = _redact_diff_excerpt(output, max_chars=4000)
+    except subprocess.TimeoutExpired:
+        entry.update(timed_out=True, exit_code=124)
+    except (OSError, ValueError, TypeError):
+        entry.update(exit_code=126, error="sandbox_executor_unavailable")
+    entry["duration_ms"] = int((time.monotonic() - start) * 1000)
+    return entry
+
+
+def _verification_context(record: dict[str, Any]) -> dict[str, Any]:
+    context = {key: record.get(key) for key in ("sandbox", "network", "approval_policy")}
+    context["workdir"] = os.path.realpath(record["workdir"]) if record.get("workdir") else None
+    return context
+
+
+def _context_changed(original: dict[str, Any], workdir: Path, sandbox: str, network: bool, policy: str) -> bool:
+    return (not original.get("workdir")
+            or os.path.normcase(os.path.realpath(workdir)) != os.path.normcase(original["workdir"])
+            or sandbox != original.get("sandbox")
+            or (network and not original.get("network"))
+            or (original.get("approval_policy") == "on-request" and policy != "on-request"))
+
+
+def _check_scope(files: list[str], truth: dict[str, Any], verification: dict[str, Any]) -> str | None:
+    if not files:
+        return None
+    if not truth.get("is_git") or truth.get("scope_error") or not isinstance(truth.get("changed_files"), list):
+        verification["reason"] = "git_scope_unavailable"
+        return "Could not verify Git file scope."
+    owned = {_scope_path(path) for path in files}
+    owned = {path for path in owned if _valid_scope_path(path)}
+    outside = [path for path in truth["changed_files"]
+               if not _valid_scope_path(path) or
+               not any(root == "." or path == root or path.startswith(root + "/") for root in owned)]
+    verification["out_of_scope_files"] = outside
+    if outside:
+        verification["reason"] = "out_of_scope_files"
+        return "Out-of-scope files: " + ", ".join(outside)
+    return None
+
+
+def run_verification_gate(
+    brief: dict[str, Any] | None, git_truth: dict[str, Any], report: dict[str, Any],
+    status: str, rc: int, *, workdir: Path, run_dir: Path, sandbox: str, policy: str,
+    deadline: float, codex_bin: str | None, network: bool, task: dict[str, Any] | None = None,
+) -> tuple[str, int, dict[str, Any]]:
+    """Check scope before and after running any project code."""
+    if not brief or not (brief.get("files") or brief.get("verify")):
+        return status, rc, {}
+    files = brief.get("files") or []
+    commands = brief.get("verify") or []
+    if isinstance(commands, str):
+        commands = [commands]
+    if isinstance(files, str):
+        files = [files]
+    verification = {"executed": False, "passed": None if commands else bool(report.get("verification_passed")),
+                    "out_of_scope_files": [], "commands": []}
+    failure = _check_scope(files, git_truth, verification)
+    original = (task or {}).get("verification_context")
+    if commands and original and _context_changed(original, workdir, sandbox, network, policy):
+        verification["reason"] = "resume_context_changed"
+        failure = "Verification skipped because the original workspace or permissions changed."
+    if not failure:
+        if status != "completed" or rc != 0:
+            verification["skipped_reason"] = "worker_not_completed"
+        elif sandbox == "read-only":
+            verification["skipped_reason"] = "read_only_sandbox"
+        elif policy == "on-request":
+            verification["skipped_reason"] = "approval_policy_on_request"
+        elif not commands:
+            verification["passed"] = True
+
+    if commands and not failure and "skipped_reason" not in verification:
+        for command in commands:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                entry = {"command": command, "argv": [], "exit_code": 124, "timed_out": True,
+                         "duration_ms": 0, "output_excerpt": ""}
+            else:
+                entry = run_verify_command(command, workdir, min(120.0, remaining),
+                                           codex_bin=codex_bin, network=network)
+                if "error" not in entry:
+                    verification["executed"] = True
+                    refreshed = _task_git_truth(workdir, git_truth.get("base_sha"), task or {})
+                    git_truth.clear()
+                    git_truth.update(refreshed)
+                    failure = _check_scope(files, git_truth, verification)
+            verification["commands"].append(entry)
+            if entry["exit_code"] or entry["timed_out"]:
+                verification["reason"] = entry.get("error") or (
+                    "verify_command_timed_out" if entry["timed_out"] else "verify_command_failed"
+                )
+                diagnostic = f"Verification failed (exit {entry['exit_code']}): {command}"
+                failure = f"{diagnostic}. {failure}" if failure else diagnostic
+            if failure:
+                break
+        if not failure:
+            verification["passed"] = report["verification_passed"] = True
+    if failure:
+        verification["passed"] = report["verification_passed"] = False
+        if not isinstance(report.get("risks_or_followups"), list):
+            report["risks_or_followups"] = []
+        report["risks_or_followups"].append(failure)
+        rc = rc or 1
+        if status == "completed":
+            status = "failed"
+    _write_private_text(run_dir / "verify.json", json.dumps(verification, ensure_ascii=False, indent=2) + "\n")
+    return status, rc, {"verification": verification}
+
+
+def _dirty_paths(prefix: list[str]) -> dict[str, str]:
+    proc = run_git([*prefix, "status", "--porcelain", "-z", "-uall", "--no-renames"])
+    if proc.returncode:
+        raise ValueError("Git status unavailable")
+    paths = {}
+    for entry in proc.stdout.split("\0"):
+        if not entry:
+            continue
+        name = entry[3:]
+        if not _valid_scope_path(name) or "\ufffd" in name:
+            raise ValueError("Invalid Git path")
+        paths[name] = entry[:2]
+    return paths
+
+
+def _index_entries(prefix: list[str], paths: set[str]) -> dict[str, str]:
+    """Keep all stages for conflicted paths, including mode and object ID."""
+    if not paths:
+        return {}
+    proc = run_git([*prefix, "ls-files", "--stage", "-z", "--full-name", "--", ":/"])
+    if proc.returncode:
+        raise ValueError("Git index unavailable")
+    entries = {}
+    for record in proc.stdout.split("\0"):
+        if record:
+            stage, name = record.split("\t", 1)
+            if name in paths:
+                entries[name] = entries.get(name, "") + ":" + stage
+    return entries
+
+
+def _dirty_fingerprint(root: Path, name: str, status: str, index: str) -> str:
+    status += index
+    path = root / name
+    path.parent.resolve().relative_to(root)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return status + ":missing"
+    digest = hashlib.sha256()
+    if stat.S_ISLNK(info.st_mode):
+        digest.update(os.fsencode(os.readlink(path)))
+    elif stat.S_ISREG(info.st_mode):
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+    else:
+        digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
+    return f"{status}:{info.st_mode}:{digest.hexdigest()}"
+
+
+def _snapshot_scope(workdir: Path) -> dict[str, Any]:
+    """Snapshot after warmup. A warmed path is exempt only while unchanged."""
+    try:
+        git_bin = get_git_bin()
+        if not git_bin:
+            raise ValueError("Git unavailable")
+        prefix = [git_bin, "-C", str(workdir)]
+        top = run_git([*prefix, "rev-parse", "--show-toplevel"])
+        if top.returncode or not top.stdout.strip():
+            raise ValueError("Unknown Git root")
+        root = Path(top.stdout.rstrip("\n")).resolve()
+        dirty = _dirty_paths(prefix)
+        index = _index_entries(prefix, set(dirty))
+        return {"root": str(root), "paths": {
+            name: _dirty_fingerprint(root, name, status, index.get(name, "")) for name, status in dirty.items()
+        }}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"error": "git_scope_unavailable"}
+
+
+def _task_git_truth(workdir: Path, base_sha: str | None, task: dict[str, Any]) -> dict[str, Any]:
+    return collect_git_truth(workdir, base_sha, expect_git=bool(task.get("is_git_repo")),
+                             baseline=task.get("scope_baseline"))
+
+
+def collect_git_truth(workdir: Path, base_sha: str | None, *, expect_git: bool = False,
+                      baseline: dict[str, Any] | None = None) -> dict[str, Any]:
+    unavailable = {"is_git": False}
+    if expect_git:
+        unavailable["scope_error"] = "git_scope_unavailable"
     git_bin = get_git_bin()
     if not git_bin or not workdir.exists():
-        return {"is_git": False}
-
+        return unavailable
+    prefix = [git_bin, "-C", str(workdir)]
     try:
-        head_proc = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree", "HEAD"], timeout=15)
+        top = run_git([*prefix, "rev-parse", "--show-toplevel"], timeout=15)
+        if top.returncode or not top.stdout.strip():
+            return unavailable
+        root = Path(top.stdout.rstrip("\n")).resolve()
+        head = run_git([*prefix, "rev-parse", "--verify", "HEAD"], timeout=15)
+        current_sha = head.stdout.strip() if head.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
-        return {"is_git": False}
-    head_lines = [ln.strip() for ln in head_proc.stdout.splitlines() if ln.strip()]
-    if head_proc.returncode == 0 and len(head_lines) >= 2 and head_lines[0] == "true":
-        current_sha: str | None = head_lines[1]
-    else:
-        try:
-            check = run_git([git_bin, "-C", str(workdir), "rev-parse", "--is-inside-work-tree"], timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            return {"is_git": False}
-        if check.returncode != 0:
-            return {"is_git": False}
-        current_sha = None
+        return unavailable
 
+    has_new_commits = bool(current_sha and current_sha != base_sha and (base_sha or baseline is not None))
+    changed = set()
+    status_out = ""
+    paths_complete = False
     try:
-        status_proc = run_git([git_bin, "-C", str(workdir), "status", "--short"], timeout=20)
-        status_out = status_proc.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        status_out = ""
+        dirty = _dirty_paths(prefix)
+        status_out = "\n".join(f"{status} {name}" for name, status in dirty.items())
+        if baseline is not None and baseline.get("root") != str(root):
+            raise ValueError("Git baseline unavailable or workspace changed")
+        before = (baseline or {}).get("paths", {})
+        # A disappeared entry also matters: the worker deleted an untracked file
+        # or restored a previously dirty file to its committed contents.
+        changed.update(before.keys() ^ dirty.keys())
+        common = before.keys() & dirty.keys()
+        index = _index_entries(prefix, common)
+        for name in common:
+            if before[name] != _dirty_fingerprint(root, name, dirty[name], index.get(name, "")):
+                changed.add(name)
+        if base_sha:
+            diff = [*prefix, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                    "--name-only", "-z", base_sha]
+            names = run_git([*diff, "--"])
+            if names.returncode:
+                raise ValueError("Working tree diff unavailable")
+            changed.update(name for name in names.stdout.split("\0") if name and name not in before)
+        if has_new_commits:
+            # Compare commits separately so a dirty baseline cannot mask a commit.
+            if base_sha:
+                names = run_git([*diff, current_sha, "--"])
+            else:
+                names = run_git([*prefix, "ls-tree", "-r", "-z", "--name-only", "--full-tree", current_sha])
+            if names.returncode:
+                raise ValueError("Committed paths unavailable")
+            changed.update(filter(None, names.stdout.split("\0")))
+        paths_complete = not base_sha or bool(current_sha)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        paths_complete = False
+    changed_files = sorted(changed)
 
-    modified_files: list[str] = []
-    for raw_ln in status_out.splitlines():
-        if len(raw_ln) > 3:
-            path_part = raw_ln[3:].strip()
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ", 1)[1].strip()
-            if path_part and path_part not in modified_files:
-                modified_files.append(path_part)
-
-    has_new_commits = bool(base_sha and current_sha and current_sha != base_sha)
     has_tracked_dirty = any(
         line and not line.startswith("?? ") for line in status_out.splitlines()
     )
@@ -1453,17 +1837,14 @@ def collect_git_truth(workdir: Path, base_sha: str | None) -> dict[str, Any]:
         except (OSError, subprocess.TimeoutExpired):
             diff_excerpt = ""
 
-        if has_new_commits and base_sha and not modified_files:
-            names_proc = run_git([git_bin, "-C", str(workdir), "diff", "--name-only", base_sha], timeout=15)
-            if names_proc.returncode == 0:
-                modified_files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()][:60]
-
     return {
         "is_git": True,
         "head_sha": current_sha,
         "base_sha": base_sha,
         "has_new_commits": has_new_commits,
-        "modified_files": modified_files[:60],
+        "modified_files": changed_files[:60],
+        "changed_files": changed_files,
+        **({} if paths_complete else {"scope_error": "git_paths_unavailable"}),
         "status_short": cap_lines(status_out, 40),
         "diff_stat": cap_lines(diff_out, 40),
         "key_diff_excerpt": diff_excerpt,
@@ -1500,18 +1881,28 @@ def normalize_structured_brief(
     eff_context = str(context or loaded.get("context") or "").strip()
     raw_files = files_hint if files_hint is not None else loaded.get("files")
     if isinstance(raw_files, str):
-        eff_files = [item.strip() for item in raw_files.split(",") if item.strip()]
-    elif isinstance(raw_files, list):
-        eff_files = [str(item).strip() for item in raw_files if str(item).strip()]
-    else:
-        eff_files = []
+        raw_files = raw_files.split(",")
+    if raw_files is not None and not isinstance(raw_files, list):
+        raise ValueError("Expected a file path or list of paths.")
+    eff_files = []
+    for item in raw_files or []:
+        path = item.strip() if isinstance(item, str) else ""
+        normalized = _scope_path(path)
+        if (not _valid_scope_path(normalized) or re.match(r"^(?:[a-zA-Z]:|\\\\)", normalized)
+                or "\x00" in normalized):
+            raise ValueError(f"Invalid owned file path: {item!r}")
+        eff_files.append(normalized)
 
     eff_contract = str(contract or loaded.get("contract") or "").strip()
     raw_verify = verify if verify is not None else loaded.get("verify")
     if isinstance(raw_verify, list):
-        eff_verify = [str(item).strip() for item in raw_verify if str(item).strip()]
-    elif isinstance(raw_verify, str) and raw_verify.strip():
-        eff_verify = [raw_verify.strip()]
+        if not all(isinstance(item, str) for item in raw_verify):
+            raise ValueError("Verification commands must be strings.")
+        eff_verify = raw_verify
+    elif isinstance(raw_verify, str):
+        eff_verify = [raw_verify]
+    elif raw_verify is not None:
+        raise ValueError("Expected a verification command or list of commands.")
     else:
         eff_verify = []
 
@@ -2746,6 +3137,10 @@ def execute_single_task(
         "run_dir": str(run_dir),
         "active_run_dir": str(run_dir),
     }
+    if brief.get("files"):
+        running_record["scope_baseline"] = _snapshot_scope(workdir)
+    if brief.get("verify"):
+        running_record["verification_context"] = _verification_context(running_record)
     if cu:
         running_record.update(cu_run_id=cu_run_id, cu_authorized_permissions={
             field: running_record[field] for field in CU_PERMISSIONS
@@ -2923,12 +3318,17 @@ def execute_single_task(
                 "output_tokens": tu.get("outputTokens", 0),
                 "reasoning_output_tokens": tu.get("reasoningTokens", 0),
             } if tu else None
-            git_truth = collect_git_truth(workdir, git_info["head_sha"])
+            git_truth = _task_git_truth(workdir, git_info["head_sha"], running_record)
             now = utc_now()
             final_status = (
                 "stopped" if settled_state == "stopped"
                 else "timed_out" if timed_out
                 else report.get("status", "completed" if rc == 0 else "failed")
+            )
+            final_status, rc, verification = run_verification_gate(
+                brief, git_truth, report, final_status, rc, workdir=workdir, run_dir=run_dir,
+                sandbox=sandbox, policy=policy,
+                deadline=t0 + timeout, codex_bin=codex_bin, network=eff_network, task=running_record,
             )
             task_record = {
                 **running_record,
@@ -2962,6 +3362,7 @@ def execute_single_task(
                 "timed_out": timed_out,
                 "usage": usage,
                 "report": report,
+                **verification,
                 "git_truth": git_truth,
                 "run_dir": str(run_dir),
             }
@@ -3012,10 +3413,15 @@ def execute_single_task(
         usage = parsed_events["usage"]
 
         stage = "collect_git_truth"
-        git_truth = collect_git_truth(workdir, git_info["head_sha"])
+        git_truth = _task_git_truth(workdir, git_info["head_sha"], running_record)
         now = utc_now()
         final_status = "timed_out" if timed_out else report.get("status", "completed" if rc == 0 else "failed")
 
+        final_status, rc, verification = run_verification_gate(
+            brief, git_truth, report, final_status, rc, workdir=workdir, run_dir=run_dir,
+            sandbox=sandbox, policy=policy,
+            deadline=t0 + timeout, codex_bin=codex_bin, network=eff_network, task=running_record,
+        )
         task_record = {
             **running_record,
             "session_id": session_id,
@@ -3046,6 +3452,7 @@ def execute_single_task(
             "timed_out": timed_out,
             "usage": usage,
             "report": report,
+            **verification,
             "git_truth": git_truth,
             "run_dir": str(run_dir),
         }
@@ -3204,17 +3611,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
         if not isinstance(item_network_approved, bool):
             raise ValueError("Manifest network_approved must be true or false.")
         enforce_network_policy(eff_sb, eff_net, item_network_approved)
+        item_files = normalize_structured_brief(
+            prompt=raw_goal, files_hint=item.get("files"), brief_file=item.get("brief_file"),
+        )["files"]
         if not is_resume_item and eff_sb == "workspace-write" and len(items) > 1:
-            raw_item_files = item.get("files")
-            item_files = (
-                [s.strip() for s in raw_item_files.split(",") if s.strip()]
-                if isinstance(raw_item_files, str)
-                else [str(s).strip() for s in raw_item_files if str(s).strip()]
-                if isinstance(raw_item_files, list)
-                else []
-            )
-            for fpath in item_files:
-                norm_f = fpath.rstrip("/\\")
+            for norm_f in item_files:
                 if norm_f in seen_owned_files:
                     raise ValueError(
                         f"Overlapping parallel file ownership on '{norm_f}' between manifest items #{seen_owned_files[norm_f]} and #{idx}. Split into non-overlapping modules or run sequentially."
@@ -3393,6 +3794,8 @@ def execute_resume_task(
             if task_record and task_record.get("backend", SUPPORTED_BACKEND) not in _COMPAT_BACKENDS:
                 raise ValueError("The saved session does not belong to Codex.")
     original = task_record or {}
+    if (original.get("brief") or {}).get("verify"):
+        original.setdefault("verification_context", _verification_context(original))
     backend = "codex"
     workdir = Path(cwd or original.get("workdir") or ".").resolve()
     if not workdir.is_dir():
@@ -3401,6 +3804,8 @@ def execute_resume_task(
     eff_sandbox = sandbox or original.get("sandbox", "workspace-write")
     if cu_repair is not None:
         eff_network = bool(network) if network is not None else False
+    elif network is None and original.get("verification_context") and not original.get("network"):
+        eff_network = False
     else:
         eff_network = default_network_for_sandbox(eff_sandbox, network)
     enforce_network_policy(eff_sandbox, eff_network, bool(network_approved))
@@ -3493,6 +3898,8 @@ def execute_resume_task(
             lifetime.enter_context(_exclusive_file_lock(lock_fh))
         _write_private_text(run_dir / "prompt.txt", worker_prompt)
         if rec:
+            if original.get("verification_context"):
+                rec.setdefault("verification_context", original["verification_context"])
             rec.update(
                 model=model_used,
                 effort=effort_used,
@@ -3638,6 +4045,9 @@ def execute_resume_task(
                         rec.update(
                             transport="app-server",
                             session_id=new_session_id,
+                            sandbox=eff_sandbox,
+                            network=eff_network,
+                            workdir=str(workdir),
                             status="waiting_brain",
                             pending_interactions=pending,
                             exit_code=0,
@@ -3664,8 +4074,13 @@ def execute_resume_task(
                 "output_tokens": tu.get("outputTokens", 0),
                 "reasoning_output_tokens": tu.get("reasoningTokens", 0),
             } if tu else None
-            git_truth = collect_git_truth(workdir, base_sha)
+            git_truth = _task_git_truth(workdir, base_sha, original)
             status = "stopped" if settled_state == "stopped" else ("timed_out" if timed_out else report["status"])
+            status, rc, verification = run_verification_gate(
+                original.get("brief"), git_truth, report, status, rc, workdir=workdir, run_dir=run_dir,
+                sandbox=eff_sandbox, policy=policy,
+                deadline=t0 + timeout, codex_bin=codex_bin, network=eff_network, task=original,
+            )
             result = {
                 "status": status,
                 "task_id": resume_tid,
@@ -3684,6 +4099,7 @@ def execute_resume_task(
                 "timed_out": timed_out,
                 "usage": usage,
                 "report": report,
+                **verification,
                 "git_truth": git_truth,
                 "run_dir": str(run_dir),
             }
@@ -3753,7 +4169,7 @@ def execute_resume_task(
         usage = parsed_events["usage"]
 
         stage = "collect_git_truth"
-        git_truth = collect_git_truth(workdir, base_sha)
+        git_truth = _task_git_truth(workdir, base_sha, original)
         result = {
             "task_id": resume_tid,
             "turn_id": turn_id,
@@ -3780,6 +4196,13 @@ def execute_resume_task(
                 interrupted=bool(cancelled.is_set()),
             )
         status = "timed_out" if timed_out else report["status"]
+        if cu_repair is None:
+            status, rc, verification = run_verification_gate(
+                original.get("brief"), git_truth, report, status, rc, workdir=workdir, run_dir=run_dir,
+                sandbox=eff_sandbox, policy=policy, deadline=t0 + timeout,
+                codex_bin=codex_bin, network=eff_network, task=original,
+            )
+            result.update(verification, status=status, exit_code=rc)
         if result.get("interrupted"):
             status = "interrupted"
         stage = "write_result"
@@ -4219,6 +4642,8 @@ def cmd_reply(args: argparse.Namespace) -> int:
     thread_id = args.session_id or (task_record or {}).get("session_id")
     if not thread_id:
         raise ValueError("Task has no active Codex session_id to reply to.")
+    if task_record and args.session_id and args.session_id != task_record.get("session_id"):
+        raise ValueError("The supplied session ID does not match the saved task.")
 
     daemon_info = _ensure_live_daemon(reply=True)
 
@@ -4322,8 +4747,15 @@ def cmd_reply(args: argparse.Namespace) -> int:
         "output_tokens": tu.get("outputTokens", 0),
         "reasoning_output_tokens": tu.get("reasoningTokens", 0),
     } if tu else None
-    git_truth = collect_git_truth(workdir, base_sha)
+    original = task_record or {}
+    git_truth = _task_git_truth(workdir, base_sha, original)
     final_status = "stopped" if settled_state == "stopped" else ("timed_out" if timed_out else report["status"])
+    final_status, rc, verification = run_verification_gate(
+        original.get("brief"), git_truth, report, final_status, rc, workdir=workdir, run_dir=run_dir,
+        sandbox=original.get("sandbox", "workspace-write"), policy=original.get("approval_policy", DEFAULT_APPROVAL_POLICY),
+        deadline=t0 + args.timeout, codex_bin=daemon_info.get("codexBin") or get_codex_bin(),
+        network=bool(original.get("network")), task=original,
+    )
     result = {
         "status": final_status,
         "task_id": rec_tid,
@@ -4340,6 +4772,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
         "timed_out": timed_out,
         "usage": usage,
         "report": report,
+        **verification,
         "git_truth": git_truth,
         "run_dir": str(run_dir),
     }

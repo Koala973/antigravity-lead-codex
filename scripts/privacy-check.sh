@@ -49,6 +49,7 @@ SECRET_PATTERNS=(
 COMMON_GREP_OPTS=(
   -rnIE
   --exclude-dir=.git
+  --exclude=.git
   --exclude-dir=node_modules
   --exclude-dir=release-artifacts
   --exclude-dir=__pycache__

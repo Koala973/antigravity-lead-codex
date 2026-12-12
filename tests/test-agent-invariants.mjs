@@ -192,6 +192,69 @@ test('hook configuration, Python/Node parity, and dispatch.py subcommand sets st
       { toolCall: { name: 'run_command', args: { CommandLine: 'git merge agy-worker/task-1' } } },
     ];
 
+    const expected = new Map();
+    function check(command, decision) {
+      const payload = { toolCall: { name: 'run_command', args: { CommandLine: `"${pyBin}" "${DISPATCH_PY}" ${command}` } } };
+      vectors.push(payload);
+      expected.set(payload, decision);
+    }
+    const quotedPush = 'git -c "user.name=First Last" "push"';
+    for (const command of [
+      quotedPush, '/usr/bin/git --no-pager -C "repo root" "push"',
+      'git.exe --work-tree="first last" --bare "push"', 'git --future "option value" "push"',
+    ]) {
+      const payload = { toolCall: { name: 'run_command', args: { CommandLine: command } } };
+      vectors.push(payload);
+      expected.set(payload, 'force_ask');
+      check(`run --verify '${command}'`, 'force_ask');
+    }
+    function batchVector(data, options, decision) {
+      const filename = path.join(tmp, `resume-${vectors.length}.json`);
+      fs.writeFileSync(filename, JSON.stringify(data));
+      check(`batch --manifest "${filename}"${options}`, decision);
+    }
+    const resume = { resume: true, task_id: 'worker', prompt: 'continue' };
+    const byMode = { mode: 'resume', task_id: 'worker', prompt: 'continue' };
+    batchVector([resume], '', 'allow');
+    batchVector([{ prompt: 'start', cwd: '.' }, byMode], '', 'allow');
+    batchVector([{ prompt: 'start' }], ' --cwd .', 'allow');
+    for (const [key, value] of Object.entries({
+      cwd: '.', sandbox: 'read-only', network: false, network_approved: true, approval_policy: 'never',
+    })) {
+      batchVector([{ prompt: 'start' }, { ...resume, [key]: value }], '', 'ask');
+      batchVector({ [key]: value, tasks: [byMode] }, '', 'ask');
+    }
+    for (const options of [' --cwd=.', ' --cw .', ' --network', ' --no-network',
+      ' --network-approved', ' --approval-policy never', ' --sand read-only', ' -s read-only']) {
+      batchVector({ tasks: [byMode] }, options, 'ask');
+    }
+    check('resume --task-id worker --prompt "continue" --no-network', 'allow');
+    for (const option of [
+      '--cwd .', '--cwd=.', '--cw .', '--sandbox=read-only', '--sand workspace-write',
+      '-s read-only', '-s=read-only', '-sworkspace-write', '--network', '--net',
+      '--network-approved', '--network-a', '--approval-policy never', '--approv=never',
+    ]) {
+      check(`resume --task-id worker --prompt "continue" ${option}`, 'ask');
+    }
+    check('run --verify "npm test" "node --check app.js" --prompt "x"', 'allow');
+    check('run --verify "npm test" "echo ok && whoami"', 'ask');
+    check('run --verify="git push"', 'force_ask');
+    check('run --verify "git -C repo push origin main"', 'force_ask');
+    check('run --verify="npm test | cat"', 'ask');
+    check(`run --brief-file "${path.join(tmp, 'missing.json')}"`, 'ask');
+    check(`run --brief-file "${malformedBatch}"`, 'ask');
+    for (const [verify, decision] of [
+      ['npm test', 'allow'], [['npm test', 'node --check app.js'], 'allow'],
+      [quotedPush, 'force_ask'], [['npm test', 'git push'], 'force_ask'], ['echo ok; whoami', 'ask'],
+      ['danger-full-access', 'ask'], ['echo "oops', 'ask'], [null, 'ask'], [['ok', 1], 'ask'],
+    ]) {
+      const brief = path.join(tmp, `brief-${vectors.length}.json`);
+      const manifest = path.join(tmp, `batch-${vectors.length}.json`);
+      fs.writeFileSync(brief, JSON.stringify({ verify }));
+      fs.writeFileSync(manifest, JSON.stringify({ tasks: [{ prompt: 'a' }, { verify }] }));
+      check(`run --brief-file="${brief}"`, decision);
+      check(`batch --manifest "${manifest}"`, decision);
+    }
     for (const payload of vectors) {
       const nodeRes = evaluateHook(payload);
       const pyRes = spawnSync(pyBin, ['-I', '-S', ALLOW_DISPATCH_PY], {
@@ -202,9 +265,10 @@ test('hook configuration, Python/Node parity, and dispatch.py subcommand sets st
       });
       assert.equal(pyRes.status, 0, pyRes.stderr);
       const pyOut = JSON.parse(pyRes.stdout);
-      assert.equal(
-        nodeRes.decision,
-        pyOut.decision,
+      if (expected.has(payload)) assert.equal(nodeRes.decision, expected.get(payload), JSON.stringify(payload));
+      assert.deepEqual(
+        nodeRes,
+        pyOut,
         `Hook parity mismatch between run_hook.mjs and allow_dispatch.py for ${JSON.stringify(payload)}`,
       );
     }

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
@@ -54,12 +55,12 @@ class DispatchAndHookTests(unittest.TestCase):
         paths.start()
         self.addCleanup(paths.stop)
 
-    def cli(self, *argv):
+    def cli(self, *argv, expected_code=0):
         args = self.dispatch.build_parser().parse_args(argv)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             code = getattr(self.dispatch, "cmd_" + args.subcommand)(args)
-        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(code, expected_code, output.getvalue())
         return json.loads(output.getvalue())
 
     def test_pinned_node_directory_and_newest_codex_respect_override(self):
@@ -574,6 +575,443 @@ class DispatchAndHookTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Overlapping parallel file ownership"):
             self.cli(*argv)
 
+    @contextlib.contextmanager
+    def mock_verifier(self, mode="run"):
+        server = self.root / "mock_verifier.py"
+        server.write_text("""
+import json, os, subprocess, sys, time
+mode = sys.argv[1]
+def read():
+    return json.loads(sys.stdin.readline())
+def send(message):
+    print(json.dumps(message), flush=True)
+init = read()
+assert init["method"] == "initialize"
+send({"id": init["id"], "result": {}})
+assert read()["method"] == "initialized"
+command = read()
+assert command["method"] == "command/exec"
+params = command["params"]
+assert params["sandboxPolicy"] == {
+    "type": "workspaceWrite", "writableRoots": [params["cwd"]], "networkAccess": mode == "run",
+}
+assert os.path.samefile(params["cwd"], os.getcwd())
+assert 0 < params["timeoutMs"] <= 120000
+assert "TEST_VERIFIER_SECRET" not in os.environ
+if mode == "error":
+    send({"id": command["id"], "error": {"code": -32601}})
+elif mode == "hang":
+    time.sleep(10)
+elif mode == "run":
+    proc = subprocess.run(params["command"], capture_output=True, text=True)
+    send({"id": command["id"], "result": {
+        "exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr,
+    }})
+""")
+        real_popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if pathlib.Path(argv[0]).stem.lower() == "git":
+                return real_popen(argv, **kwargs)
+            self.assertEqual(argv, [os.path.realpath(sys.executable), "app-server"])
+            self.assertFalse(kwargs["shell"])
+            return real_popen([sys.executable, str(server), mode], **kwargs)
+
+        with mock.patch.dict(os.environ, {"TEST_VERIFIER_SECRET": "private"}), \
+             mock.patch.object(self.dispatch.subprocess, "Popen", side_effect=spawn):
+            yield
+
+    def test_runner_verification_across_transports(self):
+        repo = self.root / "gate repo"
+        git = ["git", "-C", str(repo)]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "src").mkdir()
+        (repo / "src/check.py").write_text("print('ok')\n")
+        (repo / "package.json").write_text("{}")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.email=test@example.invalid", "-c", "user.name=test",
+                        "commit", "-qm", "init"], check=True)
+        report = json.dumps({"summary": "success", "status": "completed", "verification_passed": True})
+        command = f'"{sys.executable}" src/check.py'
+
+        edit_config = False
+
+        def finish(cmd, **kwargs):
+            if edit_config:
+                (repo / "package.json").write_text('{"changed":true}')
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(report)
+            return 0, json.dumps({"type": "thread.started", "thread_id": "gate-session"}), "", False
+
+        def assert_failure(result, reason):
+            self.assertEqual((result["status"], result["exit_code"]), ("failed", 1))
+            self.assertFalse(result["report"]["verification_passed"])
+            self.assertTrue(result["report"]["risks_or_followups"])
+            self.assertEqual(result["verification"]["reason"], reason)
+            self.assertFalse(result["verification"]["passed"])
+            run_dir = pathlib.Path(result["run_dir"])
+            self.assertEqual(json.loads((run_dir / "verify.json").read_text()), result["verification"])
+            self.assertEqual(json.loads((run_dir / "result.json").read_text()), result)
+            record = self.cli("status", "--task-id", result["task_id"])
+            self.assertEqual((record["status"], record["exit_code"]), ("failed", 1))
+
+        run = ["run", "--cwd", str(repo), "--isolation", "inplace", "--prompt", "check",
+               "--files", "./src/", "--verify", command]
+        resume = ["resume", "--task-id", "gate", "--prompt", "retry"]
+        reply = ["reply", "--task-id", "gate", "--answer", "ok"]
+        with self.mock_verifier(), \
+             mock.patch.object(self.dispatch, "_should_use_live_daemon", return_value=False) as live, \
+             mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=finish), \
+             mock.patch.object(self.dispatch, "_ensure_live_daemon", return_value={}), \
+             mock.patch.object(self.dispatch, "_daemon_http_request", return_value={"threadId": "gate-session"}), \
+             mock.patch.object(self.dispatch, "_wait_live_daemon_turn",
+                               return_value={"state": "completed", "lastAgentMessage": report}):
+            check = repo / "src/check.py"
+            check.write_text("print('ghp_' + 'x' * 32)\nraise SystemExit(7)\n")
+            failed = self.cli(*run, command, "--task-id", "gate", expected_code=1)
+            assert_failure(failed, "verify_command_failed")
+            entries = failed["verification"]["commands"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["exit_code"], 7)
+            self.assertEqual(entries[0]["output_excerpt"].strip(), "[REDACTED]")
+            assert_failure(self.cli(*resume, expected_code=1), "verify_command_failed")
+            live.return_value = True
+            assert_failure(self.cli(*resume, expected_code=1), "verify_command_failed")
+            assert_failure(self.cli(*reply, expected_code=1), "verify_command_failed")
+            check.write_text("print('passed')\n")
+            success = self.cli(*run, "--task-id", "live")
+            self.assertEqual(success["status"], "completed")
+            self.assertTrue(success["verification"]["passed"])
+            self.assertTrue(success["verification"]["executed"])
+            self.assertEqual(success["git_truth"]["changed_files"], [])
+            check.write_text("from pathlib import Path\nPath('package.json').write_text('changed')\n")
+            post = self.cli(*resume, expected_code=1)
+            assert_failure(post, "out_of_scope_files")
+            self.assertEqual(post["verification"]["commands"][0]["exit_code"], 0)
+            self.assertEqual(post["verification"]["out_of_scope_files"], ["package.json"])
+            self.assertIn("package.json", post["git_truth"]["changed_files"])
+
+            (repo / "package.json").write_text('{"scripts":{}}')
+            subprocess.run([*git, "-c", "user.email=test@example.invalid", "-c", "user.name=test",
+                            "commit", "-qam", "changed config"], check=True)
+            (repo / "src-extra").mkdir()
+            (repo / "src-extra/test file").touch()
+            with mock.patch.object(self.dispatch, "run_verify_command") as execute:
+                for args in (resume, reply):
+                    result = self.cli(*args, expected_code=1)
+                    assert_failure(result, "out_of_scope_files")
+                    self.assertEqual(result["verification"]["out_of_scope_files"],
+                                     ["package.json", "src-extra/test file"])
+                live.return_value = False
+                (repo / "package.json").write_text("{}")
+                edit_config = True
+                result = self.cli(*run, "--task-id", "scope", expected_code=1)
+                assert_failure(result, "out_of_scope_files")
+                self.assertIn("package.json", result["verification"]["out_of_scope_files"])
+                execute.assert_not_called()
+
+    def test_sandbox_executor_unavailable_never_falls_back(self):
+        with mock.patch.object(self.dispatch.subprocess, "Popen") as spawn:
+            entry = self.dispatch.run_verify_command("echo test", self.root, 2, codex_bin=None, network=False)
+            self.assertEqual((entry["exit_code"], entry["error"]), (126, "sandbox_executor_unavailable"))
+            spawn.assert_not_called()
+        for mode in ("error", "exit"):
+            with self.subTest(mode=mode), self.mock_verifier(mode):
+                entry = self.dispatch.run_verify_command("echo test", self.root, 2,
+                                                         codex_bin=os.path.realpath(sys.executable), network=False)
+                self.assertEqual((entry["exit_code"], entry["error"]), (126, "sandbox_executor_unavailable"))
+
+    def test_shared_verification_deadline(self):
+        for remaining, expected in [(0, None), (-1, None), (0.5, 0.5), (180, 120)]:
+            with self.subTest(remaining=remaining), \
+                 mock.patch.object(self.dispatch.time, "monotonic", return_value=100), \
+                 mock.patch.object(self.dispatch, "run_verify_command",
+                                   return_value={"exit_code": 124, "timed_out": True}) as execute:
+                report = {"verification_passed": True}
+                status, rc, fields = self.dispatch.run_verification_gate(
+                    {"verify": ["first", "second"]}, {}, report, "completed", 0,
+                    workdir=self.root, run_dir=self.root, sandbox="workspace-write", policy="never",
+                    deadline=100 + remaining, codex_bin="codex", network=False,
+                )
+                gate = fields["verification"]
+                self.assertEqual((status, rc, gate["reason"]), ("failed", 1, "verify_command_timed_out"))
+                self.assertEqual(gate["commands"][0]["exit_code"], 124)
+                self.assertTrue(gate["commands"][0]["timed_out"])
+                if expected is None:
+                    execute.assert_not_called()
+                    self.assertFalse(gate["executed"])
+                else:
+                    execute.assert_called_once_with("first", self.root, expected, codex_bin="codex", network=False)
+
+    def test_unavailable_git_and_workspace_root_scope(self):
+        repo = self._init_git_repo()
+        (repo / "new").touch()
+        truth = self.dispatch.collect_git_truth(repo, None)
+        missing = self.dispatch.collect_git_truth(self.root, None, expect_git=True)
+        with mock.patch.object(self.dispatch, "run_verify_command") as execute:
+            for scope in (".", "./"):
+                for source in (truth, missing, {"is_git": False}, dict(truth, scope_error="status_failed")):
+                    report = {"verification_passed": True}
+                    valid = source is truth
+                    status, rc, fields = self.dispatch.run_verification_gate(
+                        {"files": [scope], "verify": [] if valid else ["echo ok"]}, source, report,
+                        "completed", 0, workdir=repo, run_dir=self.root, sandbox="workspace-write",
+                        policy="never", deadline=time.monotonic() + 60, codex_bin="codex", network=False,
+                    )
+                    self.assertEqual((status, rc), ("completed", 0) if valid else ("failed", 1))
+                    self.assertEqual(report["verification_passed"], valid)
+                    if not valid:
+                        self.assertEqual(fields["verification"]["reason"], "git_scope_unavailable")
+            execute.assert_not_called()
+
+    def test_git_disappears_before_or_during_verification(self):
+        repo = self._init_git_repo()
+        task = {"is_git_repo": True, "scope_baseline": self.dispatch._snapshot_scope(repo)}
+        base_sha = self.dispatch.inspect_git(repo)["head_sha"]
+        truth = self.dispatch._task_git_truth(repo, base_sha, task)
+        (repo / ".git").rename(repo / "detached-metadata")
+        with mock.patch.object(self.dispatch, "run_verify_command",
+                               return_value={"exit_code": 0, "timed_out": False}) as execute:
+            for count in (1, 0):
+                execute.reset_mock()
+                status, rc, fields = self.dispatch.run_verification_gate(
+                    {"files": ["."], "verify": ["first", "second"]}, truth, {}, "completed", 0,
+                    workdir=repo, run_dir=self.root, sandbox="workspace-write", policy="never",
+                    deadline=time.monotonic() + 60, codex_bin="codex", network=False, task=task,
+                )
+                self.assertEqual(execute.call_count, count)
+                self.assertEqual((status, rc), ("failed", 1))
+                self.assertEqual(fields["verification"]["reason"], "git_scope_unavailable")
+                self.assertFalse(truth["is_git"])
+
+    def test_dirty_baseline_and_warmup_changes(self):
+        repo = self._init_git_repo()
+        (repo / "README.md").write_text("dirty")
+        (repo / "untracked").write_text("before")
+        (repo / "cache").mkdir()
+        (repo / "cache/dep").write_text("original")
+        if os.name != "nt":
+            (repo / "link").symlink_to("before")
+
+        def finish(cmd, *, cwd, **kwargs):
+            (cwd / "owned").touch()
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"summary": "done"}))
+            return 0, json.dumps({"type": "thread.started", "thread_id": "dirty-session"}), "", False
+
+        with mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=finish):
+            for isolation in ("inplace", "worktree"):
+                first = self.cli("run", "--task-id", isolation, "--cwd", str(repo), "--prompt", "edit",
+                                 "--isolation", isolation, "--warmup-mode", "copy", "--warmup-paths", "cache",
+                                 "--files", "owned")
+                self.assertEqual(first["git_truth"]["changed_files"], ["owned"])
+                wd = pathlib.Path(first["workdir"])
+                self.assertTrue((wd / "cache/dep").is_file())
+                if isolation == "inplace":
+                    (wd / "README.md").write_text("other")
+                    (wd / "untracked").unlink()
+                    expected = ["README.md", "untracked"]
+                    if os.name != "nt":
+                        (wd / "link").unlink()
+                        (wd / "link").symlink_to("after")
+                        expected.insert(1, "link")
+                else:
+                    (wd / "cache/dep").write_text("modified")
+                    expected = ["cache/dep"]
+                resumed = self.cli("resume", "--task-id", isolation, "--prompt", "finish", expected_code=1)
+                self.assertEqual(resumed["verification"]["out_of_scope_files"], expected)
+
+    def test_scope_violation_partial_run_and_batch(self):
+        repo = self._init_git_repo()
+
+        def partial(cmd, *, cwd, **kwargs):
+            (cwd / "other").touch()
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(
+                {"status": "partial", "summary": "some edits", "verification_passed": True}))
+            return 0, "", "", False
+
+        with mock.patch.object(self.dispatch, "run_subprocess_with_timeout", side_effect=partial):
+            run = self.cli("run", "--cwd", str(repo), "--prompt", "edit", "--files", "owned", expected_code=1)
+            manifest = self.root / "jobs.json"
+            manifest.write_text(json.dumps([{"cwd": str(repo), "prompt": "edit", "files": ["owned"]}]))
+            batch = self.cli("batch", "--manifest", str(manifest), expected_code=1)
+            self.assertEqual(batch["batch_failed"], 1)
+            for result in (run, batch["results"][0]):
+                self.assertEqual((result["status"], result["exit_code"]), ("partial", 1))
+                self.assertEqual(result["verification"]["reason"], "out_of_scope_files")
+                self.assertFalse(result["report"]["verification_passed"])
+
+    def test_resume_and_reply_bind_original_verification_context(self):
+        repo = self._init_git_repo()
+        report = json.dumps({"summary": "ok", "status": "completed", "verification_passed": True})
+        completed = {"state": "completed", "lastAgentMessage": report}
+        with mock.patch.object(self.dispatch, "_should_use_live_daemon", return_value=True), \
+             mock.patch.object(self.dispatch, "_ensure_live_daemon", return_value={}), \
+             mock.patch.object(self.dispatch, "_daemon_http_request", return_value={"threadId": "session"}), \
+             mock.patch.object(self.dispatch, "_wait_live_daemon_turn", return_value=completed) as wait, \
+             mock.patch.object(self.dispatch, "run_verify_command") as execute:
+            self.cli("run", "--cwd", str(repo), "--task-id", "context", "--prompt", "edit",
+                     "--no-network", "--approval-policy", "on-request", "--verify", "echo original")
+            resume = ["resume", "--task-id", "context", "--prompt", "continue"]
+            unchanged = self.cli(*resume)
+            self.assertFalse(unchanged["network"])
+            self.assertEqual(unchanged["verification"]["skipped_reason"], "approval_policy_on_request")
+            for options in [
+                ["--network"], ["--no-network", "--sandbox", "read-only"],
+                ["--no-network", "--sandbox", "workspace-write", "--approval-policy", "never"],
+            ]:
+                result = self.cli(*resume, *options, expected_code=1)
+                self.assertEqual(result["verification"]["reason"], "resume_context_changed")
+                self.assertFalse(result["report"]["verification_passed"])
+            wait.return_value = {"state": "waiting_brain"}
+            paused = self.cli(*resume, "--cwd", str(repo), "--no-network", "--approval-policy", "on-request")
+            self.assertEqual(paused["status"], "waiting_brain")
+            wait.return_value = completed
+            reply = self.cli("reply", "--task-id", "context", "--answer", "yes", expected_code=1)
+            self.assertEqual(reply["verification"]["reason"], "resume_context_changed")
+            self.assertEqual((reply["status"], reply["exit_code"]), ("failed", 1))
+            execute.assert_not_called()
+
+    def test_git_subcommand_preserves_quoted_global_arguments(self):
+        for option in ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                       "--config-env", "--attr-source", "--future-option"):
+            command = f'git --no-pager {option} "user.name=First Last" "push"'
+            self.assertEqual(self.dispatch._verify_argv(command, self.root, {}), [])
+            decision = self.hook.evaluate_hook({"toolCall": {
+                "name": "run_command", "args": {"CommandLine": command},
+            }})
+            self.assertEqual(decision["decision"], "force_ask")
+        for module in (self.dispatch, self.hook):
+            self.assertFalse(module._is_git_push(["git", "-C", "push", "status"]))
+            self.assertFalse(module._is_git_push(["git", "log", "push"]))
+            self.assertTrue(module._is_git_push(["/bin/git.exe", "--work-tree=First Last", "push"]))
+
+    def test_invalid_scope_rejected_before_starting_workers(self):
+        repo = self._init_git_repo()
+        brief = self.root / "brief.json"
+        manifest = self.root / "manifest.json"
+        with mock.patch.object(self.dispatch, "create_worktree") as create, \
+             mock.patch.object(self.dispatch, "run_subprocess_with_timeout") as worker:
+            for path in ("", " ", "/", "/outside", "../other", "src/../test", "C:/other",
+                         r"D:\other", r"\\host\share", "//host/share", "./C:relative"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Invalid owned file path"):
+                    self.cli("run", "--prompt", "edit", "--cwd", str(repo), "--files", path)
+            brief.write_text(json.dumps({"goal": "edit", "files": "src,,other"}))
+            manifest.write_text(json.dumps([{"prompt": "first"}, {"brief_file": str(brief)}]))
+            with self.assertRaisesRegex(ValueError, "Invalid owned file path"):
+                self.cli("batch", "--manifest", str(manifest), "--cwd", str(repo))
+            create.assert_not_called()
+            worker.assert_not_called()
+        for root in (".", "./"):
+            normalized = self.dispatch.normalize_structured_brief(prompt="edit", files_hint=[root])
+            self.assertEqual(normalized["files"], ["."])
+
+    def test_staged_blob_change_with_identical_worktree_is_outside_scope(self):
+        repo = self._init_git_repo()
+        base = self.dispatch.inspect_git(repo)["head_sha"]
+        path = repo / "README.md"
+
+        def stage(content):
+            path.write_text(content)
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            path.write_text("same working tree")
+            status = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+            self.assertEqual(status, "MM README.md\n")
+
+        stage("staged before")
+        baseline = self.dispatch._snapshot_scope(repo)
+        self.assertEqual(self.dispatch.collect_git_truth(repo, base, baseline=baseline)["changed_files"], [])
+        stage("staged after")
+        truth = self.dispatch.collect_git_truth(repo, base, baseline=baseline)
+        self.assertEqual(truth["changed_files"], ["README.md"])
+        verification = {}
+        self.dispatch._check_scope(["src"], truth, verification)
+        self.assertEqual(verification["out_of_scope_files"], ["README.md"])
+        baseline = self.dispatch._snapshot_scope(repo)
+        subprocess.run(["git", "update-index", "--chmod=+x", "README.md"], cwd=repo, check=True)
+        truth = self.dispatch.collect_git_truth(repo, base, baseline=baseline)
+        self.assertEqual(truth["changed_files"], ["README.md"])
+
+    @unittest.skipIf(os.name == "nt", "Backslash is a separator on Windows")
+    def test_posix_literal_backslash_cannot_match_directory_scope(self):
+        repo = self._init_git_repo()
+        literal = r"src\outside.txt"
+        (repo / literal).touch()
+        truth = self.dispatch.collect_git_truth(repo, None)
+        self.assertEqual(truth["changed_files"], [literal])
+        verification = {}
+        self.dispatch._check_scope(["src/"], truth, verification)
+        self.assertEqual(verification["out_of_scope_files"], [literal])
+        brief = self.dispatch.normalize_structured_brief(prompt="edit", files_hint=[literal])
+        self.assertEqual(brief["files"], [literal])
+        self.assertIsNone(self.dispatch._check_scope(brief["files"], truth, {}))
+
+    def test_failed_and_timed_out_commands_refresh_scope_without_masking_failure(self):
+        repo = self._init_git_repo()
+        base = self.dispatch.inspect_git(repo)["head_sha"]
+        for code, reason in ((7, "verify_command_failed"), (124, "verify_command_timed_out")):
+            name = f"outside-{code}"
+            baseline = self.dispatch._snapshot_scope(repo)
+            truth = self.dispatch.collect_git_truth(repo, base, baseline=baseline)
+            self.assertEqual(truth["changed_files"], [])
+
+            def execute(*args, **kwargs):
+                (repo / name).touch()
+                return {"exit_code": code, "timed_out": code == 124}
+
+            with mock.patch.object(self.dispatch, "run_verify_command", side_effect=execute) as command:
+                status, rc, fields = self.dispatch.run_verification_gate(
+                    {"files": ["src"], "verify": ["first", "second"]}, truth, {}, "completed", 0,
+                    workdir=repo, run_dir=self.root, sandbox="workspace-write", policy="never",
+                    deadline=time.monotonic() + 60, codex_bin="codex", network=False,
+                    task={"scope_baseline": baseline},
+                )
+                command.assert_called_once()
+            self.assertEqual((status, rc), ("failed", 1))
+            self.assertEqual(truth["changed_files"], [name])
+            self.assertEqual(fields["verification"]["out_of_scope_files"], [name])
+            self.assertEqual(fields["verification"]["reason"], reason)
+
+    def test_invalid_verification_never_spawns(self):
+        with mock.patch.object(self.dispatch.subprocess, "Popen") as spawn:
+            for command in ("", "  ", "git push", 'git "push"', "git -C repo push origin",
+                            "npm test && echo ok", "cmd !VAR!", "echo `id`", "echo $HOME",
+                            "echo %TEMP%", "a^b", "a|b", "a;b", "a<b", "a>b", 'echo "open',
+                            "test\n", "test\r", "danger-full-access", "--dangerously-bypass-approvals-and-sandbox"):
+                with self.subTest(command=command):
+                    entry = self.dispatch.run_verify_command(command, self.root, 15, codex_bin=None, network=False)
+                    self.assertEqual(entry["exit_code"], 2)
+                    self.assertEqual(entry["error"], "unsafe_or_forbidden_verify_command")
+            spawn.assert_not_called()
+
+    def test_verification_timeout_and_scope_precedence(self):
+        with self.mock_verifier("hang"):
+            entry = self.dispatch.run_verify_command("echo wait", self.root, 0.1,
+                                                     codex_bin=os.path.realpath(sys.executable), network=False)
+        self.assertTrue(entry["timed_out"])
+        self.assertEqual(entry["exit_code"], 124)
+        with mock.patch.object(self.dispatch, "run_verify_command") as execute:
+            for status, paths, reason in [
+                ("completed", ["src/a"], "read_only_sandbox"),
+                ("partial", ["src/../config"], "out_of_scope_files"),
+                ("failed", [], "worker_not_completed"),
+            ]:
+                report = {"verification_passed": True}
+                final, rc, fields = self.dispatch.run_verification_gate(
+                    {"files": ["./src/"], "verify": ["npm test"]},
+                    {"is_git": True, "changed_files": paths}, report, status, 0,
+                    workdir=self.root, run_dir=self.root, sandbox="read-only", policy="never",
+                    deadline=time.monotonic() + 60, codex_bin=None, network=False,
+                )
+                gate = fields["verification"]
+                self.assertEqual(gate.get("reason") or gate["skipped_reason"], reason)
+                if "skipped_reason" in gate:
+                    self.assertIsNone(gate["passed"])
+                    self.assertFalse(gate["executed"])
+                    self.assertTrue(report["verification_passed"])
+                if status == "partial":
+                    self.assertEqual((final, rc), ("partial", 1))
+                    self.assertFalse(report["verification_passed"])
+            execute.assert_not_called()
+
     def test_run_resume_review_status_cleanup(self):
         py_helper = self.root / "fake_codex.py"
         py_helper.write_text(
@@ -610,6 +1048,8 @@ class DispatchAndHookTests(unittest.TestCase):
             self.assertEqual(run["title"], "Update source module")
             self.assertEqual((run["session_id"], run["branch"]), ("task-session", "agy-worker/demo"))
             self.assertEqual(run["approval_policy"], "on-request")
+            self.assertEqual(run["verification"]["skipped_reason"], "approval_policy_on_request")
+            self.assertIsNone(run["verification"]["passed"])
             self.assertEqual(run["model_used"], "gpt-6.3-astra")
             # Resume defaults to network=True for workspace-write, and --no-network locks it offline
             resume = self.cli("resume", "--session-id", run["session_id"], "--prompt", "inspect",
