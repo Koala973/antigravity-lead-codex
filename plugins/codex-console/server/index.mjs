@@ -720,7 +720,6 @@ server.registerTool(
         warmupMode: z.enum(['auto', 'copy', 'symlink', 'off']).optional(),
         idleTimeoutSec: z.number().int().min(0).max(3600).optional(),
         notifySound: z.boolean().optional(),
-        autoSortNeedsAttention: z.boolean().optional(),
       }).strict().optional(),
     }).strict(),
     _meta: BOTH_META,
@@ -796,9 +795,10 @@ server.registerTool(
   'console_toggle_pin',
   {
     title: 'Toggle Pin / Hide / Settle / Rename Thread',
-    description: "Pin, hide, settle/reopen or rename a session in the console database.",
+    description: "Pin, hide, settle/reopen or rename one session, or settle/hide many at once with threadIds.",
     inputSchema: z.object({
-      threadId: z.string().min(4),
+      threadId: z.string().min(4).optional(),
+      threadIds: z.array(z.string().min(4)).min(1).max(300).optional(),
       pinned: z.boolean().optional(),
       hidden: z.boolean().optional(),
       settled: z.boolean().optional(),
@@ -806,22 +806,39 @@ server.registerTool(
     }).strict(),
     _meta: APP_ONLY_META,
   },
-  guarded(async ({ threadId, pinned, hidden, settled, customTitle }) => {
-    let stoppedActive = false;
-    if (settled === true) {
-      try {
-        const resolved = store.resolveThread(threadId);
-        const stopRes = runner.stopManagedTask({
-          threadId: resolved?.task?.id || threadId,
-          taskId: resolved?.task?.dispatchTask?.taskId || null,
-        });
-        stoppedActive = Boolean(stopRes?.stopped);
-      } catch {
-        // External or already inactive thread; continue marking settled.
-      }
+  guarded(async ({ threadId, threadIds, pinned, hidden, settled, customTitle }) => {
+    if (Boolean(threadId) === Boolean(threadIds)) {
+      throw consoleError('invalid_arguments', "Provide either threadId or threadIds.");
     }
-    const pref = consoleDb.setThreadPref(threadId, { pinned, hidden, settled, customTitle });
-    return ok(msg("Task preference updated"), { pref, stoppedActive });
+    if (threadIds && (pinned !== undefined || customTitle !== undefined)) {
+      throw consoleError('invalid_arguments', "Batch updates support only settled and hidden.");
+    }
+    const applyPref = (id, patch) => {
+      let stopped = false;
+      if (patch.settled === true) {
+        try {
+          const resolved = store.resolveThread(id);
+          const stopRes = runner.stopManagedTask({
+            threadId: resolved?.task?.id || id,
+            taskId: resolved?.task?.dispatchTask?.taskId || null,
+          });
+          stopped = Boolean(stopRes?.stopped);
+        } catch {
+          // External or already inactive thread; continue marking settled.
+        }
+      }
+      return { pref: consoleDb.setThreadPref(id, patch), stopped };
+    };
+    if (threadIds) {
+      const ids = [...new Set(threadIds)];
+      let stoppedCount = 0;
+      for (const id of ids) {
+        if (applyPref(id, { hidden, settled }).stopped) stoppedCount++;
+      }
+      return ok(msg("Task preference updated"), { updatedCount: ids.length, stoppedCount });
+    }
+    const { pref, stopped } = applyPref(threadId, { pinned, hidden, settled, customTitle });
+    return ok(msg("Task preference updated"), { pref, stoppedActive: stopped });
   })
 );
 

@@ -712,6 +712,42 @@ function isUsageLimitError(errObj) {
     /usage limit|quota.*exceeded|rate limit/i.test(text);
 }
 
+const VERIFY_FAILED_RE = /Verification failed \(exit (-?\d+)\):\s*(.+?)(?:\.\s+Out-of-scope files:|$)/s;
+const OUT_OF_SCOPE_RE = /Out-of-scope files:\s*(.+)$/s;
+// Only ASCII punctuation is skipped around the verdict: CJK text is not \w and must survive.
+const BLOCKED_VERDICT_RE = /^[\s#>*_-]*BLOCKED\b[\s.:,;!*\-\u3001\u3002\uff0c\uff1a\uff1b]*/i;
+
+// Why a dispatch run did not land: the gate that rejected it, not just "failed".
+export function classifyDispatchOutcome(dispatchTask, result = null) {
+  const status = dispatchTask?.status;
+  if (!['failed', 'timed_out', 'blocked', 'partial'].includes(status)) return null;
+  const risks = (Array.isArray(result?.report?.risks_or_followups) ? result.report.risks_or_followups : [])
+    .filter(item => typeof item === 'string');
+  const summary = String(result?.report?.summary || result?.summary || '').trim();
+  const firstLine = summary.split('\n')[0].replace(/\*\*/g, '').trim().slice(0, 200);
+  for (const risk of risks) {
+    const verify = risk.match(VERIFY_FAILED_RE);
+    if (verify) return { reason: 'verify_failed', label: msg("Verification failed"), detail: verify[2].trim().slice(0, 200) };
+  }
+  for (const risk of risks) {
+    const scope = risk.match(OUT_OF_SCOPE_RE);
+    if (scope) return { reason: 'out_of_scope', label: msg("Out-of-scope edits"), detail: scope[1].trim().slice(0, 200) };
+  }
+  if (status === 'timed_out' || Number(dispatchTask?.exit_code) === 124) {
+    return { reason: 'timed_out', label: msg("Timed out"), detail: '' };
+  }
+  if (risks.some(risk => risk.includes('JSONL error event'))) {
+    return { reason: 'worker_error', label: msg("Worker error"), detail: '' };
+  }
+  if (status === 'partial') return { reason: 'partial', label: msg("Partially completed"), detail: firstLine };
+  if (status === 'blocked') {
+    return BLOCKED_VERDICT_RE.test(firstLine)
+      ? { reason: 'review_blocked', label: msg("Review not passed"), detail: firstLine.replace(BLOCKED_VERDICT_RE, '') }
+      : { reason: 'reported_blocked', label: msg("Task blocked"), detail: firstLine };
+  }
+  return { reason: 'error', label: msg("Failed"), detail: firstLine };
+}
+
 function tokensFromUsage(usage) {
   if (!usage || typeof usage !== 'object') return 0;
   const total = Number(usage.total_tokens || 0);
@@ -800,6 +836,7 @@ export function computeEffectiveStatus({
   latestReplyMeta = null,
   dispatchTask,
   dispatchErrorText = '',
+  dispatchResult = null,
   hasRunningOp = false,
   hasLiveWriterLock = false,
   latestItemAtMs = 0,
@@ -858,13 +895,13 @@ export function computeEffectiveStatus({
   }
 
   if (dispatchTask?.status === 'waiting_brain') {
-    return { code: 'blocked', label: msg("Waiting for Brain"), tone: 'warning' };
+    return { code: 'blocked', label: msg("Waiting for Brain"), tone: 'warning', reason: 'waiting_brain' };
   }
   if (!thread?.archived && !dispatchTerminal && (dispatchRunning || turnInProgressLive)) {
     return { code: 'running', label: msg("Running"), tone: 'info' };
   }
   if (goal?.status === 'blocked') {
-    return { code: 'blocked', label: msg("Goal blocked"), tone: 'warning' };
+    return { code: 'blocked', label: msg("Goal blocked"), tone: 'warning', reason: 'goal_blocked' };
   }
   if (goal?.status === 'usage_limited' || goal?.status === 'budget_limited') {
     return { code: 'limited', label: msg("Quota limited"), tone: 'danger' };
@@ -886,9 +923,12 @@ export function computeEffectiveStatus({
     const latestTurnError = parseTurnError(latestTurn?.error_json);
     const fallbackErr = dispatchErrorText || dispatchTask?.error || '';
     if (isUsageLimitError(latestTurnError) || (fallbackErr && isUsageLimitError({ message: fallbackErr }))) {
-      return { code: 'limited', label: msg("Quota limited"), tone: 'danger' };
+      return { code: 'limited', label: msg("Quota limited"), tone: 'danger', reason: 'quota' };
     }
-    return { code: 'failed', label: msg("Failed"), tone: 'danger' };
+    const outcome = classifyDispatchOutcome(dispatchTask, dispatchResult);
+    return outcome
+      ? { code: 'failed', label: outcome.label, tone: 'danger', reason: outcome.reason, detail: outcome.detail }
+      : { code: 'failed', label: msg("Failed"), tone: 'danger', reason: 'error' };
   }
   if (dispatchTask?.status === 'cleaned' || dispatchTask?.status === 'partial_cleaned') {
     return {
@@ -900,13 +940,14 @@ export function computeEffectiveStatus({
     };
   }
   if (dispatchTask?.status === 'blocked' || dispatchTask?.status === 'partial') {
-    return { code: 'blocked', label: dispatchTask.status === 'partial' ? msg("Partially completed") : msg("Task blocked"), tone: 'warning' };
+    const outcome = classifyDispatchOutcome(dispatchTask, dispatchResult);
+    return { code: 'blocked', label: outcome.label, tone: 'warning', reason: outcome.reason, detail: outcome.detail };
   }
   if (['stopped', 'cancelled'].includes(dispatchTask?.status)) {
     return { code: 'stopped', label: msg("Stopped"), tone: 'muted' };
   }
   if (dispatchTask?.status === 'interrupted' || dispatchPidDead) {
-    return { code: 'interrupted', label: msg("Interrupted"), tone: 'muted' };
+    return { code: 'interrupted', label: msg("Interrupted"), tone: 'muted', reason: 'interrupted' };
   }
   if (thread?.archived) {
     return { code: 'archived', label: msg("Archived"), tone: 'muted' };
@@ -1187,6 +1228,9 @@ export class CodexStore {
       latestTurn,
       latestReplyMeta,
       dispatchTask,
+      dispatchResult: dispatchTask && ['failed', 'timed_out', 'blocked', 'partial'].includes(dispatchTask.status)
+        ? readDispatchRunResult(dispatchTask.run_dir)
+        : null,
       hasRunningOp: runningOpsCount > 0,
       hasLiveWriterLock,
       latestItemAtMs,
@@ -1321,6 +1365,7 @@ export class CodexStore {
       thread: {},
       dispatchTask: record,
       dispatchErrorText: record.status === 'failed' ? (record.error || rawSummary) : '',
+      dispatchResult: result,
       hasRunningOp: runningOpsCount > 0,
       settled: Boolean(pref?.settled),
       settledAt: pref?.settledAt || null,
@@ -1720,6 +1765,7 @@ export class CodexStore {
             `${path.basename(cleanRepo)} · ${t.task_id}`,
           projectName: cleanRepo ? path.basename(cleanRepo) : '',
           status: effectiveStatus,
+          outcome: classifyDispatchOutcome({ ...t, status: effectiveStatus }, result),
           model: t.model || linkedThread?.model || '',
           effort: t.effort || '',
           difficulty: t.difficulty || '',

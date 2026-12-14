@@ -252,8 +252,8 @@ test('unchanged refresh keeps DOM identity and a changed history preserves focus
   const group = get('.trace-group');
   const row = get('.trace-row');
   group.open = row.open = true;
-  click('#btnToggleDesktop');
-  assert.equal(get('#btnToggleDesktop').getAttribute('aria-expanded'), 'true');
+  click('[data-toggle-bucket="done"]');
+  assert.equal(get('[data-toggle-bucket="done"]').getAttribute('aria-expanded'), 'false');
   const composer = get('#composerInput');
   composer.focus();
   composer.value = 'keep this draft';
@@ -295,7 +295,7 @@ test('unchanged refresh keeps DOM identity and a changed history preserves focus
   assert.equal(get('.detail-scroll').scrollTop, 225);
   assert.ok(get('.trace-group').open);
   assert.ok(get('.trace-row').open);
-  assert.equal(get('#btnToggleDesktop').getAttribute('aria-expanded'), 'true');
+  assert.equal(get('[data-toggle-bucket="done"]').getAttribute('aria-expanded'), 'false');
 });
 
 test('Changes opens escaped inline diff, retains disclosure and sends only the checked hunk', async context => {
@@ -613,6 +613,8 @@ test('task row exposes pin, hide and more menu with settle, reopen, rename and c
   click('#menuActionSettle');
   await until(() => get('.meta-pill.settled'), 'settled detail badge');
   assert.equal(calls.find(c => c.name === 'console_toggle_pin' && c.args.settled === true)?.args.threadId, THREAD);
+  assert.ok(!get(`[data-select-thread="${THREAD}"]`), 'settled row folds into the collapsed Settled group');
+  click('[data-toggle-bucket="settled"]');
   assert.ok(get(`[data-select-thread="${THREAD}"].settled`), 'row renders calm settled class');
 
   // Reopen label appears in detail header more menu and localizes in zh-CN

@@ -14,7 +14,6 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
     warmupMode: 'auto',
     idleTimeoutSec: 180,
     notifySound: false,
-    autoSortNeedsAttention: true,
   };
 
   const primaryBridge = {
@@ -187,7 +186,7 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
       isManagedDispatch: true,
       changeKeys: [],
       latestReply: 'Waiting for Brain: staging pool maxConnections decision (32 vs 64).',
-      status: { code: 'blocked', label: 'Waiting for Brain', tone: 'warning' },
+      status: { code: 'blocked', label: 'Waiting for Brain', tone: 'warning', reason: 'waiting_brain' },
       telemetry: {
         contextTokens: 64000,
         contextWindow: 200000,
@@ -206,6 +205,41 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
         worktreePath: '/workspace/.worktrees/acme-api/pg-pool',
         worktreeExists: true,
         pendingInteractions: poolBridge.pendingApprovals,
+      },
+    },
+    {
+      id: 'demo-thread-5',
+      shortId: 'demo-t05',
+      title: 'Harden webhook signature checks',
+      projectName: 'acme-api',
+      cwd: '/workspace/.worktrees/acme-api/webhook-sig',
+      branch: 'agy-worker/webhook-sig',
+      model: 'gpt-5.4-codex',
+      tokensUsed: 96400,
+      durationSec: 610,
+      updatedAtMs: now - 2_700_000,
+      createdAtMs: now - 3_400_000,
+      pinned: false,
+      hidden: false,
+      settled: false,
+      isSubagent: false,
+      isAgyDispatched: true,
+      isManagedDispatch: true,
+      changeKeys: [],
+      latestReply: 'Added constant-time signature comparison and replay window checks.',
+      status: {
+        code: 'failed', label: 'Verification failed', tone: 'danger', reason: 'verify_failed',
+        detail: 'npm test -- tests/webhook.spec.ts',
+      },
+      dispatchTask: {
+        taskId: 'webhook-sig',
+        status: 'failed',
+        isolation: 'worktree',
+        branch: 'agy-worker/webhook-sig',
+        repoRoot: '/workspace/acme-api',
+        worktreePath: '/workspace/.worktrees/acme-api/webhook-sig',
+        worktreeExists: true,
+        exitCode: 1,
       },
     },
     {
@@ -522,6 +556,7 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
             statusCode: task.status.code,
             statusLabel: task.status.label,
             statusTone: task.status.tone,
+            statusDetail: task.status.detail || '',
             summary: task.latestReply || task.title,
             currentAction: task.id === 'demo-thread-1' ? 'Waiting for test command approval' : null,
             completedSteps: task.id === 'demo-thread-1' ? 2 : 3,
@@ -617,6 +652,16 @@ export function createDemoBackend({ initialLocale = 'en' } = {}) {
       }
       if (name === 'console_refresh_quota') {
         return { quota: { ...quota, updatedAtMs: Date.now() } };
+      }
+      if (name === 'console_toggle_pin' && args.threadIds) {
+        for (const target of tasks.filter(t => args.threadIds.includes(t.id))) {
+          if (args.hidden !== undefined) target.hidden = args.hidden;
+          if (args.settled !== undefined) {
+            target.settled = args.settled;
+            target.status = args.settled ? { code: 'settled', label: 'Settled', tone: 'muted' } : { code: 'idle', label: 'Ready', tone: 'muted' };
+          }
+        }
+        return { updatedCount: args.threadIds.length, stoppedCount: 0 };
       }
       if (name === 'console_toggle_pin') {
         const target = tasks.find(t => t.id === args.threadId);

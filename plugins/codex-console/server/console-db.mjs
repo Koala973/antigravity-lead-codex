@@ -18,7 +18,6 @@ const DEFAULT_UI_PREFS = Object.freeze({
   warmupMode: 'auto',
   idleTimeoutSec: 180,
   notifySound: false,
-  autoSortNeedsAttention: true,
 });
 
 const DEFAULT_MAX_OPS = 500;
@@ -64,7 +63,7 @@ function validUiPref(key, value) {
   if (key === 'defaultEffort') return VALID_EFFORTS.includes(value);
   if (key === 'warmupMode') return ['auto', 'copy', 'symlink', 'off'].includes(value);
   if (key === 'idleTimeoutSec') return Number.isInteger(value) && value >= 0 && value <= 3600;
-  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates', 'fastMode', 'notifySound', 'autoSortNeedsAttention'].includes(key) && typeof value === 'boolean';
+  return ['catEnabled', 'catLinkTaskStatus', 'progressCardEnabled', 'autoCheckUpdates', 'fastMode', 'notifySound'].includes(key) && typeof value === 'boolean';
 }
 
 export class ConsoleDB {

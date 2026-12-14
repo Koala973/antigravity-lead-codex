@@ -444,7 +444,6 @@ async function runTests() {
     warmupMode: 'auto',
     idleTimeoutSec: 180,
     notifySound: false,
-    autoSortNeedsAttention: true,
   };
   let client;
   try {
@@ -548,7 +547,7 @@ print(json.dumps(payload))
     const chinese = await detail(snap.tasks.find(t => t.status.code === 'blocked').id);
     assert.ok(chinese.messages.every(m => m.phase === 'commentary'));
     assert.equal(chinese.progress.source, 'commentary');
-    assert.equal(chinese.progress.statusLabel, '已阻塞');
+    assert.equal(chinese.progress.statusLabel, 'Goal 阻塞');
     assert.equal(chinese.progress.summary, '已核对动态页的设置。');
     assert.deepEqual(chinese.progress.steps, [
       { title: '已读完现有记录', status: 'done' }, { title: '已接入进度摘要', status: 'done' },
@@ -727,6 +726,18 @@ print(json.dumps(payload))
     assert.equal((await snapshot()).stats.goalBlockedCount, 0);
     await data('console_toggle_pin', { threadId: blockedTask.id, hidden: false });
     assert.equal((await snapshot()).stats.goalBlockedCount, 1);
+
+    const bulkIds = [blockedTask.id, task.id];
+    const bulk = await data('console_toggle_pin', { threadIds: [...bulkIds, blockedTask.id], settled: true });
+    assert.deepEqual([bulk.updatedCount, bulk.stoppedCount], [2, 0]);
+    let afterBulk = await snapshot();
+    assert.ok(bulkIds.every(id => afterBulk.tasks.find(t => t.id === id).status.code === 'settled'));
+    await data('console_toggle_pin', { threadIds: bulkIds, settled: false });
+    afterBulk = await snapshot();
+    assert.equal(afterBulk.tasks.find(t => t.id === blockedTask.id).status.code, 'blocked');
+    assert.equal((await client.call('console_toggle_pin', { threadIds: bulkIds, pinned: true })).isError, true);
+    assert.equal((await client.call('console_toggle_pin', { threadId: task.id, threadIds: bulkIds, hidden: true })).isError, true);
+    assert.equal((await client.call('console_toggle_pin', { hidden: true })).isError, true);
 
     const chosen = {
       ...defaults,

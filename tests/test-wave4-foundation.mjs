@@ -228,7 +228,7 @@ test('ConsoleDB validates and persists Wave 1 plugin-level UI preferences withou
     assert.equal(initial.warmupMode, 'auto');
     assert.equal(initial.idleTimeoutSec, 180);
     assert.equal(initial.notifySound, false);
-    assert.equal(initial.autoSortNeedsAttention, true);
+    assert.equal('autoSortNeedsAttention' in initial, false);
 
     const saved = db.setUiPrefs({
       defaultModel: 'gpt-5.4-codex',
@@ -237,7 +237,6 @@ test('ConsoleDB validates and persists Wave 1 plugin-level UI preferences withou
       warmupMode: 'symlink',
       idleTimeoutSec: 240,
       notifySound: true,
-      autoSortNeedsAttention: false,
     });
     assert.equal(saved.defaultModel, 'gpt-5.4-codex');
     assert.equal(saved.defaultEffort, 'xhigh');
@@ -245,7 +244,7 @@ test('ConsoleDB validates and persists Wave 1 plugin-level UI preferences withou
     assert.equal(saved.warmupMode, 'symlink');
     assert.equal(saved.idleTimeoutSec, 240);
     assert.equal(saved.notifySound, true);
-    assert.equal(saved.autoSortNeedsAttention, false);
+    assert.throws(() => db.setUiPrefs({ autoSortNeedsAttention: false }), /Invalid UI preference/);
     for (const defaultEffort of ['ultra', 'persistent']) {
       db.setUiPrefs({ defaultEffort });
       assert.equal(db.getUiPrefs().defaultEffort, defaultEffort);

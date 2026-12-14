@@ -161,7 +161,10 @@ export function buildThreadProgress({ task, items = [], subAgentItems = [], turn
     (steps.length ? localeMessage(locale, source === 'subagents' ? '{0} subagent tasks' : '{0} plan steps', steps.length)
       : localeMessage(locale, 'No progress recorded'));
   return {
-    statusCode, statusLabel: localeMessage(locale, statusLabel), statusTone: task.status?.tone || defaultTone, summary, currentAction,
+    statusCode,
+    statusLabel: task.status?.reason && task.status.label ? task.status.label : localeMessage(locale, statusLabel),
+    statusDetail: task.status?.detail || '',
+    statusTone: task.status?.tone || defaultTone, summary, currentAction,
     steps, completedSteps: steps.filter(step => step.status === 'done').length, totalSteps: steps.length, source,
     updatedAtMs: Math.max(task.updatedAtMs || 0, ...ordered.map(item => item.createdAtMs || 0), ...agents.map(item => item.createdAtMs || 0)),
   };

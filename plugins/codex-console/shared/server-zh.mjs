@@ -216,5 +216,12 @@ export default {
   "rescue plan": "救援方案",
   "Task timed out before finishing.": "任务执行超时，未能在时间预算内完成。",
   "Task stopped after exceeding the idle output timeout.": "任务长时间无输出（空闲看门狗超时），已自动终止。",
-  "Waiting for Brain": "待答复"
+  "Waiting for Brain": "待答复",
+  "Verification failed": "验收未通过",
+  "Out-of-scope edits": "越界改动",
+  "Timed out": "已超时",
+  "Worker error": "执行出错",
+  "Review not passed": "审查未通过",
+  "Provide either threadId or threadIds.": "请只提供 threadId 或 threadIds 其中之一。",
+  "Batch updates support only settled and hidden.": "批量操作只支持收尾和隐藏。"
 };

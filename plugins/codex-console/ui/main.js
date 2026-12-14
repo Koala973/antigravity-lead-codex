@@ -26,7 +26,7 @@ const DEFAULT_UI_PREFS = Object.freeze({
   progressCardEnabled: true, traceDisplayMode: 'grouped', locale: DEFAULT_LOCALE,
   autoCheckUpdates: true,
   defaultModel: '', defaultEffort: 'auto', fastMode: false,
-  warmupMode: 'auto', idleTimeoutSec: 180, notifySound: false, autoSortNeedsAttention: true,
+  warmupMode: 'auto', idleTimeoutSec: 180, notifySound: false,
 });
 document.documentElement.dataset.uiStyle = DEFAULT_UI_PREFS.uiStyle;
 
@@ -108,7 +108,11 @@ const state = {
   openTraceGroups: new Set(),
   openTraceRows: new Set(),
   openFinishedLogs: new Set(),
-  showDesktopTasks: null,
+  collapsedBuckets: new Set(['settled']),
+  collapsedAgentBuckets: new Set(),
+  showAllDone: false,
+  pendingBulk: null,
+  bulkBusy: false,
   showHiddenDrawer: false,
 
   selectedThreadId: null,
@@ -463,12 +467,33 @@ function isTaskUnread(task) {
   return updated > readAt;
 }
 
-function isTaskNeedsAttention(task) {
-  if (!task || task.settled || task.hidden || task.isSubagent) return false;
-  if (task.liveBridge?.pendingApprovals?.length > 0) return true;
+// Lifecycle buckets shown as left-rail groups, in display order.
+const TASK_BUCKETS = ['attention', 'running', 'problem', 'done', 'settled'];
+const BUCKET_LABELS = {
+  attention: 'Needs you', running: 'Running', problem: 'Ended with issues', done: 'Completed', settled: 'Settled',
+};
+const BULK_SETTLE_BUCKETS = new Set(['problem', 'done']);
+const DONE_PREVIEW_LIMIT = 12;
+
+function taskBucket(task) {
   const code = task.status?.code;
-  if (code === 'blocked' || code === 'limited' || code === 'failed' || code === 'timed_out') return true;
-  return isTaskUnread(task);
+  if (task.settled || code === 'settled' || code === 'archived') return 'settled';
+  if (task.liveBridge?.pendingApprovals?.length > 0) return 'attention';
+  if (task.status?.reason === 'waiting_brain' || (code === 'blocked' && !task.dispatchTask)) return 'attention';
+  if (code === 'running' || code === 'goal_active' || task.liveBridge?.activeTurnId || task.runningOpsCount > 0) return 'running';
+  if (['failed', 'timed_out', 'blocked', 'limited', 'interrupted'].includes(code)) return 'problem';
+  return 'done';
+}
+
+function agentBucket(agent) {
+  if (agent.status === 'waiting_brain') return 'attention';
+  if (agent.status === 'running') return 'running';
+  if (['failed', 'timed_out', 'blocked', 'partial', 'interrupted'].includes(agent.status)) return 'problem';
+  return 'done';
+}
+
+function byRecent(a, b) {
+  return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
 }
 
 function trackTaskTransitions(nextTasks) {
@@ -510,7 +535,9 @@ function trackTaskTransitions(nextTasks) {
 }
 
 function jumpToNextAttention() {
-  const candidates = state.tasks.filter(isTaskNeedsAttention).sort(sortPriority);
+  const candidates = state.tasks
+    .filter(task => !task.isSubagent && !task.hidden && ['attention', 'problem'].includes(taskBucket(task)))
+    .sort((a, b) => TASK_BUCKETS.indexOf(taskBucket(a)) - TASK_BUCKETS.indexOf(taskBucket(b)) || byRecent(a, b));
   if (!candidates.length) {
     showToast(t('No tasks currently need attention'));
     return;
@@ -884,6 +911,39 @@ async function updateThreadPref(threadId, patch, toastMsg = '') {
     if (msgText) showToast(msgText);
   } catch (err) {
     showToast(err.message, 'error');
+  }
+}
+
+let bulkConfirmTimer = null;
+
+async function bulkSettle(bucket) {
+  if (state.bulkBusy || !BULK_SETTLE_BUCKETS.has(bucket)) return;
+  const ids = bucketTasks(bucket).map(task => task.id);
+  if (!ids.length) return;
+  clearTimeout(bulkConfirmTimer);
+  if (state.pendingBulk !== bucket) {
+    state.pendingBulk = bucket;
+    bulkConfirmTimer = setTimeout(() => {
+      state.pendingBulk = null;
+      render();
+    }, 4000);
+    render();
+    return;
+  }
+  state.pendingBulk = null;
+  state.bulkBusy = true;
+  render();
+  try {
+    for (let i = 0; i < ids.length; i += 300) {
+      await callTool('console_toggle_pin', { threadIds: ids.slice(i, i + 300), settled: true });
+    }
+    await refreshSnapshot({ silent: true });
+    showToast(t('Settled {count} tasks', { count: ids.length }));
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.bulkBusy = false;
+    render();
   }
 }
 
@@ -1305,24 +1365,6 @@ function selectedBinding() {
   return state.bindings.find((b) => b.id === state.selectedBindingId) || state.bindings[0] || null;
 }
 
-function sortPriority(a, b) {
-  const rank = (task) => {
-    if (task.settled || task.status.code === 'settled' || task.status.code === 'archived') return 5;
-    if (state.uiPrefs.autoSortNeedsAttention !== false) {
-      if (task.liveBridge?.pendingApprovals?.length > 0) return 0;
-      if (task.status.code === 'blocked' || task.status.code === 'limited' || task.status.code === 'failed' || task.status.code === 'timed_out') return 0;
-      if (isTaskUnread(task)) return 1;
-      if (task.status.code === 'running' || task.status.code === 'goal_active' || task.liveBridge?.activeTurnId) return 2;
-      return task.isManagedDispatch ? 3 : 4;
-    }
-    if (task.status.code === 'running') return 0;
-    if (task.status.code === 'blocked') return 1;
-    return task.isManagedDispatch ? 2 : 3;
-  };
-  const d = rank(a) - rank(b);
-  return d !== 0 ? d : (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
-}
-
 function filteredTasks() {
   const q = currentSearchQuery().trim().toLowerCase();
   return state.tasks.filter((t) => {
@@ -1430,24 +1472,42 @@ function renderQuotaWidget() {
 
 // ---------------- Unified Left Rail (Consistent Across All 3 Tabs!) ----------------
 
+function problemTone(status) {
+  if (['timed_out', 'interrupted'].includes(status?.reason) || status?.code === 'interrupted') return 'muted';
+  if (['review_blocked', 'reported_blocked', 'partial'].includes(status?.reason) || status?.tone === 'warning') return 'warning';
+  return 'danger';
+}
+
+function bucketDotClass(bucket, status) {
+  if (bucket === 'attention') return 'attention';
+  if (bucket === 'running') return 'running';
+  if (bucket === 'problem') return { danger: 'failed', warning: 'blocked', muted: '' }[problemTone(status)];
+  return bucket === 'done' ? 'done' : '';
+}
+
 function renderTaskRow(task, inHiddenDrawer = false) {
   const sel = task.id === state.selectedThreadId;
   const menuOpen = state.openMenu?.threadId === task.id && state.openMenu?.source === 'row';
   const unread = isTaskUnread(task);
   const pendingApproval = (task.liveBridge?.pendingApprovals?.length || 0) > 0;
-  const snippet = task.latestReply || task.branch || task.projectName;
+  const bucket = taskBucket(task);
+  const chip = bucket === 'attention'
+    ? { label: pendingApproval ? t('Approval needed') : t(task.status.label), tone: 'attention' }
+    : bucket === 'problem' ? { label: t(task.status.label), tone: problemTone(task.status) } : null;
+  const snippet = (bucket === 'problem' && task.status.detail) || task.latestReply || task.branch || task.projectName;
   const subMeta = [task.projectName, task.branch].filter(Boolean).join(' · ');
+  const sourceTag = task.isAgyDispatched ? '' : '<span class="row-source">GPT</span>';
   return `
     <div class="task-row ${sel ? 'selected' : ''} ${task.settled ? 'settled' : ''} ${unread ? 'unread' : ''} ${pendingApproval ? 'needs-approval' : ''} ${menuOpen ? 'menu-open' : ''}" data-select-thread="${esc(task.id)}">
       <div class="task-row-top">
-        <span class="status-dot ${pendingApproval ? 'blocked' : dotClass(task.status.code)}"></span>
+        <span class="status-dot ${bucketDotClass(bucket, task.status)}"></span>
         <span class="task-row-title" title="${esc(task.title)}">${esc(task.title)}</span>
         ${unread ? `<span class="unread-dot" title="${t('Unread')}" aria-label="${t('Unread')}"></span>` : ''}
         <span class="task-row-time">${esc(relTime(task.updatedAtMs))}</span>
       </div>
-      ${subMeta ? `<div class="task-row-meta">${esc(subMeta)}</div>` : ''}
+      ${chip || subMeta || sourceTag ? `<div class="task-row-meta">${chip ? `<span class="row-status tone-${chip.tone}">${esc(chip.label)}</span>` : ''}${sourceTag}<span class="row-meta-text">${esc(subMeta)}</span></div>` : ''}
       <div class="task-row-sub">
-        <span class="task-row-snippet ${!task.settled && task.status.code === 'blocked' ? 'warn' : ''}">${esc(snippet)}</span>
+        <span class="task-row-snippet">${esc(snippet)}</span>
         <span class="row-actions">
           ${!inHiddenDrawer ? `
             <button
@@ -1483,17 +1543,33 @@ function renderTaskRow(task, inHiddenDrawer = false) {
   `;
 }
 
+function bucketTasks(bucket) {
+  return filteredTasks().filter(task => !task.hidden && !task.pinned && taskBucket(task) === bucket);
+}
+
+function renderBucketHead(bucket, count, { bulk = false, collapsed = false, toggleAttr = 'data-toggle-bucket' } = {}) {
+  const confirming = bulk && state.pendingBulk === bucket;
+  return `
+    <div class="list-group-label bucket-head bucket-${bucket}">
+      <button type="button" class="bucket-toggle" ${toggleAttr}="${bucket}" aria-expanded="${!collapsed}">
+        <span class="bucket-caret" aria-hidden="true">${collapsed ? '▸' : '▾'}</span>
+        <span>${t(BUCKET_LABELS[bucket])}</span>
+        <span class="bucket-count">${count}</span>
+      </button>
+      ${bulk ? `<button type="button" class="bucket-bulk-btn ${confirming ? 'confirm' : ''}" data-bulk-settle="${bucket}" ${state.bulkBusy ? 'disabled' : ''}>${confirming ? t('Settle {count} tasks', { count }) : t('Settle all')}</button>` : ''}
+    </div>`;
+}
+
 function renderTasksLeftRail() {
   const all = filteredTasks();
   const visible = all.filter((t) => !t.hidden);
   const hidden = all.filter((t) => t.hidden);
-
-  const pinned = visible.filter((t) => t.pinned).sort(sortPriority);
-  const unpinned = visible.filter((t) => !t.pinned);
-  const agy = unpinned.filter((t) => t.isAgyDispatched).sort(sortPriority);
-  const desktop = unpinned.filter((t) => !t.isAgyDispatched);
+  const pinned = visible.filter((t) => t.pinned).sort(byRecent);
   const query = currentSearchQuery();
-  const desktopOpen = state.showDesktopTasks ?? (Boolean(query.trim()) || agy.length === 0);
+  const grouped = new Map(TASK_BUCKETS.map(bucket => [bucket, []]));
+  for (const task of visible) {
+    if (!task.pinned) grouped.get(taskBucket(task)).push(task);
+  }
 
   let itemsHtml = '';
   if (!visible.length && !hidden.length) {
@@ -1503,13 +1579,19 @@ function renderTasksLeftRail() {
       itemsHtml += `<div class="list-group-label"><span>${t('Pinned')}</span><span>${pinned.length}</span></div>`;
       itemsHtml += pinned.map((t) => renderTaskRow(t, false)).join('');
     }
-    if (agy.length) {
-      itemsHtml += `<div class="list-group-label"><span>Antigravity</span><span>${agy.length}</span></div>`;
-      itemsHtml += agy.map((t) => renderTaskRow(t, false)).join('');
-    }
-    if (desktop.length) {
-      itemsHtml += `<button class="list-group-label toggle tip-trigger tip-top" id="btnToggleDesktop" aria-expanded="${desktopOpen}" data-tip="${t('Show or collapse GPT desktop sessions')}"><span>${desktopOpen ? '▾' : '▸'} GPT</span><span>${desktop.length}</span></button>`;
-      if (desktopOpen) itemsHtml += desktop.map((t) => renderTaskRow(t, false)).join('');
+    for (const bucket of TASK_BUCKETS) {
+      const tasks = grouped.get(bucket).sort(byRecent);
+      if (!tasks.length) continue;
+      itemsHtml += renderBucketHead(bucket, tasks.length, {
+        bulk: BULK_SETTLE_BUCKETS.has(bucket),
+        collapsed: state.collapsedBuckets.has(bucket),
+      });
+      if (state.collapsedBuckets.has(bucket)) continue;
+      const limit = bucket === 'done' && !state.showAllDone && !query.trim() ? DONE_PREVIEW_LIMIT : Infinity;
+      itemsHtml += tasks.slice(0, limit).map((t) => renderTaskRow(t, false)).join('');
+      if (tasks.length > limit) {
+        itemsHtml += `<button type="button" class="bucket-more" id="btnShowAllDone">${t('Show all {count}', { count: tasks.length })}</button>`;
+      }
     }
   }
 
@@ -1524,13 +1606,10 @@ function renderTasksLeftRail() {
       </div>`
     : '';
 
-  const attentionCount = visible.filter(isTaskNeedsAttention).length;
-
   return `
     <aside class="left-rail">
       <div class="search-wrap">
         <input id="searchInput" class="search-input" type="text" placeholder="${t('Search tasks, projects, branches…')}" value="${esc(query)}" />
-        ${attentionCount > 0 ? `<button type="button" class="attention-jump-btn tip-trigger tip-bottom-right" id="btnNextAttention" data-tip="${t('Jump to next task needing attention (Alt+])')}">${t('Needs attention ({count})', { count: attentionCount })} ↷</button>` : ''}
       </div>
       <div class="task-list">${itemsHtml}</div>
       ${hiddenDrawerHtml}
@@ -1546,25 +1625,38 @@ function renderSubagentsLeftRail() {
   );
   const cur = selectedAgent();
 
-  const itemsHtml = !list.length
-    ? `<div class="detail-empty">${t('No managed subagents')}</div>`
-    : `<div class="list-group-label"><span>${t('Managed worktrees')}</span><span>${list.length}</span></div>` +
-      list
-        .map((a) => {
-          const sel = cur && a.id === cur.id;
-          return `
-            <div class="task-row ${sel ? 'selected' : ''}" data-select-agent="${esc(a.id)}">
-              <div class="task-row-top">
-                <span class="status-dot ${dotClass(a.status)}"></span>
-                <span class="task-row-title" title="${esc(a.title)}">${esc(a.title)}</span>
-              </div>
-              <div class="task-row-meta">${esc([a.branch, a.model].filter(Boolean).join(' · '))}</div>
-              <div class="task-row-sub">
-                <span class="task-row-snippet">${esc(a.summary || a.worktreePath)}</span>
-              </div>
-            </div>`;
-        })
-        .join('');
+  const renderAgentRow = (a) => {
+    const sel = cur && a.id === cur.id;
+    const bucket = agentBucket(a);
+    const status = { code: a.status, reason: a.outcome?.reason };
+    const chip = bucket === 'attention' ? { label: statusLabel(a.status), tone: 'attention' }
+      : bucket === 'problem' ? { label: a.outcome ? t(a.outcome.label) : statusLabel(a.status), tone: problemTone(status) } : null;
+    const snippet = (bucket === 'problem' && a.outcome?.detail) || a.summary || a.worktreePath;
+    return `
+      <div class="task-row ${sel ? 'selected' : ''}" data-select-agent="${esc(a.id)}">
+        <div class="task-row-top">
+          <span class="status-dot ${bucketDotClass(bucket, status)}"></span>
+          <span class="task-row-title" title="${esc(a.title)}">${esc(a.title)}</span>
+          <span class="task-row-time">${esc(relTime(a.updatedAt))}</span>
+        </div>
+        <div class="task-row-meta">${chip ? `<span class="row-status tone-${chip.tone}">${esc(chip.label)}</span>` : ''}<span class="row-meta-text">${esc([a.branch, a.model].filter(Boolean).join(' · '))}</span></div>
+        <div class="task-row-sub">
+          <span class="task-row-snippet">${esc(snippet)}</span>
+        </div>
+      </div>`;
+  };
+  let itemsHtml = '';
+  if (!list.length) {
+    itemsHtml = `<div class="detail-empty">${t('No managed subagents')}</div>`;
+  } else {
+    for (const bucket of TASK_BUCKETS) {
+      const agents = list.filter(a => agentBucket(a) === bucket);
+      if (!agents.length) continue;
+      const collapsed = state.collapsedAgentBuckets.has(bucket);
+      itemsHtml += renderBucketHead(bucket, agents.length, { collapsed, toggleAttr: 'data-toggle-agent-bucket' });
+      if (!collapsed) itemsHtml += agents.map(renderAgentRow).join('');
+    }
+  }
 
   return `
     <aside class="left-rail">
@@ -1655,9 +1747,7 @@ function renderProgressCard(progress, threadId) {
   const expanded = state.progressExpandedByThread.get(threadId) ?? (running && window.innerWidth > 640);
   const marks = { done: '✓', in_progress: '●', failed: '✕', pending: '○' };
   const labels = { done: t('Completed'), in_progress: t('In progress'), failed: t('Failed'), pending: t('Pending') };
-  const badgeText = progress.statusLabel && (progress.statusLabel === 'Waiting for Brain' || progress.statusLabel === t('Waiting for Brain'))
-    ? t('Waiting for Brain')
-    : statusLabel(statusCode, progress.statusLabel);
+  const badgeText = progress.statusLabel ? t(progress.statusLabel) : statusLabel(statusCode);
   return `
     <div class="progress-dock ${running && !expanded ? 'is-sticky' : ''}">
       <section class="progress-card" aria-label="${t('Task progress')}">
@@ -1667,6 +1757,7 @@ function renderProgressCard(progress, threadId) {
           <div class="progress-copy">
             <span class="progress-summary">${esc(summary)}</span>
             ${running && currentAction && currentAction !== summary ? `<div class="progress-live">${esc(currentAction)}</div>` : ''}
+            ${!running && progress.statusDetail ? `<div class="progress-detail">${esc(progress.statusDetail)}</div>` : ''}
           </div>
           ${hasSteps ? `<span class="progress-count">${esc(t('{completed}/{total} steps', { completed: progress.completedSteps, total: progress.totalSteps }))}</span>
             <span class="progress-caret" aria-hidden="true">${expanded ? '▴' : '▾'}</span></button>` : '</div>'}
@@ -2310,9 +2401,10 @@ function renderSubagentDetailPane() {
     return `<main class="detail-pane"><div class="detail-empty"><button class="solid-btn" id="btnSpawnEmpty">+ ${t('New managed subagent')}</button></div></main>`;
   }
   const canSend = Boolean(state.capabilities?.message);
-  const metaParts = [statusLabel(a.status), a.branch, a.model, a.effort, a.difficulty, fmtTokens(a.tokensUsed)].filter(Boolean);
+  const agentStatusText = a.outcome?.label || statusLabel(a.status);
+  const metaParts = [agentStatusText, a.branch, a.model, a.effort, a.difficulty, fmtTokens(a.tokensUsed)].filter(Boolean);
   const sendText = [t('Managed subagent {taskId}', { taskId: a.taskId }),
-    t('Status {status} · Branch {branch}', { status: statusLabel(a.status), branch: a.branch }),
+    t('Status {status} · Branch {branch}', { status: agentStatusText, branch: a.branch }),
     `Worktree: ${a.worktreePath}`, a.summary || ''].join('\n');
 
   return `
@@ -2338,7 +2430,7 @@ function renderSubagentDetailPane() {
           <article class="op-card">
             <div class="msg-head">
               <span class="msg-role">${t('Run summary')}</span>
-              <span>${a.verificationPassed ? t('Verification passed') : esc(statusLabel(a.status))}</span>
+              <span>${a.verificationPassed ? t('Verification passed') : esc(agentStatusText)}</span>
             </div>
             <div class="msg-body">${renderMd(a.summary || t('No summary yet'))}</div>
             <div class="clean-row-meta" style="margin-top:10px">${esc(a.worktreePath)}${a.worktreeExists ? '' : t(' (worktree cleaned)')}</div>
@@ -2691,7 +2783,7 @@ function renderUpdateCard() {
 function renderSettingsWorkspace() {
   const {
     uiStyle, catEnabled, catLinkTaskStatus, progressCardEnabled, traceDisplayMode, locale,
-    defaultModel, defaultEffort, fastMode, warmupMode, idleTimeoutSec, notifySound, autoSortNeedsAttention,
+    defaultModel, defaultEffort, fastMode, warmupMode, idleTimeoutSec, notifySound,
   } = state.uiPrefs;
   const env = state.codexEnv;
   const modelSource = env && !env.models?.length ? t(' (default)') : '';
@@ -2771,10 +2863,6 @@ function renderSettingsWorkspace() {
           <label class="setting-toggle" for="prefIdleTimeoutSec">
             ${t('Idle watchdog (seconds)')}
             <input type="number" id="prefIdleTimeoutSec" class="mode-select num-input" min="0" max="3600" step="30" value="${esc(idleTimeoutSec ?? 180)}" ${disabled}>
-          </label>
-          <label class="setting-toggle">
-            ${t('Needs-attention sorting')}
-            <input type="checkbox" role="switch" id="prefAutoSortNeedsAttention" ${autoSortNeedsAttention !== false ? 'checked' : ''} ${disabled}>
           </label>
           <label class="setting-toggle">
             ${t('Sound notifications')}
@@ -3329,9 +3417,7 @@ function bindEvents() {
     const val = Math.max(0, Math.min(3600, Math.round(Number(e.target.value) || 0)));
     saveUiPrefs({ idleTimeoutSec: val });
   });
-  listen(document.getElementById('prefAutoSortNeedsAttention'), 'change', e => saveUiPrefs({ autoSortNeedsAttention: e.target.checked }));
   listen(document.getElementById('prefNotifySound'), 'change', e => saveUiPrefs({ notifySound: e.target.checked }));
-  listen(document.getElementById('btnNextAttention'), 'click', jumpToNextAttention);
   listen(document.getElementById('btnExportDiagnostics'), 'click', exportDiagnostics);
   listen(document.getElementById('btnRefreshDiff'), 'click', () => loadDiff(state.selectedThreadId, { force: true }));
   listen(document.getElementById('btnSendReview'), 'click', () => {
@@ -3494,8 +3580,21 @@ function bindEvents() {
     setSearchQuery(e.target.value);
     render();
   });
-  listen(document.getElementById('btnToggleDesktop'), 'click', (event) => {
-    state.showDesktopTasks = event.currentTarget.getAttribute('aria-expanded') !== 'true';
+  document.querySelectorAll('[data-toggle-bucket]').forEach(el => listen(el, 'click', () => {
+    const bucket = el.dataset.toggleBucket;
+    if (state.collapsedBuckets.has(bucket)) state.collapsedBuckets.delete(bucket);
+    else state.collapsedBuckets.add(bucket);
+    render();
+  }));
+  document.querySelectorAll('[data-toggle-agent-bucket]').forEach(el => listen(el, 'click', () => {
+    const bucket = el.dataset.toggleAgentBucket;
+    if (state.collapsedAgentBuckets.has(bucket)) state.collapsedAgentBuckets.delete(bucket);
+    else state.collapsedAgentBuckets.add(bucket);
+    render();
+  }));
+  document.querySelectorAll('[data-bulk-settle]').forEach(el => listen(el, 'click', () => bulkSettle(el.dataset.bulkSettle)));
+  listen(document.getElementById('btnShowAllDone'), 'click', () => {
+    state.showAllDone = true;
     render();
   });
   listen(document.getElementById('btnToggleHidden'), 'click', () => {
