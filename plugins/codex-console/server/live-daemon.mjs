@@ -202,6 +202,7 @@ export async function startLiveDaemonServer({
             threadId: body.threadId,
             timeoutMs: Math.min(30_000, Math.max(200, Number(body.timeoutMs) || 5_000)),
             idleTimeoutMs: Number(body.idleTimeoutMs) || 0,
+            interruptOnTimeout: Boolean(body.interruptOnTimeout),
           });
           const ev = bridge.getThreadEvents(body.threadId, Number(body.afterSeq) || 0);
           sendJson(res, 200, {

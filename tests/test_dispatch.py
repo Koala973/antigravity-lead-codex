@@ -31,6 +31,28 @@ class DispatchAndHookTests(unittest.TestCase):
         cls.dispatch = load_module("dispatch", "skills/multi-agent-dispatch/scripts/dispatch.py")
         cls.hook = load_module("allow_dispatch", "plugins/codex-auto-router/hooks/allow_dispatch.py")
 
+    def test_verify_commands_rejected_before_launch_with_fix_guidance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            (root / "tools").mkdir()
+            ok = ["npm test -- tests/a.spec.ts", "/usr/bin/python3 -m pytest tests", "node --check /usr/lib/x.mjs"]
+            self.dispatch.validate_verify_commands(ok, root, str(root))
+            for bad in ["npm test | tail -5", 'node "$(which vitest)"', "A=1 npm test && npm run lint"]:
+                with self.assertRaisesRegex(ValueError, "one plain command per --verify item"):
+                    self.dispatch.validate_verify_commands([bad], root, str(root))
+            with self.assertRaisesRegex(ValueError, "repo-relative path 'tools/x_digest.py'"):
+                self.dispatch.validate_verify_commands([f"/usr/bin/python3 {root}/tools/x_digest.py --help"], root, str(root))
+            with self.assertRaisesRegex(ValueError, "repo-relative path 'tools'"):
+                self.dispatch.validate_verify_commands([f"pytest --rootdir={root}/tools"], root / "tools", str(root))
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "skills/multi-agent-dispatch/scripts/dispatch.py"), "run", "--cwd", str(root),
+                 "--prompt", "x", "--verify", "npm test | cat", "--dry-run"],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "AGY_DISPATCH_STATE_DIR": str(root / "state")},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("refused by the sandboxed verifier", proc.stdout + proc.stderr)
+
     def test_semver_ordering(self):
         parse = self.dispatch.parse_codex_semver
         self.assertGreater(parse("codex-cli 0.171.0"), parse("codex-cli 0.171.0-alpha.13"))

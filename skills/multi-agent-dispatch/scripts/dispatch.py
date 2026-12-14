@@ -1472,6 +1472,32 @@ def _verify_argv(command: str, workdir: Path, env: dict[str, str]) -> list[str]:
     return argv
 
 
+def validate_verify_commands(commands: list[str], cwd: Path, repo_root: str | None) -> None:
+    """Reject --verify commands the sandboxed verifier would refuse or that miss the worktree."""
+    root = Path(repo_root or cwd).resolve()
+    env = build_exec_env()
+    for command in commands:
+        if not _verify_argv(command, root, env):
+            raise ValueError(
+                f"Verify command will be refused by the sandboxed verifier: {command!r}. "
+                "Pass one plain command per --verify item without pipes, &&, redirects, $(...), "
+                "backticks or VAR=value prefixes; wrap complex steps in a repo script such as "
+                "'npm run test:unit' or 'node scripts/run-tests.mjs run test/x.test.ts'."
+            )
+        for token in shlex.split(command, posix=os.name != "nt")[1:]:
+            value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+            if not os.path.isabs(value):
+                continue
+            try:
+                relative = Path(value).resolve().relative_to(root)
+            except ValueError:
+                continue
+            raise ValueError(
+                f"Verify command {command!r} hard-codes {value}, which points into the original checkout "
+                f"instead of the isolated worktree. Use the repo-relative path '{relative.as_posix() or '.'}'."
+            )
+
+
 def _sandbox_exec(codex_bin: str, argv: list[str], workdir: Path, env: dict[str, str],
                   network: bool, timeout: float) -> dict[str, Any]:
     """Use a fresh app-server connection so a worker cannot supply the command result."""
@@ -3024,6 +3050,7 @@ def execute_single_task(
     if isolation not in VALID_ISOLATIONS:
         raise ValueError(f"Unsupported isolation: {isolation}")
     git_info = inspect_git(cwd)
+    validate_verify_commands(brief.get("verify") or [], cwd, git_info.get("repo_root"))
     eff_isolation, isolation_reason = resolve_isolation(isolation, sandbox, git_info)
     tid = task_id or make_task_id("run")
     if cu and (not task_id or not CU_TASK_ID.fullmatch(tid) or eff_isolation != "worktree" or not 1 <= timeout <= 3600):
@@ -3611,9 +3638,16 @@ def cmd_batch(args: argparse.Namespace) -> int:
         if not isinstance(item_network_approved, bool):
             raise ValueError("Manifest network_approved must be true or false.")
         enforce_network_policy(eff_sb, eff_net, item_network_approved)
-        item_files = normalize_structured_brief(
-            prompt=raw_goal, files_hint=item.get("files"), brief_file=item.get("brief_file"),
-        )["files"]
+        item_brief = normalize_structured_brief(
+            prompt=raw_goal, files_hint=item.get("files"), verify=item.get("verify"), brief_file=item.get("brief_file"),
+        )
+        item_files = item_brief["files"]
+        if not is_resume_item and item_brief.get("verify"):
+            item_cwd = Path(item.get("cwd") or args.cwd or Path.cwd()).resolve()
+            try:
+                validate_verify_commands(item_brief["verify"], item_cwd, inspect_git(item_cwd).get("repo_root"))
+            except ValueError as exc:
+                raise ValueError(f"Manifest item #{idx}: {exc}") from exc
         if not is_resume_item and eff_sb == "workspace-write" and len(items) > 1:
             for norm_f in item_files:
                 if norm_f in seen_owned_files:

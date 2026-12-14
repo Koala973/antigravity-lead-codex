@@ -912,7 +912,7 @@ export class CodexAppServerBridge {
     };
   }
 
-  async waitForTurnSettlement({ threadId, timeoutMs = 600_000, idleTimeoutMs = 0 }) {
+  async waitForTurnSettlement({ threadId, timeoutMs = 600_000, idleTimeoutMs = 0, interruptOnTimeout = true }) {
     const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 600_000);
     const effIdle = Math.max(0, Number(idleTimeoutMs) || 0);
 
@@ -983,6 +983,18 @@ export class CodexAppServerBridge {
       }
       const remaining = deadline - now;
       if (remaining <= 0) {
+        if (!interruptOnTimeout) {
+          return {
+            state: 'in_progress',
+            threadId,
+            turnId: session.activeTurnId || null,
+            pendingApprovals: [],
+            lastAgentMessage: session.lastAgentMessage || session.currentMessageText || '',
+            turnError: null,
+            plan: session.plan,
+            tokenUsage: session.tokenUsage,
+          };
+        }
         await this.interruptTurn({ threadId });
         return {
           state: 'timed_out',
