@@ -633,7 +633,7 @@ elif mode == "run":
         real_popen = subprocess.Popen
 
         def spawn(argv, **kwargs):
-            if pathlib.Path(argv[0]).stem.lower() == "git":
+            if pathlib.Path(argv[0]).stem.lower() in {"git", "taskkill"}:
                 return real_popen(argv, **kwargs)
             self.assertEqual(argv, [os.path.realpath(sys.executable), "app-server"])
             self.assertFalse(kwargs["shell"])
@@ -1003,6 +1003,33 @@ elif mode == "run":
                     self.assertEqual(entry["exit_code"], 2)
                     self.assertEqual(entry["error"], "unsafe_or_forbidden_verify_command")
             spawn.assert_not_called()
+
+    def test_windows_verification_timeout_terminates_process_tree(self):
+        # Only switch the dispatcher's platform. pathlib and Popen must stay native.
+        windows = SimpleNamespace(**vars(os))
+        windows.name = "nt"
+        real_popen = subprocess.Popen
+        servers = []
+        taskkills = []
+
+        def native_spawn(argv, **kwargs):
+            if argv[0] == "taskkill":
+                taskkills.append(argv)
+                raise FileNotFoundError("simulate unavailable taskkill to exercise proc.kill()")
+            proc = real_popen(argv, **kwargs)
+            servers.append(proc)
+            return proc
+
+        with mock.patch.object(self.dispatch, "os", windows), \
+             mock.patch.object(subprocess, "Popen", side_effect=native_spawn), \
+             self.mock_verifier("hang"):
+            entry = self.dispatch.run_verify_command("echo wait", self.root, 0.1,
+                                                     codex_bin=os.path.realpath(sys.executable), network=False)
+        self.assertEqual(len(servers), 1)
+        self.assertEqual(taskkills, [["taskkill", "/PID", str(servers[0].pid), "/T", "/F"]])
+        self.assertNotEqual(servers[0].returncode, 0)
+        self.assertTrue(entry["timed_out"])
+        self.assertEqual(entry["exit_code"], 124)
 
     def test_verification_timeout_and_scope_precedence(self):
         with self.mock_verifier("hang"):

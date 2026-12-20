@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Cross-platform installer for Antigravity-Lead-Codex (Windows / macOS / Linux).
- * Wrapped by scripts/install.ps1 on Windows and runnable directly via `node scripts/install.mjs`.
+ * Wrapped by scripts/install.sh and scripts/install.ps1 and runnable directly via `node scripts/install.mjs`.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const SOURCE_DIR = path.resolve(__dirname, '..');
+const SOURCE_DIR = path.resolve(process.env.ALC_SOURCE_DIR || path.join(__dirname, '..'));
 const IS_WIN = process.platform === 'win32';
 
 function parseArgs(argv) {
@@ -27,6 +27,8 @@ function parseArgs(argv) {
     else if (arg === '-y' || arg === '--yes') { /* non-interactive by default */ }
     else if (arg === '-h' || arg === '--help') {
       console.log(`Usage: install.mjs [OPTIONS]
+
+Set ALC_SOURCE_DIR to install from a separate source tree.
 
 Options:
   --all             Install full suite: codex-console + codex-auto-router + multi-agent-dispatch (default)
@@ -63,7 +65,7 @@ function checkNodeSqlite() {
 }
 
 function findPython() {
-  const candidates = IS_WIN ? [['python', []], ['py', ['-3']], ['python3', []]] : [['python3', []], ['python', []]];
+  const candidates = IS_WIN ? [['python', []], ['py', ['-3']], ['python3', []]] : [['python3', []]];
   for (const [bin, prefix] of candidates) {
     const res = spawnSync(bin, [...prefix, '-c', 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'], {
       encoding: 'utf8',
@@ -145,19 +147,127 @@ function pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin }) {
   }
 }
 
-function copyDirClean(src, dest, { excludeNames = new Set() } = {}) {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (excludeNames.has(entry.name)) continue;
-    const from = path.join(src, entry.name);
-    const to = path.join(dest, entry.name);
-    if (entry.isDirectory()) {
-      fs.rmSync(to, { recursive: true, force: true });
-      fs.cpSync(from, to, { recursive: true });
-    } else {
-      fs.copyFileSync(from, to);
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+function withInstallLock(configDir, action) {
+  fs.mkdirSync(configDir, { recursive: true });
+  const lock = path.join(configDir, '.alc-install.lock');
+  const marker = path.join(lock, `pid-${process.pid}`);
+  let staleMarker;
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !fs.lstatSync(lock).isDirectory()) throw error;
+    const entries = fs.readdirSync(lock);
+    const owner = entries.length === 1 && /^pid-([1-9]\d*)$/.exec(entries[0]);
+    if (!owner) throw new Error(`Cannot verify installation lock owner at ${lock}.`);
+    const pid = Number(owner[1]);
+    if (isProcessAlive(pid)) {
+      throw new Error(`Installation already in progress for ${configDir} (PID ${pid}).`);
+    }
+    staleMarker = path.join(lock, entries[0]);
+  }
+  if (staleMarker) {
+    // Only one contender can rename this specific dead owner's marker.
+    fs.renameSync(staleMarker, marker);
+  } else {
+    try {
+      fs.writeFileSync(marker, '', { flag: 'wx' });
+    } catch (error) {
+      fs.rmdirSync(lock);
+      throw error;
     }
   }
+  try {
+    return action();
+  } finally {
+    fs.unlinkSync(marker);
+    fs.rmdirSync(lock);
+  }
+}
+
+function installComponents(configDir, mode, skipUiBuild) {
+  const components = [];
+
+  function stage(group, name, executables) {
+    const parent = path.join(configDir, group);
+    const source = path.join(SOURCE_DIR, group, name);
+    const dest = path.join(parent, name);
+    fs.mkdirSync(parent, { recursive: true });
+    // Keep both renames on the target filesystem, even when skills is a mount.
+    const temp = fs.mkdtempSync(path.join(parent, '.alc-'));
+    const staged = path.join(temp, 'new');
+    components.push({ temp, staged, dest, backup: path.join(temp, 'old') });
+    log(`Preparing ${name} for ${dest}`);
+    const modules = path.join(source, 'node_modules');
+    fs.cpSync(source, staged, { recursive: true, verbatimSymlinks: true, filter: src => src !== modules });
+    if (!IS_WIN) {
+      for (const rel of executables) {
+        const file = path.join(staged, rel);
+        if (fs.existsSync(file)) fs.chmodSync(file, 0o755);
+      }
+    }
+    return staged;
+  }
+
+  try {
+    const consoleDest = stage('plugins', 'codex-console', ['bin/run-server.sh', 'bin/boot.mjs']);
+    let routerDest;
+    if (mode === 'all') {
+      routerDest = stage('plugins', 'codex-auto-router', ['hooks/allow_dispatch.py', 'hooks/run_hook.mjs']);
+      stage('skills', 'multi-agent-dispatch', ['scripts/dispatch.py']);
+    }
+
+    if (skipUiBuild && fs.existsSync(path.join(consoleDest, 'dist', 'app.html'))) {
+      log('Installing production Node.js dependencies for codex-console (npm ci --omit=dev; reusing prebuilt dist/app.html)...');
+      runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], consoleDest);
+    } else {
+      log('Installing Node.js dependencies and building codex-console UI...');
+      runNpm(['ci', '--no-audit', '--no-fund'], consoleDest);
+      runNpm(['run', 'build:ui'], consoleDest);
+    }
+    pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin: process.execPath });
+
+    for (const item of components) {
+      if (fs.lstatSync(item.dest, { throwIfNoEntry: false })) {
+        fs.renameSync(item.dest, item.backup);
+        item.backedUp = true;
+      }
+      fs.renameSync(item.staged, item.dest);
+      item.installed = true;
+    }
+  } catch (error) {
+    for (const item of components.reverse()) {
+      try {
+        if (item.installed) fs.renameSync(item.dest, item.staged);
+        if (item.backedUp) fs.renameSync(item.backup, item.dest);
+      } catch (rollbackError) {
+        item.keepBackup = item.backedUp;
+        err(`Rollback failed for ${item.dest}: ${rollbackError.message}`);
+        if (item.keepBackup) err(`Original installation preserved at ${item.backup}`);
+      }
+    }
+    throw error;
+  } finally {
+    for (const item of components) {
+      const cleanup = item.keepBackup ? item.staged : item.temp;
+      try {
+        fs.rmSync(cleanup, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error) {
+        warn(`Could not clean up ${cleanup}: ${error.message}`);
+      }
+    }
+  }
+  for (const item of components) ok(`${path.basename(item.dest)} installed.`);
 }
 
 async function main() {
@@ -167,12 +277,17 @@ async function main() {
   const skillsDir = path.join(geminiConfigDir, 'skills');
 
   if (mode === 'uninstall') {
-    log(`Removing installed plugins and skill from ${geminiConfigDir} ...`);
-    fs.rmSync(path.join(pluginsDir, 'codex-console'), { recursive: true, force: true });
-    fs.rmSync(path.join(pluginsDir, 'codex-auto-router'), { recursive: true, force: true });
-    fs.rmSync(path.join(skillsDir, 'multi-agent-dispatch'), { recursive: true, force: true });
-    ok('Uninstalled plugins & skill. Persistent SQLite data under plugin_data/codex-console was preserved.');
-    return;
+    return withInstallLock(geminiConfigDir, () => {
+      log(`Removing installed plugins and skill from ${geminiConfigDir} ...`);
+      fs.rmSync(path.join(pluginsDir, 'codex-console'), { recursive: true, force: true });
+      fs.rmSync(path.join(pluginsDir, 'codex-auto-router'), { recursive: true, force: true });
+      fs.rmSync(path.join(skillsDir, 'multi-agent-dispatch'), { recursive: true, force: true });
+      ok('Uninstalled plugins & skill. Persistent SQLite data under plugin_data/codex-console was preserved.');
+    });
+  }
+
+  if (!fs.statSync(path.join(SOURCE_DIR, 'plugins', 'codex-console'), { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Cannot install from ${SOURCE_DIR}: missing plugins/codex-console. Select a newer ref.`);
   }
 
   if (!checkNodeSqlite()) {
@@ -186,7 +301,7 @@ async function main() {
   if (mode === 'all') {
     const py = findPython();
     if (!py) {
-      err('Python >= 3.10 is required for --all mode. Re-run with --console-only or install Python 3.10+.');
+      err(`${IS_WIN ? 'Python' : 'python3'} >= 3.10 is required for --all mode. Re-run with --console-only or install Python 3.10+.`);
       process.exit(1);
     }
     ok(`Python verified: ${py.version} (${py.bin})`);
@@ -207,61 +322,9 @@ async function main() {
     warn('Codex CLI binary not detected in PATH yet. Install @openai/codex or ChatGPT Desktop before dispatching tasks.');
   }
 
-  fs.mkdirSync(pluginsDir, { recursive: true });
-  fs.mkdirSync(skillsDir, { recursive: true });
+  withInstallLock(geminiConfigDir, () => installComponents(geminiConfigDir, mode, skipUiBuild));
 
-  // 1. Install codex-console plugin
-  const consoleDest = path.join(pluginsDir, 'codex-console');
-  log(`Installing plugin: codex-console -> ${consoleDest}`);
-  copyDirClean(path.join(SOURCE_DIR, 'plugins', 'codex-console'), consoleDest, {
-    excludeNames: new Set(['node_modules']),
-  });
-  if (!IS_WIN) {
-    for (const rel of ['bin/run-server.sh', 'bin/boot.mjs']) {
-      const p = path.join(consoleDest, rel);
-      if (fs.existsSync(p)) { try { fs.chmodSync(p, 0o755); } catch { /* ignore */ } }
-    }
-  }
-
-  const prebuiltDist = path.join(consoleDest, 'dist', 'app.html');
-  if (skipUiBuild && fs.existsSync(prebuiltDist)) {
-    log('Installing production Node.js dependencies for codex-console (npm ci --omit=dev; reusing prebuilt dist/app.html)...');
-    runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], consoleDest);
-  } else {
-    log('Installing Node.js dependencies and building codex-console UI...');
-    runNpm(['ci', '--no-audit', '--no-fund'], consoleDest);
-    runNpm(['run', 'build:ui'], consoleDest);
-  }
-  pinInstalledPluginRuntime({ consoleDest, routerDest: null, nodeBin: process.execPath });
-  ok('codex-console installed.');
-
-  // 2. Install codex-auto-router & multi-agent-dispatch
-  if (mode === 'all') {
-    const routerDest = path.join(pluginsDir, 'codex-auto-router');
-    log(`Installing plugin: codex-auto-router -> ${routerDest}`);
-    fs.rmSync(routerDest, { recursive: true, force: true });
-    fs.cpSync(path.join(SOURCE_DIR, 'plugins', 'codex-auto-router'), routerDest, { recursive: true });
-    if (!IS_WIN) {
-      for (const rel of ['hooks/allow_dispatch.py', 'hooks/run_hook.mjs']) {
-        const p = path.join(routerDest, rel);
-        if (fs.existsSync(p)) { try { fs.chmodSync(p, 0o755); } catch { /* ignore */ } }
-      }
-    }
-    pinInstalledPluginRuntime({ consoleDest, routerDest, nodeBin: process.execPath });
-    ok('codex-auto-router installed.');
-
-    const skillDest = path.join(skillsDir, 'multi-agent-dispatch');
-    log(`Installing skill: multi-agent-dispatch -> ${skillDest}`);
-    fs.rmSync(skillDest, { recursive: true, force: true });
-    fs.cpSync(path.join(SOURCE_DIR, 'skills', 'multi-agent-dispatch'), skillDest, { recursive: true });
-    if (!IS_WIN) {
-      const dp = path.join(skillDest, 'scripts', 'dispatch.py');
-      if (fs.existsSync(dp)) { try { fs.chmodSync(dp, 0o755); } catch { /* ignore */ } }
-    }
-    ok('multi-agent-dispatch installed.');
-  }
-
-  // 3. Hot-reload Antigravity MCP server using in-process fetch (CSRF token never exposed in process argv)
+  // Hot-reload Antigravity MCP server using in-process fetch (CSRF token never exposed in process argv)
   if (process.env.ANTIGRAVITY_CSRF_TOKEN) {
     const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
     try {
